@@ -159,7 +159,9 @@ function renderConvList() {
       continue;
     }
     const tw = document.createElement("div");
+    tw.className = "conv-main";
     const tt = document.createElement("span");
+    tt.className = "conv-title"; // one line, cut with an ellipsis (see styles.css)
     tt.textContent = conv.title || "New chat";
     tw.appendChild(tt);
     const tm = timeAgo(conv.createdAt);
@@ -175,7 +177,8 @@ function renderConvList() {
       if (currentId === conv.id) currentId = null;
       saveConvs(); renderConvList(); renderConversation();
     });
-    item.title = "Double-click to rename";
+    // The full title is in the tooltip, since the row may show only part of it.
+    item.title = (conv.title || "New chat") + "\nDouble-click to rename";
     item.addEventListener("dblclick", () => { if (!generating) { renamingId = conv.id; renderConvList(); } });
     item.addEventListener("click", () => {
       if (generating || renamingId) return;

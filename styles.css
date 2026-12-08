@@ -146,6 +146,9 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 }
 .searchbox:focus { border-color: var(--accent, #89b4fa); }
 .searchbox::placeholder { color: var(--muted, #7f849c); }
+/* A chat row: title on one line (cut by .conv-title's ellipsis), time below it. */
+.conv-main { flex: 1; min-width: 0; }
+.conv-main .conv-title { display: block; }
 .conv-time { display: block; font-size: 10.5px; color: var(--muted, #9399b2); margin-top: 2px; }
 .rename-input {
   width: 90%;
