@@ -302,3 +302,66 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .codeblock .tk-att { color: var(--tk-att); }
 .codeblock .tk-key { color: var(--tk-key); }
 .codeblock .tk-at { color: var(--tk-at); }
+/* PHASE2-ARTIFACTS */
+.artifact-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(46%, 760px);
+  min-width: 340px;
+  background: var(--bg);
+  border-left: 1px solid var(--border);
+  box-shadow: -10px 0 28px rgba(0, 0, 0, 0.35);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+}
+.artifact-panel.hidden { display: none; }
+.artifact-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+.artifact-title { font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; color: var(--text); }
+.artifact-meta { font-size: 11px; color: var(--text-muted); }
+.artifact-space { flex: 1; }
+.artifact-btn {
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.artifact-btn:hover { border-color: var(--accent); color: var(--accent); }
+.artifact-body { flex: 1 1 auto; position: relative; min-height: 0; display: flex; }
+.artifact-pre { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; }
+.artifact-pre code {
+  font-family: Consolas, "Cascadia Code", monospace;
+  font-size: 13px;
+  white-space: pre;
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+.artifact-frame { flex: 1; width: 100%; height: 100%; border: none; background: #fff; }
+.artifact-openbtn { margin-left: 6px; }
+/* Token colours inside the panel (the rules above are scoped to .codeblock). */
+.artifact-panel .tk-kw { color: var(--tk-kw); }
+.artifact-panel .tk-str { color: var(--tk-str); }
+.artifact-panel .tk-com { color: var(--tk-com); font-style: italic; }
+.artifact-panel .tk-num { color: var(--tk-num); }
+.artifact-panel .tk-fn { color: var(--tk-fn); }
+.artifact-panel .tk-bi { color: var(--tk-bi); }
+.artifact-panel .tk-var { color: var(--tk-var); }
+.artifact-panel .tk-tag { color: var(--tk-tag); }
+.artifact-panel .tk-att { color: var(--tk-att); }
+.artifact-panel .tk-key { color: var(--tk-key); }
+.artifact-panel .tk-at { color: var(--tk-at); }

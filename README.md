@@ -10,8 +10,9 @@ dependencies.
 - Edit and resend one of your messages, regenerate the last reply, copy any message
 - Export a chat to a Markdown file
 - Model picker (each chat remembers its model), system prompt and temperature
-- Markdown: code blocks with a copy button, inline code, lists, tables, block quotes, links
+- Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
 - Dark and light theme
+- Artifacts: open any code block in a side panel; HTML gets a live static preview
 
 ## Requirements
 
@@ -99,6 +100,7 @@ and they exercise the Markdown renderer directly.
 | `preload.js`  | The only bridge between the page and the main process         |
 | `renderer.js` | UI logic                                                      |
 | `markdown.js` | Markdown-to-HTML renderer (all model output is HTML-escaped)  |
+| `highlight.js` | Syntax tokenizer for code blocks and the artifacts panel |
 | `index.html`, `styles.css` | Page and styles                                  |
 | `test/`       | Tests and their helpers                                       |
 
@@ -109,7 +111,8 @@ Content-Security-Policy that allows only the app's own scripts and styles.
 
 - Chat history is kept in `localStorage`, which has a fixed size limit. Single chats can be
   exported; there is no import and no backup of the whole history.
-- Markdown support is a practical subset: no syntax highlighting, math or images.
+- Markdown support is a practical subset: no math or images.
+- The HTML preview in the artifacts panel is static: styles and data: images render, scripts do not run.
 
 ## License
 

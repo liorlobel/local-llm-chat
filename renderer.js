@@ -681,3 +681,144 @@ boot();
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 })();
+/* PHASE2-ARTIFACTS */
+// Side panel for code blocks. An "Open" button is injected into every codebar
+// as blocks appear; the panel shows the code highlighted, offers Copy and
+// Save As... (reusing the tested export:chat IPC), and for HTML/SVG artifacts
+// a static live preview in a sandboxed iframe. Scripts never run there:
+// sandbox="" plus the app CSP keeping script-src 'self'.
+(function () {
+  const EXT = {
+    js: "js", javascript: "js", node: "js", jsx: "jsx", ts: "ts", typescript: "ts", tsx: "tsx",
+    py: "py", python: "py", python3: "py", py3: "py",
+    json: "json", jsonc: "json", json5: "json",
+    sh: "sh", bash: "sh", shell: "sh", zsh: "sh", console: "sh",
+    html: "html", htm: "html", xml: "xml", svg: "svg",
+    css: "css", scss: "css", less: "css", sql: "sql", md: "md", markdown: "md",
+  };
+
+  let panel = null;
+  let codeEl = null;
+  let frameEl = null;
+  let titleEl = null;
+  let metaEl = null;
+  let previewBtn = null;
+  let current = null;
+
+  function langOf(label) {
+    return String(label == null ? "" : label).toLowerCase().trim();
+  }
+
+  function build() {
+    panel = document.createElement("aside");
+    panel.id = "artifactPanel";
+    panel.className = "artifact-panel hidden";
+    panel.innerHTML =
+      '<div class="artifact-head">' +
+      '<span class="artifact-title"></span>' +
+      '<span class="artifact-meta"></span>' +
+      '<span class="artifact-space"></span>' +
+      '<button type="button" class="artifact-btn" data-act="preview" hidden>Preview</button>' +
+      '<button type="button" class="artifact-btn" data-act="copy">Copy</button>' +
+      '<button type="button" class="artifact-btn" data-act="save">Save As...</button>' +
+      '<button type="button" class="artifact-btn" data-act="close" title="Close">x</button>' +
+      "</div>" +
+      '<div class="artifact-body">' +
+      '<pre class="artifact-pre"><code></code></pre>' +
+      '<iframe class="artifact-frame" sandbox="" hidden></iframe>' +
+      "</div>";
+    document.body.appendChild(panel);
+    codeEl = panel.querySelector(".artifact-pre code");
+    frameEl = panel.querySelector(".artifact-frame");
+    titleEl = panel.querySelector(".artifact-title");
+    metaEl = panel.querySelector(".artifact-meta");
+    previewBtn = panel.querySelector('[data-act="preview"]');
+    panel.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-act]");
+      if (!btn || !current) return;
+      const act = btn.getAttribute("data-act");
+      if (act === "close") closePanel();
+      else if (act === "copy") showCopyResult(btn, copyText(current.content));
+      else if (act === "save") saveArtifact(btn);
+      else if (act === "preview") setMode(frameEl.hidden);
+    });
+  }
+
+  function saveArtifact(btn) {
+    const label = btn.textContent;
+    const name = "snippet." + (EXT[current.lang] || "txt");
+    const restore = (text) => {
+      btn.textContent = text;
+      setTimeout(() => { btn.textContent = label; }, 1400);
+    };
+    window.api.exportChat({ defaultName: name, content: current.content })
+      .then((res) => restore(res && res.saved ? "Saved" : "Failed"))
+      .catch(() => restore("Failed"));
+  }
+
+  function setMode(preview) {
+    if (!current) return;
+    if (preview) {
+      frameEl.srcdoc = current.content;
+      frameEl.hidden = false;
+    } else {
+      frameEl.srcdoc = "";
+      frameEl.hidden = true;
+    }
+    codeEl.parentElement.hidden = preview;
+    previewBtn.textContent = preview ? "Source" : "Preview";
+  }
+
+  function openPanel(artifact) {
+    if (!panel) build();
+    current = artifact;
+    const lang = artifact.lang;
+    titleEl.textContent = lang || "code";
+    const lines = artifact.content.split("\n").length;
+    metaEl.textContent = lines + (lines === 1 ? " line, " : " lines, ") + artifact.content.length + " chars";
+    previewBtn.hidden = !(lang === "html" || lang === "svg");
+    setMode(false);
+    if (typeof Highlight !== "undefined" && Highlight.highlight) {
+      try {
+        codeEl.innerHTML = Highlight.highlight(artifact.content, lang);
+        return;
+      } catch (e) { /* fall through to plain text */ }
+    }
+    codeEl.textContent = artifact.content;
+  }
+
+  function closePanel() {
+    if (!panel) return;
+    setMode(false);
+    panel.classList.add("hidden");
+    current = null;
+  }
+
+  // Inject an "Open" button into every codebar as code blocks appear.
+  function injectButtons() {
+    const bars = document.querySelectorAll(".codebar:not([data-artbtn])");
+    for (const bar of bars) {
+      bar.setAttribute("data-artbtn", "1");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "copybtn artifact-openbtn";
+      btn.textContent = "Open";
+      btn.addEventListener("click", () => {
+        const block = bar.closest(".codeblock");
+        const code = block && block.querySelector("pre code");
+        if (!code) return;
+        const label = bar.querySelector("span");
+        openPanel({ lang: langOf(label ? label.textContent : ""), content: code.textContent });
+      });
+    }
+  }
+
+  const observer = new MutationObserver(injectButtons);
+  function start() {
+    const root = document.getElementById("messages");
+    if (root) observer.observe(root, { childList: true, subtree: true });
+    injectButtons();
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
+})();
