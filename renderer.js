@@ -231,7 +231,16 @@ function renderConversation() {
 
 function copyText(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
-  return Promise.resolve();
+  return Promise.reject(new Error("Clipboard is not available"));
+}
+
+// Shows on a Copy button whether the clipboard write worked, then restores its label.
+function showCopyResult(btn, writing) {
+  const flash = (label) => {
+    btn.textContent = label;
+    setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+  };
+  writing.then(() => flash("Copied"), () => flash("Copy failed"));
 }
 
 function attachActions(el, conv, i, m) {
@@ -239,11 +248,7 @@ function attachActions(el, conv, i, m) {
   bar.className = "msg-actions";
   const copyBtn = document.createElement("button");
   copyBtn.textContent = "Copy";
-  copyBtn.addEventListener("click", () => {
-    copyText(m.content || "");
-    copyBtn.textContent = "Copied";
-    setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
-  });
+  copyBtn.addEventListener("click", () => showCopyResult(copyBtn, copyText(m.content || "")));
   bar.appendChild(copyBtn);
   if (m.role === "user") {
     const eb = document.createElement("button");
@@ -513,9 +518,7 @@ messagesEl.addEventListener("click", (e) => {
   const block = btn.closest(".codeblock");
   const pre = block && block.querySelector("pre");
   if (!pre) return;
-  const text = pre.innerText;
-  const done = () => { btn.textContent = "Copied"; setTimeout(() => { btn.textContent = "Copy"; }, 1200); };
-  copyText(text).then(done, done);
+  showCopyResult(btn, copyText(pre.innerText));
 });
 
 let toastTimer = null;
