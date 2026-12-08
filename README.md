@@ -6,8 +6,10 @@ anything else that speaks the OpenAI chat-completions API. Built with Electron, 
 dependencies.
 
 - Streaming replies, with Stop
-- Conversations kept locally, one click to switch
-- Model picker, system prompt and temperature
+- Chats kept locally: search them, rename with a double-click, delete
+- Edit and resend one of your messages, regenerate the last reply, copy any message
+- Export a chat to a Markdown file
+- Model picker (each chat remembers its model), system prompt and temperature
 - Markdown: code blocks with a copy button, inline code, lists, tables, block quotes, links
 - Dark and light theme
 
@@ -48,18 +50,28 @@ not supported, so services that need one will not work.
 
 ## Keys
 
-| Key           | Action               |
-|:--------------|:---------------------|
-| Enter         | Send                 |
-| Shift + Enter | New line             |
-| Esc           | Stop the reply       |
+| Key           | Action                                              |
+|:--------------|:----------------------------------------------------|
+| Enter         | Send                                                |
+| Shift + Enter | New line                                            |
+| Esc           | Stop the reply; cancel an edit or rename            |
+| Ctrl + N      | New chat                                            |
+| Ctrl + K      | Search chats (titles and message text)              |
+| Ctrl + E      | Export the current chat                             |
+| Ctrl + Enter  | Save an edited message and resend it                |
+| F5            | Reload the window                                   |
+
+New chat, export, search and reload are also in the **File** and **View** menus. Editing a
+message replaces everything after it in that chat.
 
 ## Where things are stored
 
 Conversations and settings live in the app's own profile (Electron's `userData` directory,
 in the window's `localStorage`); the window size and position are in `window-state.json`
-next to it. The app sends your messages only to the server you are connected to. Links in
-replies open in your default browser.
+next to it. An exported chat is written to the file you pick in the save dialog, which opens
+in Downloads and, until the app is closed, in the folder you last exported to. The app
+sends your messages only to the server you are connected to. Links in replies open in your
+default browser.
 
 ## Build a Windows installer
 
@@ -83,7 +95,7 @@ and they exercise the Markdown renderer directly.
 
 | File          | Role                                                          |
 |:--------------|:--------------------------------------------------------------|
-| `main.js`     | Main process: window, server detection, streaming chat        |
+| `main.js`     | Main process: window, menu, server detection, chat, export    |
 | `preload.js`  | The only bridge between the page and the main process         |
 | `renderer.js` | UI logic                                                      |
 | `markdown.js` | Markdown-to-HTML renderer (all model output is HTML-escaped)  |
@@ -95,7 +107,8 @@ Content-Security-Policy that allows only the app's own scripts and styles.
 
 ## Limitations
 
-- Chat history is kept in `localStorage`, which has a fixed size limit and no export.
+- Chat history is kept in `localStorage`, which has a fixed size limit. Single chats can be
+  exported; there is no import and no backup of the whole history.
 - Markdown support is a practical subset: no syntax highlighting, math or images.
 
 ## License
