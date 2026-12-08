@@ -213,6 +213,12 @@ test("allowOf and needsAsk: who is asked about what", () => {
   const off = { ask: false, askWrite: false, askWeb: false, askShell: false };
   for (const kind of ["read", "write", "web", "shell"]) assert.equal(fa.needsAsk(off, kind, none, ""), false, kind);
   assert.equal(fa.needsAsk({}, "shell", none, ""), true); // missing settings mean asking
+
+  // Auto on: nothing is asked about, whatever the per-kind settings say.
+  const auto = { auto: true, ask: true, askWrite: true, askWeb: true, askShell: true };
+  for (const kind of ["read", "write", "web", "shell"]) assert.equal(fa.needsAsk(auto, kind, none, "example.com"), false, kind);
+  assert.equal(fa.needsAsk(auto, "shell", allowed, ""), false); // commands too
+  assert.equal(fa.needsAsk({ auto: "yes" }, "read", none, ""), true); // only the boolean true means auto
 });
 
 test("the final round's note starts with the paragraph mark and says why", () => {

@@ -483,7 +483,7 @@ test("the page and the main process give a call cut off by a reload or a quit th
 
 // ---------- settings (tools:*) ----------
 
-const DEFAULTS = { enabled: false, ask: true, askWrite: true, web: false, askWeb: true, shell: false, askShell: true };
+const DEFAULTS = { enabled: false, auto: false, ask: true, askWrite: true, web: false, askWeb: true, shell: false, askShell: true };
 const settingsOf = (s) => {
   const o = { roots: s.roots };
   for (const k of Object.keys(DEFAULTS)) o[k] = s[k];
@@ -511,6 +511,13 @@ test("tools:get, tools:set and tools:remove-root keep file-access.json", async (
 
   s = await main.invoke("tools:set", { enabled: false, ask: "yes", roots: ["C:\\"], web: true, writable: { path: folder, on: false } });
   assert.deepEqual([s.enabled, s.ask, s.web, s.roots.length], [false, false, true, 2]);
+  // auto: only a boolean is kept; it is saved and comes back from tools:get.
+  s = await main.invoke("tools:set", { auto: "yes" });
+  assert.equal(s.auto, false);
+  s = await main.invoke("tools:set", { auto: true });
+  assert.equal(s.auto, true);
+  s = await main.invoke("tools:set", { auto: false });
+  assert.equal(s.auto, false);
   assert.deepEqual(s.roots.map((r) => r.writable), [false, true]);
   assert.equal(s.shellCwd, os.homedir()); // file access off: commands start in the home folder
   // Only a folder in the list can be made writable.
