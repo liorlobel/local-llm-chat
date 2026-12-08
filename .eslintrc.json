@@ -1,0 +1,11 @@
+{
+  "root": true,
+  "env": { "browser": true, "es2022": true, "node": true },
+  "parserOptions": { "ecmaVersion": 2022 },
+  "rules": { "no-undef": "error" },
+  "globals": {
+    "renderMarkdown": "readonly",
+    "Highlight": "readonly"
+  },
+  "ignorePatterns": ["dist/", "node_modules/"]
+}
