@@ -105,6 +105,21 @@ test("restarting is refused while a reply or a tool is running", async () => {
   assert.ok(u.calls.includes("install"));
 });
 
+test("pressing Restart and update twice starts the installer once", async () => {
+  const { u, updates } = setup();
+  await updates.check();
+  await updates.download();
+  updates.install();
+  updates.install();
+  assert.deepEqual(u.calls, ["check", "download", "install"]);
+  u.emit("error", new Error("the installer could not be started"));
+  assert.equal(updates.state().phase, "error");
+  await updates.check();
+  await updates.download();
+  updates.install();
+  assert.equal(u.calls.filter((c) => c === "install").length, 2, "a failed install can be tried again");
+});
+
 test("a second press while checking does not check again", async () => {
   const { u, updates } = setup();
   let done = null;
@@ -145,7 +160,8 @@ function loadSection(answers) {
     installUpdate: async () => { calls.push("install"); return answers.install || answers.get; },
     onUpdate: (cb) => { push = cb; },
   };
-  const sandbox = vm.createContext({ window: { api }, document: doc, generating: false });
+  const storeSettings = () => calls.push("store"); // renderer.js's, which the page script calls
+  const sandbox = vm.createContext({ window: { api }, document: doc, generating: false, storeSettings });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "updates-ui.js"), "utf8"), sandbox);
   const el = (id) => doc.getElementById(id);
   const view = () => ({
@@ -188,9 +204,11 @@ test("restart waits for the reply in progress, in the page and in the app", asyn
   assert.deepEqual(p.calls, []);
   assert.match(p.view().text, /still running/);
   p.sandbox.generating = false;
-  p.push(ready);
+  p.sandbox.window.refreshUpdates(); // what opening Settings does
+  await settle();
+  assert.match(p.view().text, /is ready/, "the old busy line is gone");
   p.el("updInstall").click();
   await settle();
-  assert.deepEqual(p.calls, ["install"]);
+  assert.deepEqual(p.calls, ["store", "install"], "the dialog is saved before the restart");
   assert.match(p.view().text, /still running/, "the app says a tool is running");
 });

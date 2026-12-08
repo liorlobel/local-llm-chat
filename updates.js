@@ -44,6 +44,7 @@ function createUpdates(o) {
   };
 
   let updater = null;
+  let installing = false;
   function get() {
     if (updater) return updater;
     const u = o.load();
@@ -56,7 +57,10 @@ function createUpdates(o) {
       if (s.phase === "downloading" && percent !== s.percent) set({ percent });
     });
     u.on("update-downloaded", (info) => set({ phase: "ready", version: versionOf(info) || s.version, percent: 100, error: "" }));
-    u.on("error", (e) => set({ phase: "error", error: shortError(e) }));
+    u.on("error", (e) => {
+      installing = false;
+      set({ phase: "error", error: shortError(e) });
+    });
     updater = u;
     return u;
   }
@@ -93,8 +97,10 @@ function createUpdates(o) {
   // Closes the app, runs the installer and starts the new version. Refused while a reply or a
   // tool is running, since the installer would cut it off.
   function install() {
-    if (s.phase !== "ready") return state();
+    // Once only: a second quitAndInstall would make electron-updater run the installer twice.
+    if (s.phase !== "ready" || installing) return state();
     if (o.isBusy()) return Object.assign(state(), { busy: true });
+    installing = true;
     get().quitAndInstall();
     return state();
   }

@@ -257,7 +257,7 @@ in `file-access.json`; copies of files the model replaced or changed are in its 
 folder for 30 days. An exported chat is written to the file you pick in the save dialog, which opens
 in Downloads and, until the app is closed, in the folder you last exported to. The app
 sends your messages only to the server you are connected to. Links in replies open in your
-default browser. A downloaded update waits in `%LOCALAPPDATA%local-llm-chat-updater`.
+default browser. A downloaded update waits in `%LOCALAPPDATA%\local-llm-chat-updater`.
 
 ## Build a Windows installer
 

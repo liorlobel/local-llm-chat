@@ -610,14 +610,19 @@ function openSettings() {
   $("tempVal").textContent = String(settings.temperature);
   $("setCtx").value = String(settings.contextLength || 0);
   $("settingsOverlay").classList.remove("hidden");
+  if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
 }
-function closeSettings() {
+// The dialog's fields are stored when it closes, and before "Restart and update" in it.
+function storeSettings() {
   settings.system = $("setSystem").value;
   settings.temperature = parseFloat($("setTemp").value);
   const ctxN = parseInt($("setCtx").value, 10);
   settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 262144) : 0;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
+}
+function closeSettings() {
+  storeSettings();
   $("settingsOverlay").classList.add("hidden");
   // A failed Connect/Auto-detect leaves its message in the status line. If a server is
   // still connected, go back to showing that once the dialog is closed.

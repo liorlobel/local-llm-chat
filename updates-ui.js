@@ -1,7 +1,7 @@
 "use strict";
 // Settings > Updates: shows what the main process (updates.js) knows about newer versions and
 // asks it to check, download or restart. Nothing happens unless a button is pressed.
-/* global generating */
+/* global generating, storeSettings */
 (function () {
   const card = document.getElementById("settingsCard");
   const doneRow = card && card.querySelector(".btnrow.end");
@@ -52,10 +52,14 @@
   installBtn.addEventListener("click", async () => {
     // A reply or an approval card in progress would be cut off by the restart.
     if (typeof generating !== "undefined" && generating) { text.textContent = busyLine; return; }
+    // This button is inside Settings: keep what was typed there before the app closes.
+    if (typeof storeSettings === "function") storeSettings();
     const s = await api.installUpdate();
     if (s && s.busy) text.textContent = busyLine;
   });
 
   api.onUpdate(show);
-  api.getUpdate().then(show);
+  // Also called each time Settings opens, so an old "still running" line does not stay.
+  window.refreshUpdates = () => api.getUpdate().then(show);
+  window.refreshUpdates();
 })();
