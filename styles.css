@@ -125,6 +125,13 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 ::-webkit-scrollbar-track { background: transparent; }
 
 /* PHASE1 */
+/* The rules below use three names the themes at the top of this file do not define,
+   so their dark fallback colours applied in both themes. Map them onto the theme. */
+:root {
+  --input-bg: var(--bg-elevated);
+  --panel: var(--bg-elevated);
+  --muted: var(--text-muted);
+}
 .searchbox {
   display: block;
   width: calc(100% - 20px);
