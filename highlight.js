@@ -102,6 +102,28 @@
     [/[A-Za-z_][\w$]*/y, null],
   ];
 
+  const rRules = [
+    WS,
+    [/#[^\n]*/y, "tk-com"],
+    DQ, SQ,
+    [kw("function|if|else|for|while|repeat|break|next|return|in|NA_integer_|NA_real_|NA_character_|NA_complex_|NA|TRUE|FALSE|NULL|Inf|NaN"), "tk-kw"],
+    [/[A-Za-z.][\w.]*(?=\s*\()/y, "tk-fn"],
+    [/(?:0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)[Ll]?/y, "tk-num"],
+    [/[A-Za-z.][\w.]*/y, null],
+  ];
+
+  const makeRules = [
+    WS,
+    [/#[^\n]*/y, "tk-com"],
+    [/\$\([^)\n]*\)|\$\{[^}\n]*\}/y, "tk-var"],
+    [/\$[<>?@+*%^|]/y, "tk-var"],
+    DQ, SQ,
+    [kw("ifeq|ifneq|ifdef|ifndef|else|endif|include|sinclude|vpath|define|endef|end|export|unexport|override"), "tk-kw"],
+    [/[A-Za-z_][\w.$%+-]*(?=\s*(?:\+=|\?=|:=|=))/y, "tk-var"],
+    [/[.]?[A-Za-z_][\w.$%+-]*(?=\s*:(?![:=]))/y, "tk-at"],
+    NUM,
+    [/[A-Za-z_][\w.%+-]*/y, null],
+  ];
   const genericRules = [
     WS,
     [/\/\/[^\n]*/y, "tk-com"],
@@ -118,7 +140,7 @@
 
   const RULES = {
     js: jsRules, py: pyRules, json: jsonRules, bash: bashRules,
-    html: htmlRules, css: cssRules, sql: sqlRules, generic: genericRules,
+    html: htmlRules, css: cssRules, sql: sqlRules, r: rRules, make: makeRules, generic: genericRules,
   };
 
   const ALIAS = {
@@ -129,6 +151,8 @@
     html: "html", htm: "html", xml: "html", svg: "html",
     css: "css", scss: "css", less: "css",
     sql: "sql", sqlite: "sql",
+    r: "r", rlang: "r", rscript: "r",
+    make: "make", makefile: "make", gnumake: "make", mk: "make",
   };
 
   function highlight(code, lang) {
