@@ -1,0 +1,1085 @@
+"use strict";
+// File tools the model can call: list folders, find files by name, search text and read
+// text files, only inside the folders the user chose in Settings. Nothing here writes,
+// deletes, runs or uploads anything.
+//
+// The tools run in a worker thread (filetools-worker.js, started by fileaccess-main.js),
+// so a slow disk, a huge folder or a runaway regular expression can be stopped. This file
+// is plain Node and is tested without Electron (test/filetools.test.js).
+//
+// Every path from the model goes through resolveInside() before the disk is touched:
+//  1. Refused without any disk access: \\?\ and \\.\ device paths, alternate data streams
+//     (a ':' after the drive), reserved names such as CON or NUL, names ending in a dot or
+//     a space (Windows drops those, so the file opened would not be the name checked),
+//     wildcards, and anything that is not textually inside one of the folders. A network
+//     path is therefore never connected to unless a chosen folder is on that share.
+//  2. The real path, with links, junctions and 8.3 short names resolved by the OS, must
+//     still be inside one of the folders, and must not be a private file (keys, password
+//     stores, .env files: see isPrivateName) or inside the app's own data folder.
+// Walking folders (find_files, search_text) never follows links or junctions, and checks
+// the real path of every folder it opens and every file it reads.
+
+const fs = require("fs");
+const fsp = fs.promises;
+const os = require("os");
+const path = require("path");
+const { fileURLToPath } = require("url");
+
+const IS_WIN = process.platform === "win32";
+
+const LIMITS = {
+  readChars: 16000,            // file text in one read_file reply
+  readLines: 500,              // lines in one read_file reply
+  lineChars: 2000,             // longer lines are cut
+  wholeFileBytes: 8 << 20,     // read_file reads up to this size in one piece, larger files in chunks
+  onlineReadBytes: 50 << 20,   // read_file does not download a larger online-only OneDrive file
+  listEntries: 500,
+  findResults: 200,
+  searchMatches: 100,
+  matchesPerFile: 20,
+  searchFileBytes: 4 << 20,    // search_text skips larger files
+  searchTotalBytes: 200 << 20, // and stops after reading this much in total
+  walkEntries: 50000,          // directory entries one find or search looks at
+  walkDepth: 30,
+  softMs: 20000,               // find, search and long reads stop here and say so
+  pathChars: 2048,
+  argChars: 1000,              // patterns and search text
+};
+
+// The message of a ToolError is meant for the model (and is shown in the chat).
+class ToolError extends Error {}
+
+// ---------- tool definitions (OpenAI function format; Ollama takes the same) ----------
+
+const str = (description) => ({ type: "string", description });
+const fn = (name, description, properties, required) => ({
+  type: "function",
+  function: { name, description, parameters: { type: "object", properties, required } },
+});
+
+const TOOL_DEFS = [
+  fn("list_directory",
+    "List the files and folders in a folder on the user's computer, with sizes and dates. " +
+      "Without a path it lists the folders you are allowed to read.",
+    { path: str("Folder to list: a full path, or a path relative to the first allowed folder.") },
+    []),
+  fn("find_files",
+    "Find files and folders by name in a folder and all its subfolders. The pattern is a glob " +
+      "such as \"*.csv\", \"report*.txt\" or \"src/**/*.py\"; a plain word finds every name that contains it.",
+    {
+      pattern: str("Glob pattern, or a word to look for in names."),
+      path: str("Folder to search. Default: all allowed folders."),
+    },
+    ["pattern"]),
+  fn("search_text",
+    "Search inside text files for a word or phrase, in a folder and all its subfolders (like grep). " +
+      "Returns the matching lines with file paths and line numbers. PDF, Word and other binary files are not searched.",
+    {
+      query: str("Text to look for."),
+      path: str("Folder or file to search. Default: all allowed folders."),
+      include: str("Only search files whose names match this glob, e.g. \"*.md\" or \"*.{py,txt}\"."),
+      regex: { type: "boolean", description: "Treat query as a regular expression. Default: false." },
+      case_sensitive: { type: "boolean", description: "Match upper and lower case exactly. Default: false." },
+    },
+    ["query"]),
+  fn("read_file",
+    "Read a text file. Returns numbered lines. A long file comes in parts: call again with start_line to continue.",
+    {
+      path: str("File to read: a full path, or a path relative to the first allowed folder."),
+      start_line: { type: "integer", description: "First line to return. Default: 1." },
+      end_line: { type: "integer", description: "Last line to return. Default: as many as fit." },
+    },
+    ["path"]),
+];
+const TOOL_NAMES = TOOL_DEFS.map((t) => t.function.name);
+
+// Small models do not always use the parameter names they were given.
+const ALIASES = {
+  path: ["path", "file_path", "filepath", "file", "filename", "file_name", "directory", "dir",
+    "folder", "folder_path", "dir_path", "directory_path"],
+  pattern: ["pattern", "glob", "name", "file_pattern", "query"],
+  query: ["query", "text", "search", "keyword", "pattern", "search_text", "q"],
+  include: ["include", "glob", "file_pattern", "filter"],
+  start_line: ["start_line", "start", "from_line", "startLine"],
+  end_line: ["end_line", "end", "to_line", "endLine"],
+};
+
+function arg(args, key) {
+  for (const k of ALIASES[key] || [key]) {
+    const v = args[k];
+    if (v !== undefined && v !== null && v !== "") return v;
+  }
+  return undefined;
+}
+
+function textArg(v, label) {
+  if (v === undefined) throw new ToolError(label + " is required.");
+  const s = String(v);
+  if (!s.trim()) throw new ToolError(label + " is empty.");
+  if (s.length > LIMITS.argChars) throw new ToolError(label + " is too long.");
+  return s;
+}
+
+function intArg(v, label) {
+  if (v === undefined) return undefined;
+  const n = typeof v === "number" ? v : parseInt(String(v), 10);
+  if (!Number.isFinite(n)) throw new ToolError(label + " must be a whole number.");
+  return Math.trunc(n);
+}
+
+const boolArg = (v) => v === true || v === "true" || v === 1 || v === "1";
+
+// ---------- text that is safe to send ----------
+
+// A string cut by UTF-16 units can end with half of an emoji (a lone surrogate), and
+// llama-server's JSON parser rejects a request that contains one, so every later request
+// of that chat would fail. These cut on code-point boundaries.
+const isHighSurrogate = (c) => c >= 0xd800 && c <= 0xdbff;
+const isLowSurrogate = (c) => c >= 0xdc00 && c <= 0xdfff;
+
+// s cut to at most n units.
+function cutAt(s, n) {
+  if (s.length <= n) return s;
+  return s.slice(0, n > 0 && isHighSurrogate(s.charCodeAt(n - 1)) ? n - 1 : n);
+}
+
+// An index moved back so that it does not fall between the two halves of a pair.
+function safeStart(s, i) {
+  return i > 0 && i < s.length && isLowSurrogate(s.charCodeAt(i)) && isHighSurrogate(s.charCodeAt(i - 1)) ? i - 1 : i;
+}
+
+// Any lone surrogate that is left (in a file name, say) replaced with U+FFFD.
+const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : s);
+
+// ---------- paths ----------
+
+const sameCase = (s) => (IS_WIN ? s.toLowerCase() : s);
+
+// True when child is parent or inside it, comparing the text the way Windows matches names
+// (ignoring case). Both must be absolute and normalised. Right for a path the model typed,
+// and for the folders the tools never open, where matching too much is the safe side.
+function isInside(child, parent) {
+  const c = sameCase(child);
+  const p = sameCase(parent);
+  if (c === p) return true;
+  return c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
+// The same for two real paths (from realpath, which gives each name as it is stored on the
+// disk): the drive or share ignoring case, every name after it exactly. Ignoring case there
+// would let a folder "Data" pass as inside a chosen "data" next to it (NTFS can hold both in
+// a case-sensitive folder), or "worK" (ending in a Kelvin sign) as inside "work".
+function isInsideReal(child, parent) {
+  const cr = path.parse(child).root;
+  const pr = path.parse(parent).root;
+  if (sameCase(cr) !== sameCase(pr)) return false;
+  const c = child.slice(cr.length);
+  const p = parent.slice(pr.length);
+  if (!p) return true;
+  return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
+// The names after the drive or share: "C:\a\b" -> ["a", "b"].
+const namesOf = (p) => p.slice(path.parse(p).root.length).split(path.sep).filter(Boolean);
+
+// Whether a real path is inside a chosen folder (an entry of ctx.roots). When only the case
+// differs (a network share may give back the case that was typed), the file ID decides: the
+// folder at the chosen folder's depth must be the chosen folder itself.
+async function insideRoot(real, root) {
+  if (isInsideReal(real, root.real)) return true;
+  if (!isInside(real, root.real)) return false;
+  try {
+    if (!root.id) {
+      const s = await fsp.stat(root.real, { bigint: true });
+      root.id = { dev: s.dev, ino: s.ino };
+    }
+    const anc = path.parse(real).root + namesOf(real).slice(0, namesOf(root.real).length).join(path.sep);
+    const a = await fsp.stat(anc, { bigint: true });
+    return root.id.ino !== 0n && a.ino === root.id.ino && a.dev === root.id.dev;
+  } catch (e) {
+    return false;
+  }
+}
+
+// The chosen folder a real path is in, or null.
+async function rootOf(real, ctx) {
+  for (const r of ctx.roots) if (isInsideReal(real, r.real)) return r;
+  for (const r of ctx.roots) if (await insideRoot(real, r)) return r;
+  return null;
+}
+
+const DEVICE_NAME = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$|clock\$)$/i;
+
+// Shape checks that need no disk access (see the top of this file).
+function checkShape(abs) {
+  if (!IS_WIN) return;
+  if (/^\\\\[?.](\\|$)/.test(abs)) throw new ToolError("Device paths (\\\\?\\ and \\\\.\\) are not allowed.");
+  if (abs.indexOf(":", 2) !== -1) {
+    throw new ToolError("A ':' after the drive letter is not allowed (alternate data streams).");
+  }
+  const parts = abs.split("\\");
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    if (/[*?]/.test(part)) throw new ToolError("Wildcards are not allowed here; use find_files to match names.");
+    if (/[<>"|\x00-\x1f]/.test(part)) throw new ToolError("The path has characters Windows does not allow in names.");
+    if (/[. ]$/.test(part)) {
+      throw new ToolError("Windows ignores dots and spaces at the end of a name, so '" + part + "' is not allowed.");
+    }
+    // Only a bare device name. Node opens paths in the \\?\ form, where con.txt or aux.py is an
+    // ordinary file (and Windows 11 programs create such files), so those stay readable.
+    if (DEVICE_NAME.test(part)) throw new ToolError("'" + part + "' is a reserved device name on Windows.");
+  }
+}
+
+// Private files and folders: never listed, searched or read, even inside a chosen folder.
+// This is a safety net for the usual places; the folders the user picks are the real limit.
+const PRIVATE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude",
+  ".password-store", "gcloud", ".terraform.d"]);
+const PRIVATE_FILES = new Set([".env", ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials",
+  ".pgpass", ".vault-token", "credentials", "credentials.json", "secrets.json", "wallet.dat",
+  "login data", "login data for account", "cookies", "web data", "key3.db", "key4.db", "logins.json"]);
+const PRIVATE_PATTERNS = [
+  /^id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)/,       // SSH private keys (public .pub keys are fine)
+  /\.(pem|key|pfx|p12|kdbx|kdb|keystore|jks|ppk)$/,  // keys, certificates with keys, password databases
+  /^\.env\.(?!(example|sample|template|dist)$)/,     // .env.local, .env.production, ...
+];
+const PRIVATE_MSG = "That is a private file or folder (keys, passwords or credentials), which these tools do not open.";
+
+// isDir: true for a folder, false for a file, undefined when it could be either.
+function isPrivateName(name, isDir) {
+  const n = String(name).toLowerCase();
+  if (isDir !== false && PRIVATE_DIRS.has(n)) return true;
+  if (isDir !== true && (PRIVATE_FILES.has(n) || PRIVATE_PATTERNS.some((re) => re.test(n)))) return true;
+  return false;
+}
+
+// Folders that find_files and search_text do not walk into (they can still be listed and read).
+const SKIP_DIRS = new Set(["node_modules", ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", ".tox",
+  ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache", ".gradle", ".idea", ".vs", ".next",
+  "$recycle.bin", "system volume information", "appdata", ".npm", ".nuget", ".cargo", ".rustup"]);
+
+function expandHome(p) {
+  if (p === "~") return os.homedir();
+  if (/^~[\\/]/.test(p)) return path.join(os.homedir(), p.slice(2));
+  if (IS_WIN && /^%userprofile%/i.test(p)) return os.homedir() + p.slice("%userprofile%".length);
+  return p;
+}
+
+function cleanPath(input) {
+  let p = input === undefined || input === null ? "" : String(input).trim();
+  if (p.length >= 2 && /^(["']).*\1$/.test(p)) p = p.slice(1, -1).trim();
+  if (p.length > LIMITS.pathChars) throw new ToolError("The path is too long.");
+  if (p.indexOf("\0") !== -1) throw new ToolError("The path contains a NUL character.");
+  if (/^file:/i.test(p)) {
+    try { p = fileURLToPath(p); } catch (e) { throw new ToolError("That file: URL is not a local path."); }
+  }
+  return expandHome(p);
+}
+
+// The folders as given, with their real paths. Folders that are gone are left out, and so
+// is a folder that turns out to be inside the app's own data (a hand-edited settings file,
+// or a folder later replaced by a junction): those are refused when they are added, but
+// nothing else would stop list, find and search from opening the files directly in it.
+async function prepareContext(opts) {
+  const o = opts || {};
+  const denyDirs = [];
+  for (const d of Array.isArray(o.denyDirs) ? o.denyDirs : []) {
+    if (typeof d !== "string" || !path.isAbsolute(d)) continue;
+    denyDirs.push(path.resolve(d));
+    try { denyDirs.push(await fsp.realpath(d)); } catch (e) { /* not there */ }
+  }
+  const roots = [];
+  for (const p of Array.isArray(o.roots) ? o.roots : []) {
+    if (typeof p !== "string" || !path.isAbsolute(p)) continue;
+    try {
+      const real = await fsp.realpath(p);
+      if (!(await fsp.stat(real)).isDirectory()) continue;
+      if (denyDirs.some((d) => isInside(real, d))) continue;
+      if (!roots.some((r) => r.real === real)) roots.push({ path: path.resolve(p), real });
+    } catch (e) { /* missing or unreadable */ }
+  }
+  return { roots, denyDirs, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
+}
+
+const rootList = (ctx) => ctx.roots.map((r) => r.path).join("; ");
+
+const OUTSIDE_MSG = "That path leads outside the allowed folders (through a link or junction), so it is not opened.";
+const APP_DATA_MSG = "That is the chat app's own data folder, which these tools do not open.";
+
+// The chosen folder whose text (its real path, or the path as chosen) holds p, and that text.
+function textBase(p, ctx) {
+  for (const r of ctx.roots) {
+    if (isInside(p, r.real)) return { root: r, text: r.real };
+    if (isInside(p, r.path)) return { root: r, text: r.path };
+  }
+  return null;
+}
+
+const LINK_HOPS = 32;
+
+// Follows abs one name at a time from the chosen folder it is in, without letting the OS
+// follow a link or junction that has not been checked: lstat does not follow the last name,
+// and readlink reads only the link itself. A link is followed only when its target is, by
+// its text, inside one of the folders. So nothing outside the folders is opened on the way,
+// and a path through a link that leads out gets the same answer whether or not its target
+// exists (otherwise the model could test which names exist outside, one call per guess).
+// Returns "ok", "missing" (a name on the way does not exist) or "outside". The real path is
+// still checked afterwards; this only decides what may be opened to find it.
+async function walkLinks(abs, ctx) {
+  let todo = abs;
+  for (let hops = 0; hops <= LINK_HOPS; hops++) {
+    const base = textBase(todo, ctx);
+    if (!base) return "outside";
+    const names = namesOf(todo).slice(namesOf(base.text).length);
+    let cur = base.text;
+    let link = null;
+    for (let i = 0; i < names.length; i++) {
+      const next = path.join(cur, names[i]);
+      let st;
+      try {
+        st = await fsp.lstat(next);
+      } catch (e) {
+        if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return "missing";
+        throw e;
+      }
+      if (st.isSymbolicLink()) { link = { at: next, rest: names.slice(i + 1) }; break; }
+      cur = next;
+    }
+    if (!link) return "ok";
+    let target;
+    try { target = await fsp.readlink(link.at); } catch (e) { return "outside"; }
+    // Windows may give the target in the \\?\ form; \\?\UNC\server is \\server.
+    target = String(target).replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+    target = path.resolve(path.dirname(link.at), target);
+    todo = link.rest.length ? path.join(target, ...link.rest) : target;
+  }
+  return "outside";
+}
+
+const codeOf = (e) => (e && e.code) || "error";
+
+// Turns a path from the model into { real, root, stat }, or throws a ToolError (see the top).
+// A relative path is tried in each folder in turn and the first one where it exists wins.
+async function resolveInside(input, ctx) {
+  const p = cleanPath(input);
+  if (!p) throw new ToolError("A path is needed.");
+  const candidates = path.isAbsolute(p) ? [path.resolve(p)] : ctx.roots.map((r) => path.resolve(r.real, p));
+  let target = null;
+  let state = null;
+  for (const abs of candidates) {
+    checkShape(abs);
+    if (!textBase(abs, ctx)) continue;
+    let s;
+    try { s = await walkLinks(abs, ctx); } catch (e) { s = e; }
+    if (s === "ok") { target = abs; state = s; break; }
+    if (!target) { target = abs; state = s; }
+  }
+  if (!target) throw new ToolError("That path is outside the folders you may read: " + rootList(ctx) + ".");
+  if (state === "outside") throw new ToolError(OUTSIDE_MSG);
+  if (state === "missing") throw new ToolError("Not found: " + p);
+  if (state !== "ok") throw new ToolError("Cannot open " + p + " (" + codeOf(state) + ").");
+
+  let real;
+  try {
+    real = await fsp.realpath(target);
+  } catch (e) {
+    if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) throw new ToolError("Not found: " + p);
+    throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ").");
+  }
+  const root = await rootOf(real, ctx);
+  if (!root) throw new ToolError(OUTSIDE_MSG);
+  if (ctx.denyDirs.some((d) => isInside(real, d))) throw new ToolError(APP_DATA_MSG);
+  let stat;
+  try { stat = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")."); }
+  const rel = path.relative(root.real, real);
+  if (rel) {
+    const parts = rel.split(path.sep);
+    for (let i = 0; i < parts.length; i++) {
+      // The last name is checked as what it is: a virtual environment called .env is a
+      // folder, which list_directory shows and find and search walk into.
+      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory())) throw new ToolError(PRIVATE_MSG);
+    }
+  }
+  return { real, root, stat };
+}
+
+// ---------- file kinds and text ----------
+
+const KIND_BY_EXT = {};
+function addKind(kind, exts) { for (const e of exts.split(" ")) KIND_BY_EXT[e] = kind; }
+addKind("pdf", "pdf");
+addKind("office", "doc docx docm dot dotx xls xlsx xlsm xlsb ppt pptx pptm odt ods odp pages numbers");
+addKind("image", "png jpg jpeg gif bmp webp tif tiff ico heic heif avif psd cr2 nef dng");
+addKind("media", "mp3 wav flac ogg opus m4a aac wma mid midi mp4 m4v mkv avi mov wmv webm flv");
+addKind("archive", "zip 7z rar gz tgz bz2 xz zst lz4 tar cab iso img vhd vhdx vmdk dmg eds omv jar apk");
+addKind("binary", "exe dll sys msi msix bin obj o so dylib lib a class pyc pyd wasm node ttf otf woff " +
+  "woff2 eot sqlite sqlite3 db mdb accdb pst ost pkl pickle npy npz h5 hdf5 parquet feather rds rdata raw");
+
+function kindOf(name) {
+  return KIND_BY_EXT[path.extname(name).slice(1).toLowerCase()] || null;
+}
+
+function kindMessage(kind, name) {
+  switch (kind) {
+    case "pdf":
+      return name + " is a PDF, and these tools read only text files. If it is a paper in Zotero, " +
+        "its extracted text is in the .zotero-ft-cache file in the same storage folder.";
+    case "office":
+      return name + " is an Office document, which these tools cannot open. Saved as .txt, .md or .csv, it could be read.";
+    case "image":
+      return name + " is an image. To show it to a vision model, attach it to a message with the Attach button.";
+    default:
+      return name + " is a binary file (" + (path.extname(name) || "no extension") + "), not text.";
+  }
+}
+
+// An online-only OneDrive file has no data on this disk until something opens it, and
+// opening it downloads it. Node's stat does not download it and reports blocks = 0 for it.
+// Small local files kept inside the file table (under about 1 KB) also report blocks = 0,
+// so only a file over 4 KB counts as online-only.
+function isOnlineOnly(st) {
+  return IS_WIN && st.isFile() && st.blocks === 0 && st.size > 4096;
+}
+
+function bomOf(buf) {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return { enc: "utf-8", skip: 3, label: "UTF-8" };
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return { enc: "utf-16le", skip: 2, label: "UTF-16" };
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return { enc: "utf-16be", skip: 2, label: "UTF-16 BE" };
+  return null;
+}
+
+function looksBinary(buf) {
+  const n = Math.min(buf.length, 8192);
+  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
+  return false;
+}
+
+function makeDecoder(enc) {
+  try { return new TextDecoder(enc); } catch (e) { return null; }
+}
+
+// A whole file's bytes as text, or null when it looks binary.
+function decodeWhole(buf) {
+  const bom = bomOf(buf);
+  if (bom) {
+    const d = makeDecoder(bom.enc);
+    if (d) return { text: d.decode(buf.subarray(bom.skip)), label: bom.label };
+  }
+  if (looksBinary(buf)) return null;
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(buf), label: "UTF-8" };
+  } catch (e) {
+    const d = makeDecoder("windows-1252");
+    return { text: d ? d.decode(buf) : buf.toString("latin1"), label: "Windows-1252" };
+  }
+}
+
+function splitLines(text) {
+  const lines = text.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].endsWith("\r")) lines[i] = lines[i].slice(0, -1);
+  }
+  return lines;
+}
+
+function cutLine(s) {
+  return s.length > LIMITS.lineChars ? cutAt(s, LIMITS.lineChars) + " ... [line cut]" : s;
+}
+
+// ---------- formatting ----------
+
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " " + units[i];
+}
+
+function fmtDate(ms) {
+  const d = new Date(ms);
+  const z = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + " " + z(d.getHours()) + ":" + z(d.getMinutes());
+}
+
+const fmtNum = (n) => n.toLocaleString("en-US");
+const plural = (n, one, many) => fmtNum(n) + " " + (n === 1 ? one : many || one + "s");
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
+
+function stopNote(kind) {
+  switch (kind) {
+    case "results": return "[Stopped at the result limit. Give a narrower path or pattern to see the rest.]";
+    case "entries": return "[Stopped after looking at " + fmtNum(LIMITS.walkEntries) + " entries. Give a narrower path.]";
+    case "bytes": return "[Stopped after reading " + fmtSize(LIMITS.searchTotalBytes) + ". Give a narrower path or an include pattern.]";
+    default: return "[Stopped after " + LIMITS.softMs / 1000 + " seconds, so the results may be incomplete. Give a narrower path.]";
+  }
+}
+
+// ---------- globs and walking ----------
+
+// A glob as a regular expression: * and ? stay within one folder name, ** crosses folders
+// ("**/" also matches no folder at all), [abc] and [!abc] are character sets, {a,b} is either.
+function globToRegExp(glob, flags) {
+  let re = "";
+  let depth = 0;
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") {
+      if (glob[i + 1] === "*") {
+        if (glob[i + 2] === "/") { re += "(?:.*/)?"; i += 2; } else { re += ".*"; i += 1; }
+      } else {
+        re += "[^/]*";
+      }
+    } else if (c === "?") {
+      re += "[^/]";
+    } else if (c === "[") {
+      const close = glob.indexOf("]", i + 2);
+      if (close === -1) { re += "\\["; continue; }
+      let body = glob.slice(i + 1, close);
+      let negate = false;
+      if (body[0] === "!" || body[0] === "^") { negate = true; body = body.slice(1); }
+      re += "[" + (negate ? "^" : "") + body.replace(/[\\\]^]/g, "\\$&") + "]";
+      i = close;
+    } else if (c === "{") {
+      depth++;
+      re += "(?:";
+    } else if (c === "}" && depth > 0) {
+      depth--;
+      re += ")";
+    } else if (c === "," && depth > 0) {
+      re += "|";
+    } else {
+      re += c.replace(/[.+^$()|\\/\]{}]/g, "\\$&");
+    }
+  }
+  while (depth-- > 0) re += ")";
+  try {
+    return new RegExp("^" + re + "$", flags);
+  } catch (e) {
+    throw new ToolError("Invalid pattern: " + glob);
+  }
+}
+
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// search_text's include as a glob. Models also write "md", ".md", "Makefile" or "*.py,*.txt":
+// ".ext" becomes "*.ext", a bare word matches that name or that extension, and a list
+// separated by commas (outside braces) becomes {a,b}.
+function includeGlob(raw) {
+  const g = String(raw).trim().replace(/\\/g, "/");
+  if (g.length > LIMITS.argChars) throw new ToolError("include is too long.");
+  const pieces = [];
+  let depth = 0;
+  let cur = "";
+  for (const c of g) {
+    if (c === "{") depth++;
+    else if (c === "}" && depth > 0) depth--;
+    if (c === "," && depth === 0) { pieces.push(cur); cur = ""; } else cur += c;
+  }
+  pieces.push(cur);
+  const alts = [];
+  for (const piece of pieces) {
+    const t = piece.trim();
+    if (!t) continue;
+    if (/[*?[{]/.test(t)) alts.push(t);
+    else if (t.startsWith(".")) alts.push("*" + t);                  // ".md" -> "*.md"
+    else if (/^[a-z0-9]{1,8}$/i.test(t)) alts.push(t, "*." + t);     // "md"  -> "md" or "*.md"
+    else alts.push(t);
+  }
+  if (!alts.length) return "*";
+  return alts.length > 1 ? "{" + alts.join(",") + "}" : alts[0];
+}
+
+// Breadth-first walk below base.real. visit(full, rel, name, isDir) returns true to stop.
+// Links and junctions are not followed; private and skipped folders are not entered.
+async function walk(base, ctx, visit) {
+  const queue = [{ dir: base.real, depth: 0 }];
+  let qi = 0;
+  let seen = 0;
+  let folders = 0;
+  while (qi < queue.length) {
+    const { dir, depth } = queue[qi++];
+    if (depth > 0) {
+      // Not needed while readdir reports every link as one; kept so that one it does not
+      // report still cannot lead outside the folder.
+      let real;
+      try { real = await fsp.realpath(dir); } catch (e) { continue; }
+      if (!(await insideRoot(real, base.root))) continue;
+    }
+    let ents;
+    try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { continue; }
+    folders++;
+    ents.sort(byName);
+    for (const e of ents) {
+      if (++seen > LIMITS.walkEntries) return { stop: "entries", folders };
+      if ((seen & 255) === 0 && Date.now() > ctx.deadline) return { stop: "time", folders };
+      if (e.isSymbolicLink()) continue;
+      const isDir = e.isDirectory();
+      if (!isDir && !e.isFile()) continue;
+      if (isPrivateName(e.name, isDir)) continue;
+      const full = path.join(dir, e.name);
+      if (isDir && ctx.denyDirs.some((d) => isInside(full, d))) continue;
+      const rel = path.relative(base.real, full).split(path.sep).join("/");
+      if (await visit(full, rel, e.name, isDir)) return { stop: "results", folders };
+      if (isDir && depth + 1 < LIMITS.walkDepth && !SKIP_DIRS.has(e.name.toLowerCase())) {
+        queue.push({ dir: full, depth: depth + 1 });
+      }
+    }
+  }
+  return { stop: null, folders };
+}
+
+// The folders a find or search covers: the one given, or all of them.
+async function basesFor(given, ctx, allowFile) {
+  if (given === undefined || !String(given).trim()) {
+    return ctx.roots.map((r) => ({ real: r.real, root: r, isFile: false }));
+  }
+  const t = await resolveInside(given, ctx);
+  const st = await fsp.stat(t.real);
+  if (!st.isDirectory() && !(allowFile && st.isFile())) throw new ToolError(t.real + " is not a folder.");
+  return [{ real: t.real, root: t.root, isFile: !st.isDirectory() }];
+}
+
+// ---------- the tools ----------
+
+const ok = (text, summary) => ({ ok: true, text, summary });
+const fail = (text, summary) => ({ ok: false, text, summary });
+
+async function listDirectory(args, ctx) {
+  const given = arg(args, "path");
+  let target;
+  if (given === undefined || !String(given).trim()) {
+    if (ctx.roots.length > 1) {
+      const lines = ["Folders you may read (" + ctx.roots.length + "):"].concat(ctx.roots.map((r) => r.real));
+      return ok(lines.join("\n"), "Listed the allowed folders");
+    }
+    target = { real: ctx.roots[0].real, root: ctx.roots[0] };
+  } else {
+    target = await resolveInside(given, ctx);
+  }
+  const st = await fsp.stat(target.real);
+  if (!st.isDirectory()) throw new ToolError(target.real + " is a file, not a folder. Use read_file to read it.");
+  let ents;
+  try {
+    ents = await fsp.readdir(target.real, { withFileTypes: true });
+  } catch (e) {
+    throw new ToolError("Cannot list " + target.real + " (" + ((e && e.code) || "error") + ").");
+  }
+  let hidden = 0;
+  const dirs = [];
+  const files = [];
+  const links = [];
+  for (const e of ents) {
+    const isLink = e.isSymbolicLink();
+    const isDir = !isLink && e.isDirectory();
+    const full = path.join(target.real, e.name);
+    if (isPrivateName(e.name, isLink ? undefined : isDir) ||
+        (isDir && ctx.denyDirs.some((d) => isInside(full, d)))) {
+      hidden++;
+      continue;
+    }
+    (isLink ? links : isDir ? dirs : files).push(e);
+  }
+  dirs.sort(byName);
+  files.sort(byName);
+  links.sort(byName);
+  const all = dirs.concat(files, links);
+  const shown = all.slice(0, LIMITS.listEntries);
+  const lines = [];
+  for (const e of shown) {
+    if (e.isSymbolicLink()) { lines.push(e.name + "  (link or junction, not followed)"); continue; }
+    if (e.isDirectory()) { lines.push(e.name + "/"); continue; }
+    let info = "";
+    try {
+      const s = await fsp.lstat(path.join(target.real, e.name));
+      info = "  (" + fmtSize(s.size) + ", " + fmtDate(s.mtimeMs) + (isOnlineOnly(s) ? ", online-only" : "") + ")";
+    } catch (err) { /* listed without details */ }
+    lines.push(e.name + info);
+  }
+  let head = "Folder " + target.real + ": " + plural(dirs.length, "folder") + ", " + plural(files.length, "file");
+  if (links.length) head += ", " + plural(links.length, "link");
+  if (hidden) head += " (" + plural(hidden, "private item") + " not shown)";
+  if (all.length > shown.length) head += ". Showing the first " + fmtNum(shown.length) + ".";
+  return ok([head].concat(lines).join("\n"), "Listed " + (path.basename(target.real) || target.real) + ": " + plural(all.length, "item"));
+}
+
+async function findFiles(args, ctx) {
+  let pattern = textArg(arg(args, "pattern"), "pattern").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  let given = arg(args, "path");
+  // A pattern that starts with a full path ("C:/Users/me/*.txt") is a folder plus a pattern.
+  if ((given === undefined || !String(given).trim()) && (/^[a-z]:\//i.test(pattern) || pattern.startsWith("/"))) {
+    const meta = pattern.search(/[*?[{]/);
+    const head = meta === -1 ? pattern : pattern.slice(0, meta);
+    const cut = head.lastIndexOf("/");
+    if (cut >= 0) {
+      given = pattern.slice(0, cut + 1);
+      pattern = pattern.slice(cut + 1);
+    }
+  }
+  if (!pattern) pattern = "*";
+  const hasSlash = pattern.includes("/");
+  let test;
+  if (/[*?[{]/.test(pattern)) {
+    const re = globToRegExp(pattern, "i");
+    // A pattern with a folder in it is matched against the path below the folder searched.
+    test = (rel, name) => re.test(name) || (hasSlash && re.test(rel));
+  } else {
+    const needle = pattern.toLowerCase();
+    test = (rel, name) => (hasSlash ? rel : name).toLowerCase().includes(needle);
+  }
+  const bases = await basesFor(given, ctx, false);
+  const results = [];
+  let stop = null;
+  let folders = 0;
+  for (const b of bases) {
+    const r = await walk(b, ctx, async (full, rel, name, isDir) => {
+      if (!test(rel, name)) return false;
+      let info = "";
+      if (!isDir) {
+        try {
+          const s = await fsp.lstat(full);
+          info = "  (" + fmtSize(s.size) + ", " + fmtDate(s.mtimeMs) + (isOnlineOnly(s) ? ", online-only" : "") + ")";
+        } catch (e) { /* listed without details */ }
+      }
+      results.push(full + (isDir ? path.sep : "") + info);
+      return results.length >= LIMITS.findResults;
+    });
+    folders += r.folders;
+    if (r.stop) { stop = r.stop; break; }
+  }
+  const where = bases.map((b) => b.real).join("; ");
+  const lines = results.length
+    ? ["Found " + plural(results.length, "match", "matches") + " for \"" + pattern + "\" in " + where + ":"].concat(results)
+    : ["Nothing matches \"" + pattern + "\" in " + where + " (" + plural(folders, "folder") + " searched)."];
+  if (stop) lines.push(stopNote(stop));
+  const summary = (results.length ? "Found " + plural(results.length, "match", "matches") : "Found nothing") +
+    " for \"" + pattern + "\"" + (stop && stop !== "results" ? " (stopped early)" : "");
+  return ok(lines.join("\n"), summary);
+}
+
+function excerpt(line, re) {
+  const t = line.replace(/\t/g, " ");
+  if (t.length <= 300) return t.trim();
+  const at = Math.max(0, t.search(re));
+  const start = safeStart(t, Math.max(0, at - 100));
+  const piece = cutAt(t.slice(start), 300);
+  return (start > 0 ? "..." : "") + piece + (start + piece.length < t.length ? "..." : "");
+}
+
+async function searchText(args, ctx) {
+  const query = textArg(arg(args, "query"), "query");
+  let re;
+  try {
+    re = new RegExp(boolArg(args.regex) ? query : escapeRegExp(query), boolArg(args.case_sensitive) ? "" : "i");
+  } catch (e) {
+    throw new ToolError("Invalid regular expression: " + e.message);
+  }
+  let include = null;
+  let includeHasSlash = false;
+  const inc = arg(args, "include");
+  if (inc !== undefined && String(inc).trim()) {
+    const g = includeGlob(inc);
+    includeHasSlash = g.includes("/");
+    include = globToRegExp(g, "i");
+  }
+
+  const bases = await basesFor(arg(args, "path"), ctx, true);
+  const stats = { files: 0, big: 0, online: 0, binary: 0, unreadable: 0, bytes: 0 };
+  const groups = [];
+  let matches = 0;
+  let stop = null;
+
+  // Searches one file; returns a stop reason, or null to go on.
+  const searchFile = async (full, base) => {
+    if (Date.now() > ctx.deadline) return "time";
+    if (kindOf(full)) { stats.binary++; return null; }
+    let st;
+    try { st = await fsp.stat(full); } catch (e) { stats.unreadable++; return null; }
+    if (!st.isFile()) return null;
+    if (isOnlineOnly(st)) { stats.online++; return null; }
+    if (st.size > LIMITS.searchFileBytes) { stats.big++; return null; }
+    if (stats.bytes + st.size > LIMITS.searchTotalBytes) return "bytes";
+    let real;
+    try { real = await fsp.realpath(full); } catch (e) { stats.unreadable++; return null; }
+    if (!(await insideRoot(real, base.root))) return null;
+    let buf;
+    try { buf = await fsp.readFile(real); } catch (e) { stats.unreadable++; return null; }
+    stats.bytes += buf.length;
+    const dec = decodeWhole(buf);
+    if (!dec) { stats.binary++; return null; }
+    stats.files++;
+    const lines = splitLines(dec.text);
+    const hits = [];
+    let more = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = cutAt(lines[i], 10000);
+      if (!re.test(line)) continue;
+      if (hits.length >= LIMITS.matchesPerFile || matches >= LIMITS.searchMatches) { more++; continue; }
+      hits.push("  " + (i + 1) + ": " + excerpt(line, re));
+      matches++;
+    }
+    if (hits.length) {
+      groups.push(real + "\n" + hits.join("\n") + (more ? "\n  (" + plural(more, "more matching line") + " in this file)" : ""));
+    }
+    return matches >= LIMITS.searchMatches ? "results" : null;
+  };
+
+  for (const b of bases) {
+    if (b.isFile) {
+      stop = await searchFile(b.real, b);
+    } else {
+      const w = await walk(b, ctx, async (full, rel, name, isDir) => {
+        if (isDir) return false;
+        if (include && !include.test(name) && !(includeHasSlash && include.test(rel))) return false;
+        const r = await searchFile(full, b);
+        if (r) { stop = r; return true; }
+        return false;
+      });
+      if (w.stop && !stop) stop = w.stop;
+    }
+    if (stop) break;
+  }
+
+  const where = bases.map((b) => b.real).join("; ");
+  const q = JSON.stringify(query);
+  const lines = matches
+    ? ["Found " + plural(matches, "match", "matches") + " for " + q + " in " + where + " (" + plural(stats.files, "file") + " searched):"].concat(groups)
+    : ["No matches for " + q + " in " + where + " (" + plural(stats.files, "file") + " searched)."];
+  const skipped = [];
+  if (stats.big) skipped.push(plural(stats.big, "file") + " over " + fmtSize(LIMITS.searchFileBytes));
+  if (stats.online) skipped.push(plural(stats.online, "online-only OneDrive file"));
+  if (stats.binary) skipped.push(plural(stats.binary, "PDF, Office or other binary file"));
+  if (stats.unreadable) skipped.push(plural(stats.unreadable, "unreadable file"));
+  if (skipped.length) lines.push("Not searched: " + skipped.join(", ") + ".");
+  if (stop) lines.push(stopNote(stop));
+  const summary = "Searched for " + q + ": " +
+    (matches ? plural(matches, "match", "matches") + " in " + plural(groups.length, "file") : "no matches") +
+    (stop && stop !== "results" ? " (stopped early)" : "");
+  return ok(lines.join("\n"), summary);
+}
+
+// Up to the reply limits from line `start`, reading the whole file at once.
+async function readWhole(real, start, end) {
+  const dec = decodeWhole(await fsp.readFile(real));
+  if (!dec) return { binary: true };
+  if (dec.text === "") return { empty: true };
+  const all = splitLines(dec.text);
+  const last = end ? Math.min(end, all.length) : all.length;
+  const out = [];
+  let chars = 0;
+  let i = start - 1;
+  for (; i < last; i++) {
+    const text = cutLine(all[i]);
+    if (out.length && (out.length >= LIMITS.readLines || chars + text.length > LIMITS.readChars)) break;
+    out.push([i + 1, text]);
+    chars += text.length + 8;
+  }
+  return { out, total: all.length, label: dec.label, next: i < last ? i + 1 : null, timedOut: false };
+}
+
+// The same for a large file, reading 1 MB at a time and stopping once the reply is full.
+// Like decodeWhole, text that is not valid UTF-8 is read as Windows-1252: the strict UTF-8
+// decoder throws at the first bad byte, and the file is read again from the start.
+async function readStreamed(real, size, start, end, ctx) {
+  const fh = await fsp.open(real, "r");
+  try {
+    const head = Buffer.alloc(Math.min(8192, size));
+    await fh.read(head, 0, head.length, 0);
+    const bom = bomOf(head);
+    if (bom) {
+      const dec = makeDecoder(bom.enc) || new TextDecoder("utf-8");
+      return await scanStreamed(fh, bom.skip, dec, bom.label, start, end, ctx);
+    }
+    if (looksBinary(head)) return { binary: true };
+    try {
+      return await scanStreamed(fh, 0, new TextDecoder("utf-8", { fatal: true }), "UTF-8", start, end, ctx);
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+    }
+    const cp1252 = makeDecoder("windows-1252") ||
+      { decode: (b) => (b ? Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("latin1") : "") };
+    return await scanStreamed(fh, 0, cp1252, "Windows-1252", start, end, ctx);
+  } finally {
+    await fh.close();
+  }
+}
+
+async function scanStreamed(fh, pos0, dec, label, start, end, ctx) {
+  const chunk = Buffer.alloc(1 << 20);
+  const out = [];
+  let pos = pos0;
+  let carry = "";
+  let lineNo = 0;
+  let chars = 0;
+  let next = null;
+  let done = false;
+  let eof = false;
+  let timedOut = false;
+  const take = (raw) => {
+    lineNo++;
+    if (lineNo < start) return false;
+    if (end && lineNo > end) return true;
+    const text = cutLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+    if (out.length && (out.length >= LIMITS.readLines || chars + text.length > LIMITS.readChars)) { next = lineNo; return true; }
+    out.push([lineNo, text]);
+    chars += text.length + 8;
+    return false;
+  };
+  while (!done) {
+    const { bytesRead } = await fh.read(chunk, 0, chunk.length, pos);
+    if (!bytesRead) { eof = true; break; }
+    pos += bytesRead;
+    carry += dec.decode(chunk.subarray(0, bytesRead), { stream: true });
+    const parts = carry.split("\n");
+    carry = parts.pop();
+    // A line with no end in sight: keep only what will be shown.
+    if (carry.length > (1 << 20)) carry = carry.slice(0, LIMITS.lineChars + 2);
+    for (const line of parts) {
+      if (take(line)) { done = true; break; }
+    }
+    if (!done && Date.now() > ctx.deadline) { timedOut = true; break; }
+  }
+  if (eof && !done) {
+    const rest = carry + dec.decode();
+    if (rest.length) take(rest);
+  }
+  return { out, total: eof && !done ? lineNo : null, label, next, timedOut };
+}
+
+async function readFile(args, ctx) {
+  const target = await resolveInside(arg(args, "path"), ctx);
+  const st = await fsp.stat(target.real);
+  const name = path.basename(target.real);
+  if (st.isDirectory()) throw new ToolError(target.real + " is a folder. Use list_directory to see what is in it.");
+  if (!st.isFile()) throw new ToolError(target.real + " is not a regular file.");
+  const kind = kindOf(name);
+  if (kind) throw new ToolError(kindMessage(kind, name));
+  const start = Math.max(1, intArg(arg(args, "start_line"), "start_line") || 1);
+  const endArg = intArg(arg(args, "end_line"), "end_line");
+  const end = endArg && endArg > 0 ? endArg : 0;
+  if (end && end < start) throw new ToolError("end_line (" + end + ") is before start_line (" + start + ").");
+  const online = isOnlineOnly(st);
+  if (online && st.size > LIMITS.onlineReadBytes) {
+    throw new ToolError(name + " is online-only in OneDrive (" + fmtSize(st.size) + "), and reading it would download all of it. " +
+      "The user can make it available offline first (right-click > Always keep on this device).");
+  }
+
+  const r = st.size <= LIMITS.wholeFileBytes
+    ? await readWhole(target.real, start, end)
+    : await readStreamed(target.real, st.size, start, end, ctx);
+  if (r.binary) throw new ToolError(name + " looks like a binary file, not text.");
+  if (r.empty) return ok("The file " + target.real + " is empty.", "Read " + name + ": empty file");
+  if (!r.out.length) {
+    if (r.total !== null && start > r.total) {
+      throw new ToolError("start_line " + start + " is past the end: the file has " + plural(r.total, "line") + ".");
+    }
+    if (r.timedOut) throw new ToolError("Reading stopped after " + LIMITS.softMs / 1000 + " seconds, before line " + start + ".");
+    throw new ToolError("No lines in that range.");
+  }
+
+  const first = r.out[0][0];
+  const last = r.out[r.out.length - 1][0];
+  const of = r.total !== null ? " of " + fmtNum(r.total) : "";
+  const whole = r.total !== null && first === 1 && last === r.total;
+  let tail;
+  if (whole) tail = "[The whole file, " + plural(r.total, "line") + ".]";
+  else if (r.next) tail = "[Lines " + first + "-" + last + of + ". More follows: call read_file with start_line=" + r.next + ".]";
+  else if (r.timedOut) tail = "[Lines " + first + "-" + last + ". Reading stopped after " + LIMITS.softMs / 1000 + " seconds.]";
+  else tail = "[Lines " + first + "-" + last + of + ".]";
+  const head = "File " + target.real + " (" + fmtSize(st.size) + (r.total !== null ? ", " + plural(r.total, "line") : "") +
+    ", " + r.label + (online ? ", online-only in OneDrive, so reading it downloaded it" : "") + ")";
+  const body = r.out.map(([n, t]) => n + ": " + t).join("\n");
+  const summary = "Read " + name + (whole ? " (whole file)" : ", lines " + first + "-" + last + of);
+  return ok(head + "\n" + body + "\n" + tail, summary);
+}
+
+// Runs one tool. Never throws: a failure is a result with ok:false and a message for the
+// model. opts: { roots: [folder paths], denyDirs: [folders never opened], softMs }.
+async function runTool(name, args, opts) {
+  const r = await runToolRaw(name, args, opts);
+  return { ok: r.ok, text: wellFormed(String(r.text)), summary: wellFormed(String(r.summary || "")) };
+}
+
+async function runToolRaw(name, args, opts) {
+  const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  try {
+    const ctx = await prepareContext(opts);
+    if (!ctx.roots.length) {
+      return fail("Error: none of the allowed folders can be opened. The user can check them in Settings.", "No folders available");
+    }
+    switch (name) {
+      case "list_directory": return await listDirectory(a, ctx);
+      case "find_files": return await findFiles(a, ctx);
+      case "search_text": return await searchText(a, ctx);
+      case "read_file": return await readFile(a, ctx);
+      default: return fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
+    }
+  } catch (e) {
+    return failure(e);
+  }
+}
+
+// What a call will look at, for the approval card: the path resolved the way the tool will
+// resolve it (".." collapsed, links checked), and the cheap argument checks. A call that
+// would fail is answered with that error without asking the user. Never throws.
+async function checkTool(name, args, opts) {
+  const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  let r;
+  try {
+    const ctx = await prepareContext(opts);
+    if (!ctx.roots.length) throw new ToolError("none of the allowed folders can be opened. The user can check them in Settings.");
+    if (!TOOL_NAMES.includes(name)) throw new ToolError("there is no tool named " + JSON.stringify(String(name)) + ".");
+    const card = { tool: name, path: null, folders: null };
+    const given = arg(a, "path");
+    if (given !== undefined && String(given).trim()) {
+      const t = await resolveInside(given, ctx);
+      card.path = t.real;
+      if (name === "read_file" && t.stat.isDirectory()) throw new ToolError(t.real + " is a folder. Use list_directory to see what is in it.");
+      if (name === "list_directory" && !t.stat.isDirectory()) throw new ToolError(t.real + " is a file, not a folder. Use read_file to read it.");
+      if (name === "find_files" && !t.stat.isDirectory()) throw new ToolError(t.real + " is not a folder.");
+    } else if (name === "read_file") {
+      throw new ToolError("A path is needed.");
+    } else {
+      card.folders = ctx.roots.map((x) => x.path);
+    }
+    if (name === "find_files") card.pattern = textArg(arg(a, "pattern"), "pattern");
+    if (name === "search_text") {
+      card.query = textArg(arg(a, "query"), "query");
+      card.regex = boolArg(a.regex);
+      if (card.regex) {
+        try { new RegExp(card.query); } catch (e) { throw new ToolError("Invalid regular expression: " + e.message); }
+      }
+      const inc = arg(a, "include");
+      if (inc !== undefined && String(inc).trim()) card.include = includeGlob(inc);
+    }
+    if (name === "read_file") {
+      card.start = intArg(arg(a, "start_line"), "start_line") || null;
+      card.end = intArg(arg(a, "end_line"), "end_line") || null;
+    }
+    r = { ok: true, text: "", summary: "", card };
+  } catch (e) {
+    r = failure(e);
+  }
+  const res = { ok: r.ok, text: wellFormed(String(r.text)), summary: wellFormed(String(r.summary || "")) };
+  if (r.card) res.card = JSON.parse(JSON.stringify(r.card, (k, v) => (typeof v === "string" ? wellFormed(v) : v)));
+  return res;
+}
+
+// A thrown error as a result: a ToolError's message is meant for the model.
+function failure(e) {
+  if (e instanceof ToolError) return fail("Error: " + e.message, e.message);
+  return fail("Error: " + String((e && e.message) || e), "Failed" + (e && e.code ? " (" + e.code + ")" : ""));
+}
+
+module.exports = {
+  TOOL_DEFS, TOOL_NAMES, LIMITS, ToolError,
+  runTool, checkTool, prepareContext, resolveInside, isInside, isInsideReal, insideRoot, rootOf, isPrivateName, isOnlineOnly,
+  globToRegExp, includeGlob, decodeWhole, splitLines, kindOf, kindMessage, bomOf, looksBinary, makeDecoder,
+  // shared with writetools.js
+  fn, str, arg, textArg, intArg, boolArg, cleanPath, checkShape, textBase, walkLinks, namesOf, rootList, codeOf,
+  cutAt, safeStart, wellFormed, fmtSize, fmtNum, plural, ok, fail, failure,
+  OUTSIDE_MSG, APP_DATA_MSG, PRIVATE_MSG,
+};

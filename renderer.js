@@ -18,6 +18,7 @@ let server = null;
 let generating = false;
 let streamId = null;
 let streamMsg = null;
+let stoppedStreamId = null; // FILE-ACCESS: the stream the user pressed Stop on (see onDone)
 let renderQueued = false;
 let searchQuery = "";
 let renamingId = null;
@@ -76,6 +77,9 @@ function messageEl(msg, isStreaming) {
       }
       wrap.appendChild(strip);
     }
+  } else if (msg.role === "tool") {
+    // FILE-ACCESS: a tool result is shown in the step of the reply that asked for it.
+    wrap.classList.add("hidden");
   } else {
     const who = document.createElement("div");
     who.className = "who";
@@ -89,6 +93,12 @@ function messageEl(msg, isStreaming) {
       err.className = "errbox";
       err.textContent = "Error: " + msg.error;
       wrap.appendChild(err);
+    }
+    // FILE-ACCESS: the tools this reply called, with their results.
+    if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) {
+      wrap.classList.add("has-tools");
+      if (!msg.content) wrap.classList.add("tools-only");
+      if (window.FileAccess) wrap.appendChild(window.FileAccess.renderSteps(msg));
     }
   }
   return wrap;
@@ -261,19 +271,29 @@ function showCopyResult(btn, writing) {
   writing.then(() => flash("Copied"), () => flash("Copy failed"));
 }
 
+// FILE-ACCESS: tool results are not shown, so the last message shown may not be the last one.
+function lastShownIndex(conv) {
+  let k = conv.messages.length - 1;
+  while (k > 0 && conv.messages[k].role === "tool") k--;
+  return k;
+}
+
 function attachActions(el, conv, i, m) {
   const bar = document.createElement("div");
   bar.className = "msg-actions";
-  const copyBtn = document.createElement("button");
-  copyBtn.textContent = "Copy";
-  copyBtn.addEventListener("click", () => showCopyResult(copyBtn, copyText(m.content || "")));
-  bar.appendChild(copyBtn);
+  // FILE-ACCESS: a reply that only called tools has no text to copy.
+  if (m.content) {
+    const copyBtn = document.createElement("button");
+    copyBtn.textContent = "Copy";
+    copyBtn.addEventListener("click", () => showCopyResult(copyBtn, copyText(m.content || "")));
+    bar.appendChild(copyBtn);
+  }
   if (m.role === "user") {
     const eb = document.createElement("button");
     eb.textContent = "Edit";
     eb.addEventListener("click", () => startEdit(el, i));
     bar.appendChild(eb);
-  } else if (i === conv.messages.length - 1) {
+  } else if (i === lastShownIndex(conv)) {
     const rb = document.createElement("button");
     rb.textContent = "Regenerate";
     rb.addEventListener("click", regenerate);
@@ -323,14 +343,26 @@ function startEdit(el, i) {
   });
 }
 
-function buildApiMessages(conv, upTo) {
+// FILE-ACCESS: opts.keepToolHistory keeps the tool calls and results in a request that offers
+// no tools, and opts.finalNote is added as a last user message (the answer that ends a turn
+// that used the tools as often as it may).
+function buildApiMessages(conv, upTo, withTools, opts) {
   const out = [];
+  const keepTools = !!(withTools || (opts && opts.keepToolHistory));
   // PHASE3-PRESETS: a chat's own prompt wins over the global default.
-  const sysText = conv && conv.system && conv.system.trim() ? conv.system.trim() : (settings.system || "").trim();
+  let sysText = conv && conv.system && conv.system.trim() ? conv.system.trim() : (settings.system || "").trim();
+  // FILE-ACCESS: with the tools on, the system prompt also says what they can reach.
+  if (withTools && window.FileAccess) sysText = [sysText, window.FileAccess.systemNote()].filter(Boolean).join("\n\n");
   if (sysText) out.push({ role: "system", content: sysText });
   for (let j = 0; j < upTo; j++) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
+    // FILE-ACCESS: tool calls and their results, in the server's format (or left out).
+    if (m.role === "tool" || (Array.isArray(m.toolCalls) && m.toolCalls.length)) {
+      const x = window.FileAccess ? window.FileAccess.serializeMessage(conv.messages, j, upTo, keepTools, server && server.backend) : null;
+      if (x) out.push(x);
+      continue;
+    }
     if (m.role === "assistant" && !m.content) continue;
     // PHASE3-IMAGES: serialize attachments per backend format.
     if (Array.isArray(m.images) && m.images.length) {
@@ -346,15 +378,49 @@ function buildApiMessages(conv, upTo) {
       out.push({ role: m.role, content: m.content });
     }
   }
+  if (opts && typeof opts.finalNote === "string" && opts.finalNote) out.push({ role: "user", content: opts.finalNote });
+  return joinSameSide(out);
+}
+
+// A reply stopped before any text is left out above, which puts two user messages in a row.
+// Some chat templates refuse a conversation whose turns do not alternate, so two messages in a
+// row from the same side are sent as one. Messages that carry tool calls or results are never
+// joined.
+function joinSameSide(list) {
+  const out = [];
+  for (const m of list) {
+    const prev = out[out.length - 1];
+    const plain = (x) => (x.role === "user" || x.role === "assistant") && !x.tool_calls && !x.tool_call_id;
+    if (prev && prev.role === m.role && plain(prev) && plain(m)) out[out.length - 1] = joinTwoMessages(prev, m);
+    else out.push(m);
+  }
   return out;
 }
 
-async function startGeneration(conv) {
+function joinTwoMessages(a, b) {
+  const joined = { role: a.role };
+  if (typeof a.content === "string" && typeof b.content === "string") {
+    joined.content = [a.content, b.content].filter(Boolean).join("\n\n");
+  } else {
+    // OpenAI-style parts (text and images): a plain string becomes a text part.
+    const parts = (x) => (Array.isArray(x.content) ? x.content : x.content ? [{ type: "text", text: String(x.content) }] : []);
+    joined.content = parts(a).concat(parts(b));
+  }
+  // Ollama keeps a message's images beside its text.
+  if (Array.isArray(a.images) || Array.isArray(b.images)) joined.images = (a.images || []).concat(b.images || []);
+  return joined;
+}
+
+async function startGeneration(conv, opts) {
   streamMsg = { role: "assistant", content: "" };
   conv.messages.push(streamMsg);
   streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   generating = true;
-  const apiMessages = buildApiMessages(conv, conv.messages.length - 1);
+  // FILE-ACCESS: the tools are offered when any are on (opts.noTools: not this time;
+  // opts.keepToolHistory and opts.finalNote: see buildApiMessages).
+  const useTools = !!(window.FileAccess && window.FileAccess.toolsOn(opts));
+  const keepToolHistory = !!(opts && opts.keepToolHistory);
+  const apiMessages = buildApiMessages(conv, conv.messages.length - 1, useTools, opts);
   updateComposer();
   renderConversation();
   scrollToEnd(true);
@@ -370,6 +436,8 @@ async function startGeneration(conv) {
       temperature: Number(settings.temperature),
       // PHASE3-CTX: 0 means "use the server's default context window".
       contextLength: Number(settings.contextLength) || 0,
+      useTools,
+      keepToolHistory,
     });
   } catch (e) {
     streamMsg.error = String((e && e.message) || e);
@@ -404,12 +472,12 @@ function regenerate() {
   if (!conv || !conv.messages.length) return;
   if (!server || !model) { openSettings(); return; }
   const last = conv.messages[conv.messages.length - 1];
-  if (last.role === "assistant") {
-    conv.messages.pop();
-    if (!conv.messages.length || conv.messages[conv.messages.length - 1].role !== "user") {
-      conv.messages.push(last);
-      return;
-    }
+  if (last.role !== "user") {
+    // FILE-ACCESS: the whole last reply goes, tool steps included, back to the user's message.
+    let k = conv.messages.length;
+    while (k > 0 && conv.messages[k - 1].role !== "user") k--;
+    if (k === 0) return;
+    conv.messages.length = k;
     saveConvs();
   }
   startGeneration(conv);
@@ -441,18 +509,48 @@ window.api.onError((d) => {
 });
 window.api.onDone((d) => {
   if (!generating || d.id !== streamId) return;
+  // FILE-ACCESS: a reply that calls tools does not end the turn, unless the user pressed Stop
+  // on it: the reply can end in the main process before Stop gets there, and then its calls
+  // come anyway. They are not run; the turn ends as if Stop had cut the reply.
+  if (d.id !== stoppedStreamId && Array.isArray(d.toolCalls) && d.toolCalls.length && streamMsg && window.FileAccess) {
+    window.FileAccess.continueWithTools(d.toolCalls);
+    return;
+  }
   finishStream();
   // PHASE3-NOTIFY: ping when the reply finished while the window was away.
   if (!document.hasFocus()) notifyDone();
 });
 
 $("sendBtn").addEventListener("click", () => send());
-$("stopBtn").addEventListener("click", () => { if (generating && streamId) window.api.stopChat(streamId); });
+// FILE-ACCESS: while tools run there is no stream; Stop and Esc end the tool steps. With
+// neither a stream nor tool steps, nothing can end the turn any more, so Stop ends it here.
+function stopReply() {
+  if (!generating) return;
+  if (window.FileAccess && window.FileAccess.stop()) return;
+  if (streamId) {
+    stoppedStreamId = streamId;
+    window.api.stopChat(streamId);
+  } else finishStream();
+}
+$("stopBtn").addEventListener("click", stopReply);
 inputEl.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
+// Esc closes the dialog or overlay that is open (the image viewer, the Prompt dialog,
+// Settings) and does nothing else; only with none open does it stop the reply. Fields that
+// use Esc themselves (editing a message, renaming a chat, the search box) keep the key, and
+// so does a keyboard that is composing text (an IME).
+function closeOverlay() {
+  const viewers = document.querySelectorAll(".img-overlay");
+  if (viewers.length) { viewers[viewers.length - 1].remove(); return true; }
+  if (promptModal && !promptModal.classList.contains("hidden")) { closePromptModal(); return true; }
+  if (!$("settingsOverlay").classList.contains("hidden")) { closeSettings(); return true; }
+  return false;
+}
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && generating && streamId) window.api.stopChat(streamId);
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+  if (closeOverlay()) return;
+  stopReply();
 });
 function autoGrow() {
   inputEl.style.height = "auto";
@@ -573,9 +671,16 @@ function toast(msg) {
 
 function convToMarkdown(conv) {
   const lines = ["# " + (conv.title || "Chat"), "", "*Exported from Local LLM Chat - " + new Date().toLocaleString() + "*", ""];
+  let prevRole = "";
   for (const m of conv.messages) {
-    lines.push("## " + (m.role === "user" ? "You" : "Assistant"), "");
-    lines.push(m.content && m.content.length ? m.content : "*(empty)*", "");
+    // FILE-ACCESS: tool results are summed up under the reply that asked for them, and the
+    // replies of one turn (split by tool calls) share one heading, as in the chat.
+    if (m.role === "tool") continue;
+    const calls = Array.isArray(m.toolCalls) && m.toolCalls.length ? m.toolCalls : null;
+    if (!(m.role === "assistant" && prevRole === "assistant")) lines.push("## " + (m.role === "user" ? "You" : "Assistant"), "");
+    prevRole = m.role;
+    if (m.content || !calls) lines.push(m.content && m.content.length ? m.content : "*(empty)*", "");
+    if (calls && window.FileAccess) lines.push(...window.FileAccess.exportLines(m, conv), "");
     if (Array.isArray(m.images) && m.images.length) lines.push("*(images attached: " + m.images.length + ")*", "");
   }
   return lines.join("\n");
@@ -1180,8 +1285,6 @@ function injectPromptBtn() {
   topbar.appendChild(btn);
 }
 
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && promptModal && !promptModal.classList.contains("hidden")) closePromptModal();
-});
+// Esc closes the dialog too: see closeOverlay, next to Stop.
 
 injectPromptBtn();

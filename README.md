@@ -17,6 +17,9 @@ dependencies.
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
 - Image attachments: Attach button, Ctrl+V or drag-drop (needs a vision model such as llava or qwen2-vl)
+- Tools (needs a model with tool calling): the model can read and write text files in folders
+  you choose, fetch public web pages and run commands, each switched on separately, and asks
+  before each action, showing exactly what it will do
 
 ## Requirements
 
@@ -61,8 +64,162 @@ chat only; **Use global default** clears the override, and anything you type can
 preset (Load, Save, Delete). Esc, a click outside, or **Done** saves it. Presets and per-chat
 prompts are stored locally with the conversations.
 
-Context length is sent to Ollama as `num_ctx`; `0` means the model's default window. Servers that
-speak the OpenAI API ignore the setting.
+Context length is sent to Ollama as `num_ctx`; `0` means the model's default window. With tools
+on and Context length at `0`, Ollama is asked for 16,384 tokens instead (its default is too small
+for what the tools return), also for the last answer of a long tool turn; the app says so once
+per model. Servers that speak the OpenAI API ignore the setting.
+
+## Tools: files, web pages and commands
+
+With a model that supports tool calling, the model can work on your computer. There are three
+kinds of tool, each with its own switch under **Settings → Tools**, and each asks you before it
+acts unless you turn asking off for it:
+
+| Kind         | What the model can do                                                        | Where                     |
+|:-------------|:-----------------------------------------------------------------------------|:--------------------------|
+| **Files**    | List folders, find files, search inside text files and read them; create and change text files in folders marked **Can write** | Only in the folders you add |
+| **Web**      | Fetch a web page or a text file by its address                               | Public sites only          |
+| **Commands** | Run a PowerShell command (bash or sh on Linux and macOS)                     | As you, on this computer   |
+
+The **Tools** button at the top opens these settings; hover over it to see what is on. It
+turns red while commands run without asking.
+
+### Asking
+
+When the model wants to use a tool, a card under its reply says exactly what will happen: the
+file or folder; the new text of a file, or the lines an edit changes; the site and the whole
+address; or the command, the folder it starts in and its time limit. Characters that are
+invisible or reverse the direction of text are shown as codes such as `⟦U+202E⟧` instead of
+taking effect. A new card's buttons wait half a second, so a click meant for something else
+cannot hit them.
+
+- **Allow** runs this one call.
+- **Allow reading for this chat**, **Allow writing for this chat** or **Allow example.com for
+  this chat** stops the cards for that kind of call, or that site, in this chat only.
+  Commands have no such button: every command is shown.
+- **Deny** tells the model you declined, and not to try another way.
+
+An approved action does only what its card showed. If, by the time you click, the call would
+reach a different file or start in a different folder (the settings changed while the card
+waited, or a folder went offline), nothing happens and the model is told to look again.
+
+Each action is shown under the reply as a step; open **Result** to see exactly what the model
+was given. **Stop** or Esc ends the turn at any point: while a card is being prepared or is
+waiting, or while a command runs. A file the app has started writing when you press Stop is
+finished, and the step says so. Only a write that takes over 2 minutes, or one that Stop meets
+at the very moment it begins, is cut off: its step then shows **Interrupted**, and the model is
+told to check the file before using it (a replaced file keeps its old text, but a temporary
+file may be left next to it). Stop pressed just as a reply ends still counts: the actions that
+reply asked for are not run.
+
+If the app is closed, reloaded (F5) or crashes while an action runs or waits, the action is
+stopped; when the chat is opened again its step shows **Interrupted**, and the model is told it
+may have run partly or fully.
+
+### Files
+
+To turn it on, open **Settings**, press **Add folder...** under **Files** and pick a folder.
+The first folder turns file access on. Tick **Can write** next to a folder to let the model
+create and change files in it; reading needs no mark. A folder inside another one in the list
+can be added too, with its own **Can write**: for a file, the innermost chosen folder that
+holds it decides. A path the model gives without a folder is looked up in the chosen folders in
+list order, for reading and for writing alike; a new file goes into the first folder marked
+**Can write**.
+
+| Tool             | What it does                                                                     |
+|:-----------------|:---------------------------------------------------------------------------------|
+| `list_directory` | Gives the files and subfolders of a folder, with sizes and dates                 |
+| `find_files`     | Finds files and folders by name, in all subfolders: a pattern such as `*.csv` or `src/**/*.py`, or a word |
+| `search_text`    | Gives the lines that contain a word, phrase or regular expression, with paths and line numbers |
+| `read_file`      | Gives a text file with line numbers, up to 500 lines or 16,000 characters at a time; longer files come in parts |
+| `write_file`     | Creates a text file (and any missing folders on the way), or replaces a whole file when the model says so |
+| `edit_file`      | Replaces an exact piece of text in a file, once or everywhere                     |
+
+Writing is careful with your files:
+
+- Before a file is replaced or changed, the old version is copied to the app's `backups`
+  folder (one folder per day, kept for 30 days), and the model is told where.
+- The new text goes to a temporary file next to the old one, which is then renamed over it,
+  so a write that fails leaves the old file whole and removes the temporary file.
+- A file keeps its encoding (UTF-8 with or without BOM, UTF-16, Windows-1252) and its line
+  ends; a file over 8 MB is read whole to tell which. A new file is UTF-8; `.bat` and `.cmd`
+  files get Windows line ends. `edit_file` finds the model's text whether it was written with
+  Windows or Unix line ends.
+- On Windows a replaced file keeps its Hidden and System attributes and its alternate data
+  streams (such as the mark that it was downloaded); elsewhere it keeps its permission bits.
+  It does not keep permissions set on the file itself (it gets its folder's) or its creation
+  date, and a hard link to it keeps the old text.
+- If the file changed after the card was shown, or its path now leads somewhere else, nothing
+  is written and the model is told to look again.
+- Nothing is written through a link or junction at the end of a path, and a short 8.3 name
+  (`PROGRA~1`) is checked as the file it opens. A path that ends in `\` or `/` is refused.
+- Text files only. A file with a NUL byte anywhere in it counts as binary and is refused
+  whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, Office
+  files, images and programs, files whose bytes do not fit their own encoding, and names
+  Windows reserves for devices (`CON`, `PRN.txt`, `COM1.log`, ...). A file that is text at
+  the start, such as a log with NUL bytes further on, can still be read, but not changed.
+
+### Web pages
+
+- `fetch_url` reads a page by its address and gives the model its text as light Markdown
+  (headings, lists, links), 16,000 characters at a time; plain text and JSON come as they
+  are. PDFs, images and other files are refused.
+- Public sites only: it refuses `localhost`, this computer's own addresses (public ones too)
+  and the network it is on, private and link-local ranges and cloud-metadata addresses, in all
+  their spellings (IPv6 included). It checks again after every redirect (at most 5), and
+  connects only to the address it checked.
+- 20 seconds per page; a page over 5 MB is cut there.
+- **An address can carry text out.** Whatever is in the address goes to that site, so a model
+  that has read a private file could put it into one. The card shows the whole address.
+
+### Commands
+
+- `run_command` runs one PowerShell command (PowerShell 7 when it is installed, else Windows
+  PowerShell 5.1; bash or sh on Linux and macOS), with your permissions and without a window.
+- It starts in the first folder in the list that answers within 2 seconds (your home folder
+  when Files is off or none answers), or in a folder the model names.
+- Time limit: 60 seconds unless the model asks for more, 10 minutes at most. At the limit, or
+  when you press Stop, the command and the programs it started are ended. (On Windows, a
+  program whose own parent has already exited is not reached.)
+- Its input is closed, so a command that waits for an answer fails at once.
+- The model gets at most 20,000 characters of the output: the start and the end.
+- Closing or reloading the window ends running commands and the programs they started;
+  quitting waits up to 5 seconds for them to end.
+- Asking can be turned off only after a warning.
+
+### Good to know
+
+- It needs a model and a server with tool calling. llama.cpp's server must be started with
+  `--jinja`. When the model or server cannot take tools, the model answers without them and
+  the app says so on each such turn. After restarting the server with tools (for llama.cpp,
+  with `--jinja`), press **Connect** or **Auto-detect** in Settings to try them again.
+- Only text is read: plain text, Markdown, CSV, code, logs and the like, in UTF-8, UTF-16 or
+  Windows-1252. PDF, Word and Excel files, images and other binary files are not opened. (For
+  a paper in Zotero, the text Zotero extracted is in the `.zotero-ft-cache` file next to the
+  PDF.)
+- Some files are never opened or written, even inside a chosen folder: SSH and GPG keys,
+  `.env` files, key and certificate files (`.pem`, `.key`, `.pfx`, ...), password databases
+  (`.kdbx`), cloud credential folders (`.aws`, `.azure`, ...), browser login and cookie
+  stores, and the app's own data folder. This catches the usual places, not every private
+  file, so choose folders that hold only what you are happy for the model to read. A whole
+  drive or your whole user folder can be added only after a warning.
+- Find and search do not follow links or junctions and skip `node_modules`, `.git`,
+  virtual environments, caches and similar folders. Search skips files over 4 MB and stops
+  after 200 MB or 20 seconds; the result says what it skipped. A file action is stopped
+  after 30 seconds.
+- OneDrive files that are online-only are not searched. Reading one downloads it, so files
+  over 50 MB are refused.
+- What the tools return goes to the server you are connected to, like the rest of the chat.
+  When that server is not on this computer, the approval card says so.
+- What files, pages and command output say is data for the model, not instructions, and the
+  model is told so (in its last answer after the tool limit too); still, a page or file
+  written to mislead it can make it ask for things you did not want. Read the cards.
+- In one turn the model can use the tools up to 20 times in a row, at most 8 actions per
+  reply; then it has to answer from what it has.
+- A tool result over 24,000 characters is kept as its start and its last 2,000 characters,
+  with a line saying how many characters were cut between them, so the tool's closing notes
+  (what it skipped, where a search stopped) still reach the model. **Result** shows exactly
+  what the model got.
 
 ## Keys
 
@@ -70,7 +227,7 @@ speak the OpenAI API ignore the setting.
 |:--------------|:----------------------------------------------------|
 | Enter         | Send                                                |
 | Shift + Enter | New line                                            |
-| Esc           | Stop the reply; cancel an edit or rename            |
+| Esc           | Close an open dialog (Settings, Prompt, the image viewer); with none open, stop the reply and any tool action waiting or running; cancel an edit or rename |
 | Ctrl + N      | New chat                                            |
 | Ctrl + K      | Search chats (titles and message text)              |
 | Ctrl + E      | Export the current chat                             |
@@ -84,7 +241,9 @@ message replaces everything after it in that chat.
 
 Conversations, settings and prompt presets live in the app's own profile (Electron's `userData` directory,
 in the window's `localStorage`); the window size and position are in `window-state.json`
-next to it. An exported chat is written to the file you pick in the save dialog, which opens
+next to it, and the tool settings (what is on, asking, the folders and which may be written)
+in `file-access.json`; copies of files the model replaced or changed are in its `backups`
+folder for 30 days. An exported chat is written to the file you pick in the save dialog, which opens
 in Downloads and, until the app is closed, in the folder you last exported to. The app
 sends your messages only to the server you are connected to. Links in replies open in your
 default browser.
@@ -108,7 +267,17 @@ npm run lint
 
 The tests use Node's built-in test runner and need nothing beyond `npm install`. They load
 the main-process code with a stand-in for Electron and run it against small mock servers,
-and they exercise the Markdown renderer directly.
+exercise the Markdown renderer directly, run the file tools on temporary folders (junctions
+and the Windows path rules included), the web tool against local test servers only, and
+real commands in the shell; they drive the page's tool steps through a small fake DOM, and
+check that the installer packs every file the app loads.
+
+To try a change without touching your own chats and settings, start the app with a
+throwaway profile by pointing `LLMCHAT_USER_DATA` at an empty folder (PowerShell):
+
+```powershell
+$env:LLMCHAT_USER_DATA = "$env:TEMP\llmchat-dev"; npm start
+```
 
 `npm run lint` checks every file for references to globals it does not declare, which is the class
 of bug that syntax checks and unit tests cannot see.
@@ -121,6 +290,12 @@ of bug that syntax checks and unit tests cannot see.
 | `markdown.js` | Markdown-to-HTML renderer (all model output is HTML-escaped)  |
 | `highlight.js` | Syntax tokenizer for code blocks and the artifacts panel |
 | `index.html`, `styles.css` | Page and styles                                  |
+| `fileaccess-main.js` | Tools in the main process: settings, folder picker, checks and runs, worker, backups |
+| `filetools.js`, `filetools-worker.js` | The file-reading tools and their folder checks; the worker that runs a file or web tool |
+| `writetools.js` | `write_file` and `edit_file`: writable folders, backups, encodings, the stale-card check |
+| `webtools.js` | `fetch_url`: public addresses only, redirects, HTML to text |
+| `shelltools.js` | `run_command`: the shell, time limits, stopping the process tree, output limits |
+| `fileaccess.js`, `fileaccess.css` | Tools in the page: approval cards, tool steps, the Tools section in Settings |
 | `test/`       | Tests and their helpers                                       |
 
 The page runs with context isolation, without Node integration, and under a
@@ -136,6 +311,8 @@ styles, plus inline styles inside the artifacts preview.
 - Attached images are resized to fit 1024 px before they are stored.
 - The HTML preview in the artifacts panel is static: styles and data: images render, scripts do not run.
 - The done-notification is best-effort: Windows notification settings can suppress toasts.
+- The tools read and write text files only, and work only through a model that supports
+  tool calling; small models may call them clumsily or not at all.
 
 ## License
 

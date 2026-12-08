@@ -1,0 +1,73 @@
+/* FILE-ACCESS: the tool steps under a reply, the approval card, the Tools section in Settings
+   and the Tools button in the top bar (fileaccess.js). */
+
+/* A reply that only called tools has no text; the reply after its results continues the
+   same answer, so it gets no "Assistant" heading of its own. */
+.msg.assistant.tools-only .md:empty { display: none; }
+.msg.assistant.tools-only.streaming .md::after { content: none; }
+.msg.assistant.has-tools { margin-bottom: 10px; }
+.msg.tool + .msg.assistant .who { display: none; }
+
+.fa-steps { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.fa-step { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--bg-elevated); font-size: 12.5px; }
+.fa-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.fa-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--text-muted); }
+.fa-ok .fa-dot { background: var(--ok); }
+.fa-err .fa-dot { background: var(--danger); }
+.fa-step.fa-ask .fa-dot, .fa-run .fa-dot, .fa-wait .fa-dot { background: var(--wait); }
+.fa-step.fa-ask .fa-dot, .fa-run .fa-dot { animation: pulse 1.2s infinite alternate; }
+.fa-off { opacity: .75; }
+.fa-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; }
+.fa-sum { flex-shrink: 1; max-width: 50%; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fa-out { margin-top: 4px; }
+.fa-out summary, .fa-args summary { cursor: pointer; color: var(--text-muted); font-size: 12px; }
+.fa-out pre, .fa-pre { margin: 6px 0 2px; max-height: 320px; overflow: auto; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* The approval card */
+.fa-card { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 8px; background: var(--bg); }
+.fa-card-shell { border-color: var(--danger); }
+.fa-card-q { font-weight: 600; font-size: 13px; margin-bottom: 8px; }
+.fa-rows { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; margin-bottom: 8px; font-size: 12.5px; }
+.fa-k { color: var(--text-muted); }
+.fa-v { font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.fa-cap { color: var(--text-muted); font-size: 12px; margin-top: 4px; }
+.fa-card .fa-pre { max-height: 260px; margin-bottom: 8px; }
+.fa-command { border-color: var(--danger); }
+.fa-diff span { display: block; white-space: pre-wrap; }
+.fa-del { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.fa-add { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.fa-ctx { color: var(--text-muted); }
+.fa-args { margin: 0 0 8px; }
+.fa-card-warn { color: var(--danger); font-size: 12.5px; margin-bottom: 8px; }
+.fa-card-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.fa-card-btns button { padding: 6px 14px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text); font-size: 12.5px; cursor: pointer; }
+.fa-card-btns button:hover { background: var(--bg-hover); }
+.fa-card-btns button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.fa-card-btns button.primary:hover { background: var(--accent-hover); }
+.fa-card-btns button:disabled { opacity: .5; cursor: default; }
+
+/* Settings */
+.fa-section { border-top: 1px solid var(--border); padding-top: 14px; margin: 4px 0 16px; }
+.fa-title { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+.fa-group { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px 2px; margin-bottom: 10px; }
+#settingsCard label.fa-check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; margin-bottom: 10px; cursor: pointer; }
+#settingsCard label.fa-check.fa-sub { margin-left: 20px; font-size: 12.5px; }
+.fa-check input { accent-color: var(--accent); margin: 0; }
+.fa-roots { display: flex; flex-direction: column; gap: 4px; margin: 0 0 10px; }
+.fa-root { display: flex; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 4px 6px 4px 10px; }
+.fa-root-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; }
+.fa-root.missing .fa-root-path { color: var(--danger); }
+.fa-root.silent .fa-root-path { color: var(--wait); }
+#settingsCard label.fa-root-write { display: flex; align-items: center; gap: 4px; margin: 0; font-size: 12px; color: var(--text-muted); white-space: nowrap; cursor: pointer; }
+.fa-root-write input { accent-color: var(--accent); margin: 0; }
+.fa-root-rm { border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 12px; padding: 2px 6px; border-radius: 5px; }
+.fa-root-rm:hover { color: var(--danger); background: var(--bg-hover); }
+.fa-none { color: var(--text-muted); font-size: 12.5px; }
+.fa-section .btnrow { margin-bottom: 12px; }
+.fa-hint { margin: 0 0 10px; font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.fa-hint.fa-warn { color: var(--danger); font-weight: 600; }
+
+/* Top bar */
+#toolsBtn { margin-left: 4px; font: inherit; font-size: 13px; padding: 2px 10px; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+#toolsBtn:hover, #toolsBtn.active { border-color: var(--accent); color: var(--accent); }
+#toolsBtn.danger { border-color: var(--danger); color: var(--danger); }
