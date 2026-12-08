@@ -10,6 +10,9 @@ dependencies.
 - Edit and resend one of your messages, regenerate the last reply, copy any message
 - Export a chat to a Markdown file
 - Model picker (each chat remembers its model), system prompt and temperature
+- Per-chat system prompt with saved presets (the **Prompt** button); a chat with its own prompt highlights the button
+- Context length setting (`num_ctx`, Ollama only) for when the server default is too small
+- A desktop notification when a reply finishes while the window is not focused
 - Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
@@ -50,6 +53,17 @@ A server is recognised by its model list: `GET /api/tags` (Ollama) or `GET /v1/m
 (OpenAI-compatible). Chat requests go to `/api/chat` or `/v1/chat/completions`. API keys are
 not supported, so services that need one will not work.
 
+## Prompts and settings
+
+The global system prompt, temperature and context length live in **Settings**. The **Prompt**
+button in the top bar edits the current chat's own prompt, which overrides the global one for that
+chat only; **Use global default** clears the override, and anything you type can be kept as a named
+preset (Load, Save, Delete). Esc, a click outside, or **Done** saves it. Presets and per-chat
+prompts are stored locally with the conversations.
+
+Context length is sent to Ollama as `num_ctx`; `0` means the model's default window. Servers that
+speak the OpenAI API ignore the setting.
+
 ## Keys
 
 | Key           | Action                                              |
@@ -68,7 +82,7 @@ message replaces everything after it in that chat.
 
 ## Where things are stored
 
-Conversations and settings live in the app's own profile (Electron's `userData` directory,
+Conversations, settings and prompt presets live in the app's own profile (Electron's `userData` directory,
 in the window's `localStorage`); the window size and position are in `window-state.json`
 next to it. An exported chat is written to the file you pick in the save dialog, which opens
 in Downloads and, until the app is closed, in the folder you last exported to. The app
@@ -89,11 +103,15 @@ platforms, run from source.
 
 ```sh
 npm test
+npm run lint
 ```
 
 The tests use Node's built-in test runner and need nothing beyond `npm install`. They load
 the main-process code with a stand-in for Electron and run it against small mock servers,
 and they exercise the Markdown renderer directly.
+
+`npm run lint` checks every file for references to globals it does not declare, which is the class
+of bug that syntax checks and unit tests cannot see.
 
 | File          | Role                                                          |
 |:--------------|:--------------------------------------------------------------|
@@ -106,7 +124,8 @@ and they exercise the Markdown renderer directly.
 | `test/`       | Tests and their helpers                                       |
 
 The page runs with context isolation, without Node integration, and under a
-Content-Security-Policy that allows only the app's own scripts and styles.
+Content-Security-Policy that allows only the app's own scripts and
+styles, plus inline styles inside the artifacts preview.
 
 ## Limitations
 
@@ -116,6 +135,7 @@ Content-Security-Policy that allows only the app's own scripts and styles.
 - Editing a message that has images drops the images from the resent message.
 - Attached images are resized to fit 1024 px before they are stored.
 - The HTML preview in the artifacts panel is static: styles and data: images render, scripts do not run.
+- The done-notification is best-effort: Windows notification settings can suppress toasts.
 
 ## License
 
