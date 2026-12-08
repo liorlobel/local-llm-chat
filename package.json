@@ -4,6 +4,7 @@
     "main": "main.js",
     "scripts": {
         "start": "electron .",
+        "test": "node --test test/stream.test.js",
         "dist": "electron-builder --win nsis"
     },
     "devDependencies": {

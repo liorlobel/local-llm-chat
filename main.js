@@ -137,7 +137,8 @@ async function streamChat(payload) {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, data);
   };
 
-  let doneSent = false;
+  let finished = false;  // the server sent its end-of-stream marker
+  let errorSent = false; // chat-error went out, which already ends the turn for the renderer
   try {
     let url;
     let body;
@@ -195,21 +196,23 @@ async function streamChat(payload) {
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
-        if (handleLine(line)) { doneSent = true; break; }
+        if (handleLine(line)) { finished = true; break; }
       }
-      if (doneSent) break;
+      if (finished) break;
     }
-    if (!doneSent && buf.trim()) handleLine(buf.trim());
+    if (!finished && buf.trim()) handleLine(buf.trim());
   } catch (err) {
     if (err && err.name === "AbortError") {
       // User pressed Stop - the finally block sends chat-done.
     } else {
       send("chat-error", { id, error: String((err && err.message) || err) });
-      doneSent = true;
+      errorSent = true;
     }
   } finally {
     activeStreams.delete(id);
-    if (!doneSent) send("chat-done", { id });
+    // Every turn ends with exactly one of chat-error or chat-done, however the stream
+    // stopped: end-of-stream marker, connection closed, or aborted by the user.
+    if (!errorSent) send("chat-done", { id });
   }
 }
 
