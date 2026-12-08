@@ -84,6 +84,14 @@ acts unless you turn asking off for it:
 The **Tools** button at the top opens these settings; hover over it to see what is on. It
 turns red while commands run without asking.
 
+### Auto
+
+The **Auto** switch (a button in the top bar, and a box at the top of the tools settings)
+lets the model use its tools without asking: no card, the calls run as they come. Turning it
+on asks you to confirm first, and the **Tools** button turns red while it is on, so you can
+see at a glance that calls run without asking. **Stop** or Esc still ends the turn at any
+point, and the setting is remembered across restarts.
+
 ### Asking
 
 When the model wants to use a tool, a card under its reply says exactly what will happen: the
