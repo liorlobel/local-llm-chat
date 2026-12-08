@@ -1,0 +1,31 @@
+# Release: on any v* tag, lint + test, build the Windows installer, and attach it
+# to (or create) the GitHub Release for that tag. Native windows-latest runner,
+# because the NSIS build is easiest there.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run dist
+      - name: Attach installer to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
