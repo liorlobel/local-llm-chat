@@ -39,75 +39,7 @@ $("themeBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light");
 });
 
-/* ---------------- markdown ---------------- */
-function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-function inline(s) {
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (mm, text, url) => {
-    if (!/^https?:\/\//i.test(url)) return mm;
-    return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + "</a>";
-  });
-  return s;
-}
-function renderMarkdown(src) {
-  const codeBlocks = [];
-  const lines = String(src).split("\n");
-  const kept = [];
-  let inCode = false, buf = [], fenceLang = "";
-  for (const line of lines) {
-    const t = line.trim();
-    if (t.slice(0, 3) === "```") {
-      if (!inCode) { inCode = true; buf = []; fenceLang = t.slice(3).trim(); }
-      else {
-        inCode = false;
-        codeBlocks.push({ lang: fenceLang, text: buf.join("\n") });
-        kept.push("\u0000C" + (codeBlocks.length - 1) + "\u0000");
-      }
-      continue;
-    }
-    if (inCode) { buf.push(line); continue; }
-    kept.push(line);
-  }
-  if (inCode) {
-    codeBlocks.push({ lang: fenceLang, text: buf.join("\n") });
-    kept.push("\u0000C" + (codeBlocks.length - 1) + "\u0000");
-  }
-  const blocks = [];
-  let para = [], listTag = null, listItems = [];
-  const flushPara = () => {
-    if (para.length) { blocks.push("<p>" + para.map(inline).join("<br>") + "</p>"); para = []; }
-  };
-  const flushList = () => {
-    if (listTag) {
-      blocks.push("<" + listTag + ">" + listItems.map((x) => "<li>" + inline(x) + "</li>").join("") + "</" + listTag + ">");
-      listTag = null; listItems = [];
-    }
-  };
-  for (const raw of kept) {
-    if (raw.indexOf("\u0000C") === 0) { flushPara(); flushList(); blocks.push(raw); continue; }
-    if (!raw.trim()) { flushPara(); flushList(); continue; }
-    let m = raw.match(/^(#{1,4})\s+(.*)$/);
-    if (m) { flushPara(); flushList(); const n = m[1].length; blocks.push("<h" + n + ">" + inline(escapeHtml(m[2])) + "</h" + n + ">"); continue; }
-    m = raw.match(/^\s*[-*]\s+(.*)$/);
-    if (m) { flushPara(); if (listTag !== "ul") { flushList(); listTag = "ul"; } listItems.push(escapeHtml(m[1])); continue; }
-    m = raw.match(/^\s*\d+[.)]\s+(.*)$/);
-    if (m) { flushPara(); if (listTag !== "ol") { flushList(); listTag = "ol"; } listItems.push(escapeHtml(m[1])); continue; }
-    flushList();
-    para.push(escapeHtml(raw));
-  }
-  flushPara(); flushList();
-  let html = blocks.join("\n");
-  html = html.replace(/\u0000C(\d+)\u0000/g, (mm, i) => {
-    const b = codeBlocks[+i];
-    return '<div class="codeblock"><div class="codebar"><span>' + escapeHtml(b.lang || "code") +
-      '</span><button class="copybtn" type="button">Copy</button></div><pre><code>' + escapeHtml(b.text) + "</code></pre></div>";
-  });
-  return html;
-}
+/* Markdown rendering lives in markdown.js (loaded before this file); it provides renderMarkdown(). */
 
 /* ---------------- rendering ---------------- */
 const messagesEl = $("messages");

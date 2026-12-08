@@ -62,9 +62,22 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 /* ---------- markdown ---------- */
 .md p { margin: 0 0 10px; }
 .md p:last-child { margin-bottom: 0; }
-.md h1, .md h2, .md h3, .md h4 { margin: 14px 0 8px; line-height: 1.3; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 14px 0 8px; line-height: 1.3; }
+.md h5, .md h6 { font-size: 1em; }
 .md ul, .md ol { margin: 0 0 10px; padding-left: 24px; }
 .md li { margin-bottom: 3px; }
+.md li > ul, .md li > ol { margin: 3px 0 0; }
+.md li > p { margin-bottom: 6px; }
+.md li > .codeblock { margin: 6px 0; }
+.md blockquote { margin: 0 0 10px; padding: 2px 0 2px 12px; border-left: 3px solid var(--border); color: var(--text-muted); }
+.md blockquote > :last-child { margin-bottom: 0; }
+.md hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+.tablewrap { margin: 0 0 10px; overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 13.5px; }
+.md th, .md td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; }
+.md th { background: var(--bg-elevated); font-weight: 600; }
+.md .al-c { text-align: center; }
+.md .al-r { text-align: right; }
 .md a { color: var(--accent); }
 .md code { background: var(--code-bg); border: 1px solid var(--border); padding: 1px 5px; border-radius: 5px; font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; }
 .codeblock { margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
