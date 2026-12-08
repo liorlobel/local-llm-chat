@@ -237,6 +237,17 @@ Writing is careful with your files:
 New chat, export, search and reload are also in the **File** and **View** menus. Editing a
 message replaces everything after it in that chat.
 
+## Updating
+
+The installed Windows app updates itself: **Settings → Updates → Check for updates**, then
+**Download**, then **Restart and update** (or just close the app: it installs as it closes).
+Nothing is checked or downloaded until you press a button. Updates come from this
+repository's GitHub releases over HTTPS, and each download is checked against the release's
+SHA-512. The installer is not code-signed, so this trusts whoever can publish releases here.
+
+Version 1.1.0 and older have no update button: install a newer version by hand once. A copy
+run from source updates with `git pull` (and `npm install` when `package.json` changed).
+
 ## Where things are stored
 
 Conversations, settings and prompt presets live in the app's own profile (Electron's `userData` directory,
@@ -246,7 +257,7 @@ in `file-access.json`; copies of files the model replaced or changed are in its 
 folder for 30 days. An exported chat is written to the file you pick in the save dialog, which opens
 in Downloads and, until the app is closed, in the folder you last exported to. The app
 sends your messages only to the server you are connected to. Links in replies open in your
-default browser.
+default browser. A downloaded update waits in `%LOCALAPPDATA%local-llm-chat-updater`.
 
 ## Build a Windows installer
 
@@ -257,6 +268,9 @@ npm run dist
 This writes an NSIS installer to `dist/`. It is not code-signed, so Windows may show a
 SmartScreen warning when it is run. Only a Windows target is configured; on other
 platforms, run from source.
+
+Pushing a `v*` tag builds the installer on GitHub and attaches it to that tag's release,
+with `latest.yml` and the installer's blockmap, which the app's updater reads.
 
 ## Development
 
@@ -270,7 +284,8 @@ the main-process code with a stand-in for Electron and run it against small mock
 exercise the Markdown renderer directly, run the file tools on temporary folders (junctions
 and the Windows path rules included), the web tool against local test servers only, and
 real commands in the shell; they drive the page's tool steps through a small fake DOM, and
-check that the installer packs every file the app loads.
+check that the installer packs every file the app loads and that releases carry what the
+updater needs.
 
 To try a change without touching your own chats and settings, start the app with a
 throwaway profile by pointing `LLMCHAT_USER_DATA` at an empty folder (PowerShell):
@@ -296,6 +311,7 @@ of bug that syntax checks and unit tests cannot see.
 | `webtools.js` | `fetch_url`: public addresses only, redirects, HTML to text |
 | `shelltools.js` | `run_command`: the shell, time limits, stopping the process tree, output limits |
 | `fileaccess.js`, `fileaccess.css` | Tools in the page: approval cards, tool steps, the Tools section in Settings |
+| `updates.js`, `updates-ui.js` | Updating from GitHub releases (electron-updater), and Settings > Updates |
 | `test/`       | Tests and their helpers                                       |
 
 The page runs with context isolation, without Node integration, and under a

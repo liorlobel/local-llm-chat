@@ -9,6 +9,8 @@ if (process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") {
 
 // FILE-ACCESS: lets the model read files in folders chosen in Settings (fileaccess-main.js).
 const fileAccess = require("./fileaccess-main");
+// Upgrading the app from its GitHub releases (updates.js, Settings > Updates).
+const { createUpdates } = require("./updates");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -399,6 +401,21 @@ ipcMain.handle("chat:stop", (_e, id) => {
   const c = activeStreams.get(id);
   if (c) c.abort();
 });
+
+// ---------- upgrading the app ----------
+
+const updates = createUpdates({
+  app,
+  load: () => require("electron-updater").autoUpdater,
+  send: (state) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("update:state", state);
+  },
+  isBusy: () => activeStreams.size > 0 || fileAccess.anyRunning(),
+});
+ipcMain.handle("update:get", () => updates.state());
+ipcMain.handle("update:check", () => updates.check());
+ipcMain.handle("update:download", () => updates.download());
+ipcMain.handle("update:install", () => updates.install());
 
 // ---------- app lifecycle ----------
 
