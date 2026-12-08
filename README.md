@@ -256,6 +256,9 @@ SHA-512. The installer is not code-signed, so this trusts whoever can publish re
 Version 1.1.0 and older have no update button: install a newer version by hand once. A copy
 run from source updates with `git pull` (and `npm install` when `package.json` changed).
 
+The installed app opens only one window: starting it again brings that window forward, so
+installing an update cannot close a second one.
+
 ## Where things are stored
 
 Conversations, settings and prompt presets live in the app's own profile (Electron's `userData` directory,
