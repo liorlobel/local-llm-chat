@@ -8,4 +8,6 @@ contextBridge.exposeInMainWorld("api", {
   onToken: (cb) => ipcRenderer.on("chat-token", (_e, d) => cb(d)),
   onDone: (cb) => ipcRenderer.on("chat-done", (_e, d) => cb(d)),
   onError: (cb) => ipcRenderer.on("chat-error", (_e, d) => cb(d)),
+  exportChat: (payload) => ipcRenderer.invoke("export:chat", payload),
+  onUI: (cb) => ipcRenderer.on("ui:event", (e, d) => cb(d)),
 });

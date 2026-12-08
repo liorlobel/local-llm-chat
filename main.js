@@ -273,3 +273,66 @@ app.whenReady().then(() => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
+
+// PHASE1
+(function () {
+  const { BrowserWindow, Menu, dialog, ipcMain } = require("electron");
+  const fs = require("fs");
+
+  function sendUI(cmd) {
+    const w = BrowserWindow.getFocusedWindow();
+    if (w && !w.isDestroyed()) w.webContents.send("ui:event", { cmd: cmd });
+  }
+
+  ipcMain.handle("export:chat", async (event, payload) => {
+    try {
+      const name = (payload && payload.defaultName) || "chat.md";
+      const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+      const res = await dialog.showSaveDialog(win, {
+        title: "Export chat",
+        defaultPath: name,
+        filters: [{ name: "Markdown", extensions: ["md"] }],
+      });
+      if (res.canceled || !res.filePath) return { saved: false };
+      fs.writeFileSync(res.filePath, String((payload && payload.content) || ""), "utf8");
+      return { saved: true, path: res.filePath };
+    } catch (err) {
+      return { saved: false, error: String((err && err.message) || err) };
+    }
+  });
+
+  const template = [
+    {
+      label: "&File",
+      submenu: [
+        { label: "New Chat", accelerator: "CmdOrCtrl+N", click: () => sendUI("newChat") },
+        { label: "Export Chat", accelerator: "CmdOrCtrl+E", click: () => sendUI("export") },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    },
+    {
+      label: "&Edit",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "&View",
+      submenu: [
+        { label: "Search Chats", accelerator: "CmdOrCtrl+K", click: () => sendUI("search") },
+        { type: "separator" },
+        { role: "reload", accelerator: "F5" },
+        { role: "toggleDevTools" },
+        { role: "togglefullscreen" },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+})();

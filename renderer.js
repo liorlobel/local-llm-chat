@@ -19,6 +19,8 @@ let generating = false;
 let streamId = null;
 let streamMsg = null;
 let renderQueued = false;
+let searchQuery = "";
+let renamingId = null;
 
 const saveConvs = () => localStorage.setItem(LS.convs, JSON.stringify(conversations));
 const saveSettings = () => localStorage.setItem(LS.settings, JSON.stringify(settings));
@@ -41,7 +43,7 @@ $("themeBtn").addEventListener("click", () => {
 
 /* Markdown rendering lives in markdown.js (loaded before this file); it provides renderMarkdown(). */
 
-/* ---------------- rendering ---------------- */
+/* ---------------- rendering helpers ---------------- */
 const messagesEl = $("messages");
 const emptyStateEl = $("emptyState");
 const inputEl = $("input");
@@ -82,55 +84,6 @@ function updateEmptyHint() {
   else hint.textContent = "Connected to " + server.baseUrl + ". Type a message below to start.";
 }
 
-function renderConvList() {
-  const list = $("convList");
-  list.innerHTML = "";
-  for (const conv of conversations) {
-    const item = document.createElement("div");
-    item.className = "conv-item" + (conv.id === currentId ? " active" : "");
-    const title = document.createElement("span");
-    title.className = "conv-title";
-    title.textContent = conv.title || "New chat";
-    const del = document.createElement("button");
-    del.className = "conv-del";
-    del.textContent = "x";
-    del.title = "Delete chat";
-    del.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (generating) return;
-      conversations = conversations.filter((c) => c.id !== conv.id);
-      if (currentId === conv.id) currentId = null;
-      saveConvs(); renderConvList(); renderConversation();
-    });
-    item.append(title, del);
-    item.addEventListener("click", () => {
-      if (generating) return;
-      currentId = conv.id;
-      renderConvList(); renderConversation(); inputEl.focus();
-    });
-    list.appendChild(item);
-  }
-}
-
-function renderConversation() {
-  const conv = currentConv();
-  if (!conv || conv.messages.length === 0) {
-    messagesEl.innerHTML = "";
-    messagesEl.classList.add("hidden");
-    emptyStateEl.classList.remove("hidden");
-    updateEmptyHint();
-    return;
-  }
-  emptyStateEl.classList.add("hidden");
-  messagesEl.classList.remove("hidden");
-  const inner = document.createElement("div");
-  inner.className = "msgs-inner";
-  conv.messages.forEach((m, i) => inner.appendChild(messageEl(m, generating && i === conv.messages.length - 1)));
-  messagesEl.innerHTML = "";
-  messagesEl.appendChild(inner);
-  scrollToEnd(true);
-}
-
 function scheduleStreamRender() {
   if (renderQueued) return;
   renderQueued = true;
@@ -154,42 +107,267 @@ function updateComposer() {
   $("modelSelect").disabled = generating;
 }
 
-/* ---------------- sending ---------------- */
-async function send() {
+/* === PART2-FOLLOWS (setup-7 appends below this line) === */
+
+/* PHASE1-PART2 */
+function timeAgo(ts) {
+  if (!ts) return "";
+  const d = new Date(ts), now = new Date();
+  if (d.toDateString() === now.toDateString()) return "Today " + d.toTimeString().slice(0, 5);
+  if (d.toDateString() === new Date(now.getTime() - 86400000).toDateString()) return "Yesterday";
+  return d.toLocaleDateString();
+}
+function convMatches(conv, q) {
+  if (!q) return true;
+  if ((conv.title || "").toLowerCase().indexOf(q) !== -1) return true;
+  return conv.messages.some((m) => (m.content || "").toLowerCase().indexOf(q) !== -1);
+}
+
+function renderConvList() {
+  const list = $("convList");
+  list.innerHTML = "";
+  const q = searchQuery.trim().toLowerCase();
+  let shown = 0;
+  for (const conv of conversations) {
+    if (!convMatches(conv, q)) continue;
+    shown++;
+    const item = document.createElement("div");
+    item.className = "conv-item" + (conv.id === currentId ? " active" : "");
+    if (renamingId === conv.id) {
+      const inp = document.createElement("input");
+      inp.className = "rename-input";
+      inp.value = conv.title || "";
+      let done = false;
+      const commit = () => {
+        if (done) return;
+        done = true;
+        renamingId = null;
+        const v = inp.value.trim();
+        if (v) { conv.title = v; saveConvs(); }
+        renderConvList();
+      };
+      inp.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") commit();
+        else if (e.key === "Escape") { done = true; renamingId = null; renderConvList(); }
+      });
+      inp.addEventListener("blur", commit);
+      inp.addEventListener("click", (e) => e.stopPropagation());
+      item.appendChild(inp);
+      list.appendChild(item);
+      setTimeout(() => { inp.focus(); inp.select(); }, 0);
+      continue;
+    }
+    const tw = document.createElement("div");
+    const tt = document.createElement("span");
+    tt.textContent = conv.title || "New chat";
+    tw.appendChild(tt);
+    const tm = timeAgo(conv.createdAt);
+    if (tm) { const s = document.createElement("span"); s.className = "conv-time"; s.textContent = tm; tw.appendChild(s); }
+    const del = document.createElement("button");
+    del.className = "conv-del";
+    del.textContent = "x";
+    del.style.cssText = "border:none;background:none;color:inherit;opacity:.5;cursor:pointer;font-size:14px;padding:0 2px;";
+    del.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (generating) return;
+      conversations = conversations.filter((c) => c.id !== conv.id);
+      if (currentId === conv.id) currentId = null;
+      saveConvs(); renderConvList(); renderConversation();
+    });
+    item.title = "Double-click to rename";
+    item.addEventListener("dblclick", () => { if (!generating) { renamingId = conv.id; renderConvList(); } });
+    item.addEventListener("click", () => {
+      if (generating || renamingId) return;
+      currentId = conv.id;
+      renderConvList(); renderConversation(); inputEl.focus();
+    });
+    item.append(tw, del);
+    list.appendChild(item);
+  }
+  if (!shown) {
+    const e2 = document.createElement("div");
+    e2.className = "conv-time";
+    e2.style.cssText = "padding:12px;text-align:center;";
+    e2.textContent = q ? "No chats match." : "No chats yet.";
+    list.appendChild(e2);
+  }
+}
+
+function renderConversation() {
+  const conv = currentConv();
+  const sug = emptyStateEl.querySelector(".suggestions");
+  if (!conv || !conv.messages.length) {
+    messagesEl.innerHTML = "";
+    messagesEl.classList.add("hidden");
+    emptyStateEl.classList.remove("hidden");
+    updateEmptyHint();
+    buildSuggestions();
+    updateScrollBtn();
+    return;
+  }
+  emptyStateEl.classList.add("hidden");
+  if (sug) sug.remove();
+  messagesEl.classList.remove("hidden");
+  const inner = document.createElement("div");
+  inner.className = "msgs-inner";
+  conv.messages.forEach((m, i) => {
+    const el = messageEl(m, generating && i === conv.messages.length - 1);
+    if (!generating) attachActions(el, conv, i, m);
+    inner.appendChild(el);
+  });
+  messagesEl.innerHTML = "";
+  messagesEl.appendChild(inner);
+  if (conv.model && models.indexOf(conv.model) !== -1 && conv.model !== model) {
+    model = conv.model;
+    $("modelSelect").value = model;
+  }
+  scrollToEnd(true);
+  updateScrollBtn();
+}
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
+  return Promise.resolve();
+}
+
+function attachActions(el, conv, i, m) {
+  const bar = document.createElement("div");
+  bar.className = "msg-actions";
+  const copyBtn = document.createElement("button");
+  copyBtn.textContent = "Copy";
+  copyBtn.addEventListener("click", () => {
+    copyText(m.content || "");
+    copyBtn.textContent = "Copied";
+    setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+  });
+  bar.appendChild(copyBtn);
+  if (m.role === "user") {
+    const eb = document.createElement("button");
+    eb.textContent = "Edit";
+    eb.addEventListener("click", () => startEdit(el, i));
+    bar.appendChild(eb);
+  } else if (i === conv.messages.length - 1) {
+    const rb = document.createElement("button");
+    rb.textContent = "Regenerate";
+    rb.addEventListener("click", regenerate);
+    bar.appendChild(rb);
+  }
+  el.appendChild(bar);
+}
+
+function startEdit(el, i) {
+  const conv = currentConv();
+  if (!conv || generating) return;
+  const bubble = el.querySelector(".bubble");
+  if (!bubble) return;
+  const bar = el.querySelector(".msg-actions");
+  if (bar) bar.style.display = "none";
+  const box = document.createElement("div");
+  box.className = "edit-box";
+  const ta = document.createElement("textarea");
+  ta.value = conv.messages[i].content || "";
+  const acts = document.createElement("div");
+  acts.className = "edit-actions";
+  const saveBtn = document.createElement("button");
+  saveBtn.textContent = "Save and resend";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.textContent = "Cancel";
+  acts.append(saveBtn, cancelBtn);
+  box.append(ta, acts);
+  bubble.replaceWith(box);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+  const cancel = () => renderConversation();
+  const save = () => {
+    const v = ta.value.trim();
+    if (!v) return;
+    if (!server || !model) { toast("Connect a server first"); renderConversation(); return; }
+    conv.messages.length = i;
+    if (!conv.createdAt) conv.createdAt = Date.now();
+    saveConvs();
+    send(v);
+  };
+  saveBtn.addEventListener("click", save);
+  cancelBtn.addEventListener("click", cancel);
+  ta.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") cancel();
+    else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
+  });
+}
+
+function buildApiMessages(conv, upTo) {
+  const out = [];
+  if (settings.system && settings.system.trim()) out.push({ role: "system", content: settings.system.trim() });
+  for (let j = 0; j < upTo; j++) {
+    const m = conv.messages[j];
+    if (m.role === "system") continue;
+    if (m.role === "assistant" && !m.content) continue;
+    out.push({ role: m.role, content: m.content });
+  }
+  return out;
+}
+
+async function startGeneration(conv) {
+  streamMsg = { role: "assistant", content: "" };
+  conv.messages.push(streamMsg);
+  streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  generating = true;
+  const apiMessages = buildApiMessages(conv, conv.messages.length - 1);
+  updateComposer();
+  renderConversation();
+  scrollToEnd(true);
+  try {
+    await window.api.startChat({
+      id: streamId,
+      baseUrl: server.baseUrl,
+      backend: server.backend,
+      model: conv.model || model,
+      messages: apiMessages,
+      temperature: Number(settings.temperature),
+    });
+  } catch (e) {
+    streamMsg.error = String((e && e.message) || e);
+    finishStream();
+  }
+}
+
+async function send(textOverride) {
   if (generating) return;
-  const text = inputEl.value.trim();
+  const isOverride = typeof textOverride === "string";
+  const text = (isOverride ? textOverride : inputEl.value).trim();
   if (!text) return;
   if (!server || !model) { openSettings(); return; }
   let conv = currentConv();
   if (!conv) {
-    conv = { id: Date.now(), title: text.slice(0, 48), messages: [] };
+    conv = { id: Date.now(), title: text.slice(0, 48), messages: [], model: model, createdAt: Date.now() };
     conversations.unshift(conv);
     currentId = conv.id;
   }
+  if (!conv.createdAt) conv.createdAt = Date.now();
   conv.messages.push({ role: "user", content: text });
-  saveConvs(); renderConvList();
-  inputEl.value = ""; autoGrow();
-  const assistantMsg = { role: "assistant", content: "" };
-  conv.messages.push(assistantMsg);
-  streamMsg = assistantMsg;
-  streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-  generating = true;
-  updateComposer(); renderConversation(); scrollToEnd(true);
-  const apiMessages = [];
-  if (settings.system && settings.system.trim()) apiMessages.push({ role: "system", content: settings.system.trim() });
-  for (const m of conv.messages) {
-    if (m === assistantMsg) break;
-    apiMessages.push({ role: m.role, content: m.content });
+  saveConvs();
+  if (!isOverride) { inputEl.value = ""; autoGrow(); }
+  renderConvList();
+  startGeneration(conv);
+}
+
+function regenerate() {
+  if (generating) return;
+  const conv = currentConv();
+  if (!conv || !conv.messages.length) return;
+  if (!server || !model) { openSettings(); return; }
+  const last = conv.messages[conv.messages.length - 1];
+  if (last.role === "assistant") {
+    conv.messages.pop();
+    if (!conv.messages.length || conv.messages[conv.messages.length - 1].role !== "user") {
+      conv.messages.push(last);
+      return;
+    }
+    saveConvs();
   }
-  try {
-    await window.api.startChat({
-      id: streamId, baseUrl: server.baseUrl, backend: server.backend,
-      model: model, messages: apiMessages, temperature: Number(settings.temperature),
-    });
-  } catch (e) {
-    assistantMsg.error = String((e && e.message) || e);
-    finishStream();
-  }
+  startGeneration(conv);
 }
 
 function finishStream() {
@@ -198,8 +376,12 @@ function finishStream() {
   if (conv && streamMsg && !streamMsg.content && !streamMsg.error) {
     conv.messages = conv.messages.filter((m) => m !== streamMsg);
   }
-  streamMsg = null; streamId = null;
-  updateComposer(); saveConvs(); renderConvList(); renderConversation();
+  streamMsg = null;
+  streamId = null;
+  updateComposer();
+  saveConvs();
+  renderConvList();
+  renderConversation();
 }
 
 window.api.onToken((d) => {
@@ -217,7 +399,7 @@ window.api.onDone((d) => {
   finishStream();
 });
 
-$("sendBtn").addEventListener("click", send);
+$("sendBtn").addEventListener("click", () => send());
 $("stopBtn").addEventListener("click", () => { if (generating && streamId) window.api.stopChat(streamId); });
 inputEl.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
@@ -231,14 +413,16 @@ function autoGrow() {
 }
 inputEl.addEventListener("input", autoGrow);
 
-/* ---------------- sidebar ---------------- */
-$("newChatBtn").addEventListener("click", () => {
+function newChat() {
   if (generating) return;
   currentId = null;
-  renderConvList(); renderConversation(); inputEl.focus();
-});
+  renamingId = null;
+  renderConvList();
+  renderConversation();
+  inputEl.focus();
+}
+$("newChatBtn").addEventListener("click", newChat);
 
-/* ---------------- server and models ---------------- */
 function setStatus(kind, text) {
   $("statusDot").className = "dot " + kind;
   $("statusText").textContent = text;
@@ -248,10 +432,13 @@ function fillModelSelect() {
   const sel = $("modelSelect");
   sel.innerHTML = "";
   for (const m of models) {
-    const opt = document.createElement("option");
-    opt.value = m; opt.textContent = m;
-    sel.appendChild(opt);
+    const o = document.createElement("option");
+    o.value = m;
+    o.textContent = m;
+    sel.appendChild(o);
   }
+  const conv = currentConv();
+  if (conv && conv.model && models.indexOf(conv.model) !== -1) model = conv.model;
   if (model) sel.value = model;
   $("serverLabel").textContent = server ? server.baseUrl + "  |  " + server.backend : "";
 }
@@ -261,14 +448,16 @@ function setServer(found) {
   if (!models.includes(model)) model = models[0] || "";
   fillModelSelect();
   setStatus("ok", shortHost(found.baseUrl));
-  updateEmptyHint(); updateComposer();
+  updateEmptyHint();
+  updateComposer();
 }
 $("modelSelect").addEventListener("change", () => {
   model = $("modelSelect").value;
   localStorage.setItem(LS.model, model);
+  const conv = currentConv();
+  if (conv) { conv.model = model; saveConvs(); }
 });
 
-/* ---------------- settings ---------------- */
 function openSettings() {
   $("setServerUrl").value = settings.serverUrl || (server ? server.baseUrl : "");
   $("setSystem").value = settings.system || "";
@@ -313,7 +502,6 @@ $("connectBtn").addEventListener("click", async () => {
   if (found) useServerFromSettings(found); else setStatus("bad", "Could not connect to " + url);
 });
 
-/* ---------------- copy buttons ---------------- */
 messagesEl.addEventListener("click", (e) => {
   const btn = e.target.closest(".copybtn");
   if (!btn) return;
@@ -322,17 +510,112 @@ messagesEl.addEventListener("click", (e) => {
   if (!pre) return;
   const text = pre.innerText;
   const done = () => { btn.textContent = "Copied"; setTimeout(() => { btn.textContent = "Copy"; }, 1200); };
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, done);
-  else done();
+  copyText(text).then(done, done);
 });
 
-/* ---------------- boot ---------------- */
-(function boot() {
-  renderConvList(); renderConversation(); autoGrow(); updateComposer();
-  setStatus("wait", "Looking for servers...");
-  (async () => {
-    const found = await window.api.detect(settings.serverUrl || "");
-    if (found) setServer(found);
-    else { setStatus("bad", "No server found"); updateEmptyHint(); updateComposer(); }
-  })();
-})();
+let toastTimer = null;
+function toast(msg) {
+  let t = document.querySelector(".toast");
+  if (!t) { t = document.createElement("div"); t.className = "toast"; document.body.appendChild(t); }
+  t.textContent = msg;
+  t.classList.add("show");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
+}
+
+function convToMarkdown(conv) {
+  const lines = ["# " + (conv.title || "Chat"), "", "*Exported from Local LLM Chat - " + new Date().toLocaleString() + "*", ""];
+  for (const m of conv.messages) {
+    lines.push("## " + (m.role === "user" ? "You" : "Assistant"), "");
+    lines.push(m.content && m.content.length ? m.content : "*(empty)*", "");
+  }
+  return lines.join("\n");
+}
+async function exportCurrentChat() {
+  const conv = currentConv();
+  if (!conv || !conv.messages.length) { toast("Nothing to export"); return; }
+  const name = (conv.title || "chat").replace(/[\\/:*?"<>|]/g, "").slice(0, 60) + ".md";
+  const res = await window.api.exportChat({ defaultName: name, content: convToMarkdown(conv) });
+  if (res && res.saved) toast("Exported to " + res.path);
+  else if (res && res.error) toast("Export failed: " + res.error);
+}
+
+const SUGGESTIONS = [
+  "Explain a concept in simple terms",
+  "Write and explain a code snippet",
+  "Help me draft a short email",
+  "Brainstorm ideas for a weekend project",
+];
+function buildSuggestions() {
+  if (emptyStateEl.querySelector(".suggestions")) return;
+  const wrap = document.createElement("div");
+  wrap.className = "suggestions";
+  for (const s of SUGGESTIONS) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "suggestion-card";
+    card.textContent = s;
+    card.addEventListener("click", () => { inputEl.value = s; inputEl.focus(); autoGrow(); });
+    wrap.appendChild(card);
+  }
+  emptyStateEl.appendChild(wrap);
+}
+
+let scrollBtn = null;
+function updateScrollBtn() {
+  if (!scrollBtn) return;
+  const conv = currentConv();
+  const show = !!(conv && conv.messages.length && !isNearBottom());
+  scrollBtn.classList.toggle("hidden", !show);
+}
+function setupScrollBtn() {
+  scrollBtn = document.createElement("button");
+  scrollBtn.className = "scroll-bottom hidden";
+  scrollBtn.addEventListener("click", () => scrollToEnd(true));
+  document.body.appendChild(scrollBtn);
+  messagesEl.addEventListener("scroll", updateScrollBtn);
+}
+
+function focusSearch() {
+  const sb = document.querySelector(".searchbox");
+  if (sb) { sb.focus(); sb.select(); }
+}
+function setupSearchBox() {
+  const sb = document.createElement("input");
+  sb.className = "searchbox";
+  sb.placeholder = "Search chats (Ctrl+K)";
+  sb.addEventListener("input", () => { searchQuery = sb.value; renderConvList(); });
+  sb.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") { sb.value = ""; searchQuery = ""; renderConvList(); sb.blur(); }
+  });
+  const convList = $("convList");
+  convList.parentNode.insertBefore(sb, convList);
+}
+window.api.onUI((d) => {
+  if (!d) return;
+  if (d.cmd === "newChat") newChat();
+  else if (d.cmd === "export") exportCurrentChat();
+  else if (d.cmd === "search") focusSearch();
+});
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const k = (e.key || "").toLowerCase();
+  if (k === "k") { e.preventDefault(); focusSearch(); }
+  else if (k === "n") { e.preventDefault(); newChat(); }
+  else if (k === "e") { e.preventDefault(); exportCurrentChat(); }
+});
+
+async function boot() {
+  renderConvList();
+  renderConversation();
+  autoGrow();
+  updateComposer();
+  setStatus("wait", "Looking for a local server...");
+  const found = await window.api.detect("");
+  if (found) setServer(found);
+  else setStatus("bad", "No server found");
+}
+setupSearchBox();
+setupScrollBtn();
+boot();
