@@ -284,17 +284,29 @@ app.on("window-all-closed", () => {
     if (w && !w.isDestroyed()) w.webContents.send("ui:event", { cmd: cmd });
   }
 
+  // The folder the export dialog opens in. Since Electron 43 a file dialog starts in
+  // Downloads on every call (the OS no longer picks and remembers the folder), so the
+  // folder of the last export is kept here and passed as an absolute defaultPath.
+  let lastExportDir = "";
+  function exportStartDir() {
+    if (lastExportDir) return lastExportDir;
+    try { return app.getPath("downloads"); } catch (e) { return app.getPath("home"); }
+  }
+
   ipcMain.handle("export:chat", async (event, payload) => {
     try {
-      const name = (payload && payload.defaultName) || "chat.md";
+      // Only a file name is taken from the page; the folder is decided here.
+      const base = path.basename(String((payload && payload.defaultName) || ""));
+      const name = !base || base === "." || base === ".." ? "chat.md" : base;
       const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
       const res = await dialog.showSaveDialog(win, {
         title: "Export chat",
-        defaultPath: name,
+        defaultPath: path.join(exportStartDir(), name),
         filters: [{ name: "Markdown", extensions: ["md"] }],
       });
       if (res.canceled || !res.filePath) return { saved: false };
       fs.writeFileSync(res.filePath, String((payload && payload.content) || ""), "utf8");
+      lastExportDir = path.dirname(res.filePath);
       return { saved: true, path: res.filePath };
     } catch (err) {
       return { saved: false, error: String((err && err.message) || err) };
