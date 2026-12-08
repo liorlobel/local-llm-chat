@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;" />
+  <title>Local LLM Chat</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <div class="sidebar-top">
+        <div id="brand">Local LLM Chat</div>
+        <button id="newChatBtn" title="New chat">+ New chat</button>
+      </div>
+      <div id="convList"></div>
+      <div id="sidebarFooter">
+        <button id="themeBtn" title="Toggle theme">Dark</button>
+        <div id="statusWrap">
+          <span id="statusDot" class="dot wait"></span>
+          <span id="statusText">Looking for servers...</span>
+        </div>
+        <button id="settingsBtn" title="Settings">Settings</button>
+      </div>
+    </aside>
+
+    <main id="main">
+      <header id="topbar">
+        <select id="modelSelect" title="Model"></select>
+        <span id="serverLabel"></span>
+      </header>
+
+      <div id="messages" class="hidden"></div>
+
+      <div id="emptyState">
+        <div class="empty-card">
+          <div class="empty-glyph"></div>
+          <h2>No chat yet</h2>
+          <p id="emptyHint">Start Ollama or LM Studio, then type a message below.</p>
+          <button id="emptySettingsBtn">Open settings</button>
+        </div>
+      </div>
+
+      <div id="composer">
+        <textarea id="input" rows="1"
+          placeholder="Send a message... (Enter to send, Shift+Enter for a new line)"></textarea>
+        <button id="sendBtn" title="Send">Send</button>
+        <button id="stopBtn" title="Stop generating" class="hidden">Stop</button>
+      </div>
+    </main>
+  </div>
+
+  <div id="settingsOverlay" class="hidden">
+    <div id="settingsCard">
+      <h2>Settings</h2>
+      <label>Server URL
+        <input id="setServerUrl" type="text" placeholder="http://127.0.0.1:11434" />
+      </label>
+      <div class="btnrow">
+        <button id="detectBtn">Auto-detect</button>
+        <button id="connectBtn">Connect</button>
+      </div>
+      <label>System prompt
+        <textarea id="setSystem" rows="3"></textarea>
+      </label>
+      <label>Temperature: <span id="tempVal">0.7</span>
+        <input id="setTemp" type="range" min="0" max="2" step="0.1" value="0.7" />
+      </label>
+      <div class="btnrow end">
+        <button id="settingsDone">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
