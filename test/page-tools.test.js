@@ -618,3 +618,27 @@ test("Settings marks a chosen folder that is missing, and one that did not answe
   ]);
   assert.match(rows[2].querySelector(".fa-root-path").title, /did not answer in time/);
 });
+
+test("AUTO-COMPRESS: a compressed chat keeps the summary where the old messages were", T, async () => {
+  const h = await load();
+  await h.send("continue where we left off");
+  // The request asks for compression (the setting is on by default).
+  assert.equal(h.lastStart().compress, true);
+  // The main process replaced messages 2..7 with a summary and tells the page.
+  await h.compressed({
+    id: h.run("streamId"),
+    note: "[Summary of the earlier part of this chat]\nThe user asked about X.",
+    replaced: { from: 2, to: 7, text: "User: old one\n\nAssistant: old two" },
+  });
+  const conv = h.conv();
+  const marker = conv.messages.find((m) => m.compressed === true);
+  assert.ok(marker, "the chat holds the summary marker");
+  assert.match(marker.content, /^\[Summary of the earlier part of this chat\]/);
+  assert.equal(marker.replaced, "User: old one\n\nAssistant: old two");
+  // The messages it replaced are gone; the rest are in their places.
+  assert.ok(!conv.messages.some((m) => m.content === "old three"));
+  // The turn goes on: the reply arrives as usual.
+  h.token("Sure.");
+  await h.done();
+  assert.equal(h.generating(), false);
+});

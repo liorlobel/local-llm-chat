@@ -71,6 +71,10 @@
       <label>Context length (Ollama, 0 = server default)
         <input id="setCtx" type="number" min="0" max="400000" step="1024" value="0" />
       </label>
+      <label class="compress-label">
+        <input id="setCompress" type="checkbox" checked />
+        Compress long chats: replace the older part with a summary before it fills the context window
+      </label>
       <div class="btnrow end">
         <button id="settingsDone">Done</button>
       </div>

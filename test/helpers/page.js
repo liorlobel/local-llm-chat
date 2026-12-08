@@ -98,6 +98,7 @@ async function load(opts = {}) {
     stopChat: async (id) => { log.stopChat.push(id); },
     onToken: (cb) => { cbs.token = cb; },
     onDone: (cb) => { cbs.done = cb; },
+    onCompressed: (cb) => { cbs.compressed = cb; },
     onError: (cb) => { cbs.error = cb; },
     onUI: (cb) => { cbs.ui = cb; },
     onNotice: (cb) => { cbs.notice = cb; },
@@ -218,6 +219,13 @@ async function load(opts = {}) {
       const [id, r] = [...pendingRuns.entries()][0];
       pendingRuns.delete(id);
       r(clone(res));
+      await settle();
+    },
+    // AUTO-COMPRESS: the main process tells the page the older part of the chat was
+    // replaced by a summary.
+    compressed: async (d) => {
+      if (!cbs.compressed) throw new Error("the page did not register onCompressed");
+      cbs.compressed(clone(d));
       await settle();
     },
     // The main process answers the check that is waiting (holdChecks), with res or what
