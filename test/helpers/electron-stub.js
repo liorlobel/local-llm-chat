@@ -53,7 +53,8 @@ process.once("exit", () => {
   }
 });
 
-function loadMain() {
+// opts.app: extra properties for the stand-in app (isPackaged, requestSingleInstanceLock).
+function loadMain(opts) {
   const sent = [];            // every webContents.send(channel, data), in order
   const handlers = new Map(); // ipcMain.handle registrations
 
@@ -94,6 +95,10 @@ function loadMain() {
     on(name, fn) { listen("window", name, fn); }
     isDestroyed() { return false; }
     isMaximized() { return false; }
+    // A second start of the installed app brings the window forward.
+    isMinimized() { return this.minimized === true; }
+    restore() { this.minimized = false; }
+    focus() { this.focused = (this.focused || 0) + 1; }
     getBounds() { return { x: 0, y: 0, width: 1100, height: 750 }; }
     static getAllWindows() { return window ? [window] : []; }
     static getFocusedWindow() { return window; }
@@ -142,6 +147,7 @@ function loadMain() {
       quitLog.push(event.defaultPrevented ? "prevented" : "quit");
     },
   };
+  Object.assign(app, opts && opts.app);
 
   const electron = {
     app,
@@ -174,6 +180,8 @@ function loadMain() {
     // once the window exists, after ready).
     quit: () => app.quit(),
     quitLog,
+    emitApp: (name, ...args) => emit("app", name, ...args),
+    window: () => window,
     emitWebContents: (name, ...args) => emit("webContents", name, ...args),
     emitWindow: (name, ...args) => emit("window", name, ...args),
     invoke(channel, ...args) {

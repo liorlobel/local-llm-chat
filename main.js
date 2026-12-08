@@ -7,6 +7,13 @@ if (process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") {
   app.setPath("userData", process.env.LLMCHAT_USER_DATA);
 }
 
+// The installed app has one window: starting it again brings that window forward. Two copies
+// would share one set of chats, and installing an update from one would close the other
+// without warning. A copy run from source can still be started more than once. (The lock
+// belongs to the profile folder, so this comes after the lines above.)
+const alreadyRunning = !!app.isPackaged && !app.requestSingleInstanceLock();
+if (alreadyRunning) app.quit();
+
 // FILE-ACCESS: lets the model read files in folders chosen in Settings (fileaccess-main.js).
 const fileAccess = require("./fileaccess-main");
 // Upgrading the app from its GitHub releases (updates.js, Settings > Updates).
@@ -420,10 +427,17 @@ ipcMain.handle("update:install", () => updates.install());
 // ---------- app lifecycle ----------
 
 app.whenReady().then(() => {
+  if (alreadyRunning) return; // quitting
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on("second-instance", () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
 });
 
 app.on("window-all-closed", () => {
