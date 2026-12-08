@@ -614,7 +614,8 @@ async function boot() {
   autoGrow();
   updateComposer();
   setStatus("wait", "Looking for a local server...");
-  const found = await window.api.detect("");
+  // The server chosen in Settings first, then the default local ports.
+  const found = await window.api.detect(settings.serverUrl || "");
   if (found) setServer(found);
   else setStatus("bad", "No server found");
 }
