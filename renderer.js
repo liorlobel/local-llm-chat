@@ -323,7 +323,9 @@ async function startGeneration(conv) {
       id: streamId,
       baseUrl: server.baseUrl,
       backend: server.backend,
-      model: conv.model || model,
+      // The chat's own model, unless the connected server does not offer it (another
+      // server, or the model was removed): then the one shown in the picker.
+      model: conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model,
       messages: apiMessages,
       temperature: Number(settings.temperature),
     });
