@@ -41,75 +41,7 @@ $("themeBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light");
 });
 
-/* ---------------- markdown ---------------- */
-function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-function inline(s) {
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (mm, text, url) => {
-    if (!/^https?:\/\//i.test(url)) return mm;
-    return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + "</a>";
-  });
-  return s;
-}
-function renderMarkdown(src) {
-  const codeBlocks = [];
-  const lines = String(src).split("\n");
-  const kept = [];
-  let inCode = false, buf = [], fenceLang = "";
-  for (const line of lines) {
-    const t = line.trim();
-    if (t.slice(0, 3) === "```") {
-      if (!inCode) { inCode = true; buf = []; fenceLang = t.slice(3).trim(); }
-      else {
-        inCode = false;
-        codeBlocks.push({ lang: fenceLang, text: buf.join("\n") });
-        kept.push("\u0000C" + (codeBlocks.length - 1) + "\u0000");
-      }
-      continue;
-    }
-    if (inCode) { buf.push(line); continue; }
-    kept.push(line);
-  }
-  if (inCode) {
-    codeBlocks.push({ lang: fenceLang, text: buf.join("\n") });
-    kept.push("\u0000C" + (codeBlocks.length - 1) + "\u0000");
-  }
-  const blocks = [];
-  let para = [], listTag = null, listItems = [];
-  const flushPara = () => {
-    if (para.length) { blocks.push("<p>" + para.map(inline).join("<br>") + "</p>"); para = []; }
-  };
-  const flushList = () => {
-    if (listTag) {
-      blocks.push("<" + listTag + ">" + listItems.map((x) => "<li>" + inline(x) + "</li>").join("") + "</" + listTag + ">");
-      listTag = null; listItems = [];
-    }
-  };
-  for (const raw of kept) {
-    if (raw.indexOf("\u0000C") === 0) { flushPara(); flushList(); blocks.push(raw); continue; }
-    if (!raw.trim()) { flushPara(); flushList(); continue; }
-    let m = raw.match(/^(#{1,4})\s+(.*)$/);
-    if (m) { flushPara(); flushList(); const n = m[1].length; blocks.push("<h" + n + ">" + inline(escapeHtml(m[2])) + "</h" + n + ">"); continue; }
-    m = raw.match(/^\s*[-*]\s+(.*)$/);
-    if (m) { flushPara(); if (listTag !== "ul") { flushList(); listTag = "ul"; } listItems.push(escapeHtml(m[1])); continue; }
-    m = raw.match(/^\s*\d+[.)]\s+(.*)$/);
-    if (m) { flushPara(); if (listTag !== "ol") { flushList(); listTag = "ol"; } listItems.push(escapeHtml(m[1])); continue; }
-    flushList();
-    para.push(escapeHtml(raw));
-  }
-  flushPara(); flushList();
-  let html = blocks.join("\n");
-  html = html.replace(/\u0000C(\d+)\u0000/g, (mm, i) => {
-    const b = codeBlocks[+i];
-    return '<div class="codeblock"><div class="codebar"><span>' + escapeHtml(b.lang || "code") +
-      '</span><button class="copybtn" type="button">Copy</button></div><pre><code>' + escapeHtml(b.text) + "</code></pre></div>";
-  });
-  return html;
-}
+/* Markdown rendering lives in markdown.js (loaded before this file); it provides renderMarkdown(). */
 
 /* ---------------- rendering helpers ---------------- */
 const messagesEl = $("messages");
@@ -227,7 +159,9 @@ function renderConvList() {
       continue;
     }
     const tw = document.createElement("div");
+    tw.className = "conv-main";
     const tt = document.createElement("span");
+    tt.className = "conv-title"; // one line, cut with an ellipsis (see styles.css)
     tt.textContent = conv.title || "New chat";
     tw.appendChild(tt);
     const tm = timeAgo(conv.createdAt);
@@ -243,7 +177,8 @@ function renderConvList() {
       if (currentId === conv.id) currentId = null;
       saveConvs(); renderConvList(); renderConversation();
     });
-    item.title = "Double-click to rename";
+    // The full title is in the tooltip, since the row may show only part of it.
+    item.title = (conv.title || "New chat") + "\nDouble-click to rename";
     item.addEventListener("dblclick", () => { if (!generating) { renamingId = conv.id; renderConvList(); } });
     item.addEventListener("click", () => {
       if (generating || renamingId) return;
@@ -296,7 +231,16 @@ function renderConversation() {
 
 function copyText(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
-  return Promise.resolve();
+  return Promise.reject(new Error("Clipboard is not available"));
+}
+
+// Shows on a Copy button whether the clipboard write worked, then restores its label.
+function showCopyResult(btn, writing) {
+  const flash = (label) => {
+    btn.textContent = label;
+    setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+  };
+  writing.then(() => flash("Copied"), () => flash("Copy failed"));
 }
 
 function attachActions(el, conv, i, m) {
@@ -304,11 +248,7 @@ function attachActions(el, conv, i, m) {
   bar.className = "msg-actions";
   const copyBtn = document.createElement("button");
   copyBtn.textContent = "Copy";
-  copyBtn.addEventListener("click", () => {
-    copyText(m.content || "");
-    copyBtn.textContent = "Copied";
-    setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
-  });
+  copyBtn.addEventListener("click", () => showCopyResult(copyBtn, copyText(m.content || "")));
   bar.appendChild(copyBtn);
   if (m.role === "user") {
     const eb = document.createElement("button");
@@ -391,7 +331,9 @@ async function startGeneration(conv) {
       id: streamId,
       baseUrl: server.baseUrl,
       backend: server.backend,
-      model: conv.model || model,
+      // The chat's own model, unless the connected server does not offer it (another
+      // server, or the model was removed): then the one shown in the picker.
+      model: conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model,
       messages: apiMessages,
       temperature: Number(settings.temperature),
     });
@@ -539,6 +481,16 @@ function closeSettings() {
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
   $("settingsOverlay").classList.add("hidden");
+  // A failed Connect/Auto-detect leaves its message in the status line. If a server is
+  // still connected, go back to showing that once the dialog is closed.
+  if (server) setStatus("ok", shortHost(server.baseUrl));
+}
+// Adopt a server found from the settings dialog. The URL field is updated first so that
+// closeSettings() stores the address actually in use (normalised by the main process).
+function useServerFromSettings(found) {
+  $("setServerUrl").value = found.baseUrl;
+  setServer(found);
+  closeSettings();
 }
 $("settingsBtn").addEventListener("click", openSettings);
 $("emptySettingsBtn").addEventListener("click", openSettings);
@@ -548,14 +500,16 @@ $("setTemp").addEventListener("input", () => { $("tempVal").textContent = $("set
 $("detectBtn").addEventListener("click", async () => {
   setStatus("wait", "Scanning...");
   const found = await window.api.detect("");
-  if (found) { setServer(found); closeSettings(); } else setStatus("bad", "No server found");
+  if (found) useServerFromSettings(found); else setStatus("bad", "No server found");
 });
 $("connectBtn").addEventListener("click", async () => {
   const url = $("setServerUrl").value.trim();
   if (!url) return;
   setStatus("wait", "Connecting...");
-  const found = await window.api.detect(url);
-  if (found) { setServer(found); closeSettings(); } else setStatus("bad", "Could not connect to " + url);
+  // Probe this URL only. Falling back to the default ports here would report success
+  // while connected to a different server from the one that was asked for.
+  const found = await window.api.probe(url);
+  if (found) useServerFromSettings(found); else setStatus("bad", "Could not connect to " + url);
 });
 
 messagesEl.addEventListener("click", (e) => {
@@ -564,9 +518,7 @@ messagesEl.addEventListener("click", (e) => {
   const block = btn.closest(".codeblock");
   const pre = block && block.querySelector("pre");
   if (!pre) return;
-  const text = pre.innerText;
-  const done = () => { btn.textContent = "Copied"; setTimeout(() => { btn.textContent = "Copy"; }, 1200); };
-  copyText(text).then(done, done);
+  showCopyResult(btn, copyText(pre.innerText));
 });
 
 let toastTimer = null;
@@ -668,7 +620,8 @@ async function boot() {
   autoGrow();
   updateComposer();
   setStatus("wait", "Looking for a local server...");
-  const found = await window.api.detect("");
+  // The server chosen in Settings first, then the default local ports.
+  const found = await window.api.detect(settings.serverUrl || "");
   if (found) setServer(found);
   else setStatus("bad", "No server found");
 }

@@ -62,9 +62,22 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 /* ---------- markdown ---------- */
 .md p { margin: 0 0 10px; }
 .md p:last-child { margin-bottom: 0; }
-.md h1, .md h2, .md h3, .md h4 { margin: 14px 0 8px; line-height: 1.3; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 14px 0 8px; line-height: 1.3; }
+.md h5, .md h6 { font-size: 1em; }
 .md ul, .md ol { margin: 0 0 10px; padding-left: 24px; }
 .md li { margin-bottom: 3px; }
+.md li > ul, .md li > ol { margin: 3px 0 0; }
+.md li > p { margin-bottom: 6px; }
+.md li > .codeblock { margin: 6px 0; }
+.md blockquote { margin: 0 0 10px; padding: 2px 0 2px 12px; border-left: 3px solid var(--border); color: var(--text-muted); }
+.md blockquote > :last-child { margin-bottom: 0; }
+.md hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+.tablewrap { margin: 0 0 10px; overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 13.5px; }
+.md th, .md td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; }
+.md th { background: var(--bg-elevated); font-weight: 600; }
+.md .al-c { text-align: center; }
+.md .al-r { text-align: right; }
 .md a { color: var(--accent); }
 .md code { background: var(--code-bg); border: 1px solid var(--border); padding: 1px 5px; border-radius: 5px; font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; }
 .codeblock { margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
@@ -112,6 +125,13 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 ::-webkit-scrollbar-track { background: transparent; }
 
 /* PHASE1 */
+/* The rules below use three names the themes at the top of this file do not define,
+   so their dark fallback colours applied in both themes. Map them onto the theme. */
+:root {
+  --input-bg: var(--bg-elevated);
+  --panel: var(--bg-elevated);
+  --muted: var(--text-muted);
+}
 .searchbox {
   display: block;
   width: calc(100% - 20px);
@@ -126,6 +146,9 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 }
 .searchbox:focus { border-color: var(--accent, #89b4fa); }
 .searchbox::placeholder { color: var(--muted, #7f849c); }
+/* A chat row: title on one line (cut by .conv-title's ellipsis), time below it. */
+.conv-main { flex: 1; min-width: 0; }
+.conv-main .conv-title { display: block; }
 .conv-time { display: block; font-size: 10.5px; color: var(--muted, #9399b2); margin-top: 2px; }
 .rename-input {
   width: 90%;
@@ -211,6 +234,9 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
   border-right: 6px solid transparent;
   border-top: 7px solid currentColor;
 }
+/* The suggestions go under the "No chat yet" card, not beside it. If the window is too
+   short for both, the area scrolls from the top instead of clipping at both ends. */
+#emptyState { flex-direction: column; justify-content: safe center; min-height: 0; overflow-y: auto; }
 .suggestions {
   display: flex;
   flex-wrap: wrap;

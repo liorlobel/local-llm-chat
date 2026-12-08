@@ -1,0 +1,324 @@
+"use strict";
+/*
+ * Markdown-to-HTML renderer for assistant messages. No dependencies.
+ *
+ * Handles what local models commonly produce: paragraphs, # headings, fenced code
+ * blocks, inline code, bold and italic, http(s) links, bullet and numbered lists
+ * (nested, loose, keeping their start number), block quotes, tables and rules.
+ * Anything else is shown as plain text.
+ *
+ * Safety model: source text is always HTML-escaped before any markup is added, and
+ * the only tags and attributes in the output are the literal ones written in this
+ * file. NUL characters are removed from the input up front, because they delimit
+ * the placeholders used while inline markup is processed.
+ *
+ * Loaded with a <script> tag in the app and with require() in the tests.
+ */
+(function (root) {
+  const NUL = "\u0000";
+  const MAX_DEPTH = 12; // nesting limit for lists and block quotes
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  /* ---------------- inline ---------------- */
+
+  // A run of N backticks, the shortest text that follows, then a run of exactly N.
+  const CODE_SPAN = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
+  // [text](url) or ![alt](url), http(s) only; one level of (...) allowed in the URL.
+  const LINK = /!?\[([^\[\]]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/gi;
+
+  // Delimiters must hug the text ("2 * 3 * 4" is not emphasis), and a single * does
+  // not open or close inside a word ("a*b*c" is not emphasis either). The length cap
+  // keeps a long line full of unmatched asterisks from costing quadratic time.
+  function emphasis(s) {
+    return s
+      .replace(/\*\*\*(?=\S)(.{1,2000}?)(?<=\S)\*\*\*(?!\*)/g, "<strong><em>$1</em></strong>")
+      .replace(/\*\*(?=\S)(.{1,2000}?)(?<=\S)\*\*(?!\*)/g, "<strong>$1</strong>")
+      .replace(/(?<![\w*])\*(?=[^\s*])(.{1,2000}?)(?<=[^\s*])\*(?![\w*])/g, "<em>$1</em>");
+  }
+
+  // Raw source text of one line (or table cell) -> HTML.
+  function inline(raw) {
+    const held = [];
+    const hold = (html) => NUL + (held.push(html) - 1) + NUL;
+
+    let s = escapeHtml(String(raw).replace(/\u0000/g, ""));
+
+    // Code spans first: nothing inside them is markup.
+    s = s.replace(CODE_SPAN, (match, ticks, body) => {
+      if (body.length > 2 && body[0] === " " && body[body.length - 1] === " " && body.trim()) {
+        body = body.slice(1, -1);
+      }
+      return hold("<code>" + body + "</code>");
+    });
+
+    // Then links, so that emphasis markers inside a URL are left alone. The text is
+    // already escaped here; a URL that contained a quote or angle bracket is not a link.
+    s = s.replace(LINK, (match, text, url) => {
+      if (/&(?:quot|lt|gt);/.test(url)) return match;
+      return hold('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + emphasis(text) + "</a>");
+    });
+
+    s = emphasis(s);
+
+    // Put the held pieces back. A link can hold code spans, hence more than one pass.
+    for (let pass = 0; pass < 3 && s.indexOf(NUL) >= 0; pass++) {
+      s = s.replace(/\u0000(\d+)\u0000/g, (match, n) => held[+n] || "");
+    }
+    return s;
+  }
+
+  /* ---------------- blocks ---------------- */
+
+  const FENCE_OPEN = /^([ \t]*)(`{3,}|~{3,})[ \t]*(.*)$/;
+  const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+  const RULE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+  const QUOTE = /^ {0,3}>[ \t]?(.*)$/;
+  const LIST_ITEM = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(.*)$/;
+  const TABLE_DELIMITER_CELL = /^:?-+:?$/;
+
+  const isBlank = (line) => !line.trim();
+  const isOrdered = (marker) => marker.length > 1;
+
+  // Width of the leading whitespace in columns (a tab advances to the next multiple of 4).
+  function indentOf(line) {
+    let cols = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === " ") cols++;
+      else if (line[i] === "\t") cols += 4 - (cols % 4);
+      else break;
+    }
+    return cols;
+  }
+
+  // Removes up to `cols` columns of leading whitespace.
+  function dedent(line, cols) {
+    let seen = 0;
+    let i = 0;
+    while (i < line.length && seen < cols) {
+      if (line[i] === " ") seen++;
+      else if (line[i] === "\t") seen += 4 - (seen % 4);
+      else break;
+      i++;
+    }
+    return line.slice(i);
+  }
+
+  function closesFence(line, fence) {
+    const t = line.trim();
+    if (t.length < fence.length) return false;
+    for (let i = 0; i < t.length; i++) if (t[i] !== fence[0]) return false;
+    return true;
+  }
+
+  function codeBlock(lang, text) {
+    return '<div class="codeblock"><div class="codebar"><span>' + escapeHtml(lang || "code") +
+      '</span><button class="copybtn" type="button">Copy</button></div><pre><code>' +
+      escapeHtml(text) + "</code></pre></div>";
+  }
+
+  // "| a | b |" -> ["a", "b"]. A pipe written as \| belongs to the cell.
+  function splitRow(line) {
+    let s = line.trim();
+    if (s[0] === "|") s = s.slice(1);
+    if (s[s.length - 1] === "|" && s[s.length - 2] !== "\\") s = s.slice(0, -1);
+    const cells = [];
+    let cell = "";
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "\\" && s[i + 1] === "|") { cell += "|"; i++; }
+      else if (s[i] === "|") { cells.push(cell.trim()); cell = ""; }
+      else cell += s[i];
+    }
+    cells.push(cell.trim());
+    return cells;
+  }
+
+  // A table needs a header row and a delimiter row (|---|:--:|) with the same number
+  // of cells. Returns null when lines[start] does not begin one.
+  function tableAt(lines, start) {
+    if (start + 1 >= lines.length) return null;
+    if (lines[start].indexOf("|") < 0 || lines[start + 1].indexOf("|") < 0) return null;
+    const head = splitRow(lines[start]);
+    const delimiter = splitRow(lines[start + 1]);
+    if (delimiter.length !== head.length) return null;
+    for (const cell of delimiter) if (!TABLE_DELIMITER_CELL.test(cell)) return null;
+
+    const align = delimiter.map((cell) => {
+      const left = cell[0] === ":";
+      const right = cell[cell.length - 1] === ":";
+      return left && right ? ' class="al-c"' : right ? ' class="al-r"' : "";
+    });
+    const row = (tag, cells) =>
+      "<tr>" + head.map((unused, k) => "<" + tag + align[k] + ">" + inline(cells[k] || "") + "</" + tag + ">").join("") + "</tr>";
+
+    let html = '<div class="tablewrap"><table><thead>' + row("th", head) + "</thead>";
+    let i = start + 2;
+    const body = [];
+    while (i < lines.length && !isBlank(lines[i]) && lines[i].indexOf("|") >= 0) {
+      body.push(row("td", splitRow(lines[i])));
+      i++;
+    }
+    if (body.length) html += "<tbody>" + body.join("") + "</tbody>";
+    return { html: html + "</table></div>", next: i };
+  }
+
+  // Consecutive items of one list starting at lines[start] (which must match LIST_ITEM).
+  function listAt(lines, start, depth) {
+    const first = lines[start].match(LIST_ITEM);
+    const ordered = isOrdered(first[2]);
+    const sameList = (line) => {
+      const m = line.match(LIST_ITEM);
+      return m && !RULE.test(line) && isOrdered(m[2]) === ordered ? m : null;
+    };
+
+    const items = [];
+    let loose = false;
+    let i = start;
+    let m;
+    while (i < lines.length && (m = sameList(lines[i]))) {
+      const indent = indentOf(m[1]);
+      const gap = m[3].length <= 4 && m[3].indexOf("\t") < 0 ? m[3].length : 1;
+      const contentCol = indent + m[2].length + gap;
+      // Nested content is normally indented to the item's text. Models often indent
+      // by just two spaces under "1. ", so accept that as well.
+      const childIndent = Math.min(contentCol, indent + 2);
+      const body = [m[4]];
+      i++;
+
+      // The item owns the lines that follow at child indentation, blank lines included.
+      while (i < lines.length) {
+        if (!isBlank(lines[i])) {
+          if (indentOf(lines[i]) < childIndent) break;
+          body.push(dedent(lines[i], contentCol));
+          i++;
+        } else {
+          let j = i;
+          while (j < lines.length && isBlank(lines[j])) j++;
+          if (j >= lines.length || indentOf(lines[j]) < childIndent) break;
+          for (; i < j; i++) body.push("");
+        }
+      }
+      items.push(body);
+
+      // Blank lines before another item of this list make it "loose" (items get
+      // paragraphs); blank lines before anything else end the list.
+      let j = i;
+      while (j < lines.length && isBlank(lines[j])) j++;
+      if (j > i) {
+        if (j >= lines.length || !sameList(lines[j])) break;
+        loose = true;
+        i = j;
+      }
+    }
+
+    const number = ordered ? parseInt(first[2], 10) : 1;
+    const open = !ordered ? "<ul>" : number === 1 ? "<ol>" : '<ol start="' + number + '">';
+    const html = items.map((body) => {
+      const tight = !loose && !body.some(isBlank);
+      return "<li>" + blocks(body, depth + 1, tight).join("") + "</li>";
+    }).join("");
+    return { html: open + html + (ordered ? "</ol>" : "</ul>"), next: i };
+  }
+
+  // Lines -> array of HTML blocks. With `tight`, paragraphs are emitted without <p>
+  // (the text of a compact list item).
+  function blocks(lines, depth, tight) {
+    const out = [];
+    const nest = depth < MAX_DEPTH;
+    let para = [];
+    const flush = () => {
+      if (!para.length) return;
+      const html = para.map(inline).join("<br>");
+      out.push(tight ? html : "<p>" + html + "</p>");
+      para = [];
+    };
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      let m;
+
+      if (isBlank(line)) { flush(); i++; continue; }
+
+      // ``` or ~~~ fenced code. An unclosed fence runs to the end, which is what a
+      // reply looks like while it is still streaming.
+      m = line.match(FENCE_OPEN);
+      if (m && !(m[2][0] === "`" && m[3].indexOf("`") >= 0)) {
+        flush();
+        const fenceIndent = indentOf(m[1]);
+        const code = [];
+        i++;
+        while (i < lines.length && !closesFence(lines[i], m[2])) {
+          code.push(dedent(lines[i], fenceIndent));
+          i++;
+        }
+        if (i < lines.length) i++; // the closing fence
+        out.push(codeBlock(m[3].trim(), code.join("\n")));
+        continue;
+      }
+
+      m = line.match(HEADING);
+      if (m) {
+        flush();
+        const level = m[1].length;
+        out.push("<h" + level + ">" + inline(m[2]) + "</h" + level + ">");
+        i++;
+        continue;
+      }
+
+      if (RULE.test(line)) { flush(); out.push("<hr>"); i++; continue; }
+
+      if (nest && QUOTE.test(line)) {
+        flush();
+        const quoted = [];
+        while (i < lines.length && (m = lines[i].match(QUOTE))) { quoted.push(m[1]); i++; }
+        out.push("<blockquote>" + blocks(quoted, depth + 1, false).join("\n") + "</blockquote>");
+        continue;
+      }
+
+      m = nest && line.match(LIST_ITEM);
+      // A list may start mid-paragraph only with a non-empty item, and a numbered one
+      // only at 1, so that "...in\n2019. Then" stays a paragraph.
+      if (m && (!para.length || (m[4].trim() && (!isOrdered(m[2]) || parseInt(m[2], 10) === 1)))) {
+        flush();
+        const list = listAt(lines, i, depth);
+        out.push(list.html);
+        i = list.next;
+        continue;
+      }
+
+      const table = tableAt(lines, i);
+      if (table) { flush(); out.push(table.html); i = table.next; continue; }
+
+      para.push(line);
+      i++;
+    }
+    flush();
+    return out;
+  }
+
+  /* ---------------- entry points ---------------- */
+
+  function render(src) {
+    const text = String(src == null ? "" : src).replace(/\u0000/g, "").replace(/\r\n?/g, "\n");
+    return blocks(text.split("\n"), 0, false).join("\n");
+  }
+
+  function renderMarkdown(src) {
+    try {
+      return render(src);
+    } catch (e) {
+      // A renderer bug must never make a conversation impossible to open: show the text.
+      const text = String(src == null ? "" : src).replace(/\u0000/g, "");
+      return "<p>" + escapeHtml(text).replace(/\r\n?|\n/g, "<br>") + "</p>";
+    }
+  }
+
+  if (typeof module === "object" && module.exports) {
+    module.exports = { renderMarkdown, render, escapeHtml };
+  } else {
+    root.renderMarkdown = renderMarkdown;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this);

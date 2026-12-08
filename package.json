@@ -4,10 +4,14 @@
     "main": "main.js",
     "scripts": {
         "start": "electron .",
+        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js",
         "dist": "electron-builder --win nsis"
     },
+    "engines": {
+        "node": ">=22.12.0"
+    },
     "devDependencies": {
-        "electron": "^33.0.0",
+        "electron": "^45.0.0",
         "electron-builder": "^26.18.0"
     },
     "description": "Desktop chat client for local LLM servers (Ollama, LM Studio, llama.cpp, Jan)",
@@ -24,6 +28,7 @@
             "preload.js",
             "index.html",
             "styles.css",
+            "markdown.js",
             "renderer.js"
         ],
         "win": {
