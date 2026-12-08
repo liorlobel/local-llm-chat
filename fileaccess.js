@@ -913,13 +913,14 @@
     }, () => toast("Could not add the folder"));
   }
 
-  // Turning auto on (asking off for every kind) needs a second yes.
-  function confirmAuto(box) {
+  // Turning auto on (asking off for every kind) needs a second yes. revert(), when given,
+  // puts a control back as it was when the answer is no (the Settings checkbox).
+  function confirmAuto(revert) {
     const text = "Let the model use its tools without asking you?\n\n" +
       "It could read your files, change files, fetch web pages or run commands without you seeing " +
       "each call first. You can still press Stop at any time, and can turn this back off here.";
     if (window.confirm(text)) update({ auto: true });
-    else box.checked = !box.checked;
+    else if (revert) revert();
   }
 
   // Turning commands on, or asking about them off, needs a second yes.
@@ -966,7 +967,7 @@
     card.insertBefore(section, doneRow);
     const on = (id, fn) => section.querySelector("#" + id).addEventListener("change", (e) => fn(e.target));
     on("faEnabled", (b) => update({ enabled: b.checked }));
-    on("faAuto", (b) => (b.checked ? confirmAuto(b) : update({ auto: false })));
+    on("faAuto", (b) => (b.checked ? confirmAuto(() => { b.checked = false; }) : update({ auto: false })));
     on("faAsk", (b) => update({ ask: b.checked }));
     on("faAskWrite", (b) => update({ askWrite: b.checked }));
     on("faWeb", (b) => update({ web: b.checked }));
@@ -1043,6 +1044,13 @@
     b.title = can.length
       ? "The model can:\n- " + can.join("\n- ")
       : "Tools are off. Click to let the model read files, fetch web pages or run commands.";
+    const a = document.getElementById("autoBtn");
+    if (a) {
+      a.classList.toggle("on", cfg.auto);
+      a.title = cfg.auto
+        ? "Auto is on: the model's calls run without asking. Click to turn it off."
+        : "Auto is off: each call shows a card you allow or deny. Click to let the calls run without asking.";
+    }
   }
 
   function injectButton() {
@@ -1057,6 +1065,14 @@
       if (section) section.scrollIntoView({ block: "nearest" });
     });
     topbar.appendChild(b);
+    const a = el("button", "", "Auto");
+    a.id = "autoBtn";
+    a.type = "button";
+    a.addEventListener("click", () => {
+      if (cfg.auto) update({ auto: false });
+      else confirmAuto(null);
+    });
+    topbar.appendChild(a);
   }
 
   // ---------- start ----------

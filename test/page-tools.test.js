@@ -335,6 +335,39 @@ test("the Tools button warns in auto mode too", T, async () => {
   assert.ok(b.classList.contains("danger"));
 });
 
+test("the Auto button in the top bar turns auto on and off", T, async () => {
+  const h = await load({ tools: ALL });
+  const b = h.doc.getElementById("autoBtn");
+  assert.ok(b, "there is an Auto button in the top bar");
+  assert.equal(b.classList.contains("on"), false);
+  assert.match(b.title, /Auto is off/);
+
+  // Clicking asks first (the fake DOM answers yes), and turns auto on.
+  b.click();
+  await h.settle();
+  assert.equal(h.log.confirms.length, 1);
+  assert.match(h.log.confirms[0], /without asking you/);
+  assert.equal(b.classList.contains("on"), true);
+  assert.match(b.title, /Auto is on/);
+
+  // The Tools button warns while auto is on.
+  assert.ok(h.doc.getElementById("toolsBtn").classList.contains("danger"));
+
+  // With auto on, a call runs with no card and no check.
+  await h.send("read it");
+  await h.done([call("c1", "read_file", { path: "C:\\notes\\a.txt" })]);
+  assert.equal(h.cards().length, 0);
+  assert.equal(h.log.checkTool.length, 0);
+  assert.equal(h.log.runTool.length, 1);
+
+  // Clicking again turns it off at once, with no second question.
+  b.click();
+  await h.settle();
+  assert.equal(h.log.confirms.length, 1);
+  assert.equal(b.classList.contains("on"), false);
+  assert.match(b.title, /Auto is off/);
+});
+
 test("each run carries what its card was checked against, for every kind of tool", T, async () => {
   const h = await load({
     tools: ALL,

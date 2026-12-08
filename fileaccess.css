@@ -71,3 +71,6 @@
 #toolsBtn { margin-left: 4px; font: inherit; font-size: 13px; padding: 2px 10px; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 #toolsBtn:hover, #toolsBtn.active { border-color: var(--accent); color: var(--accent); }
 #toolsBtn.danger { border-color: var(--danger); color: var(--danger); }
+#autoBtn { margin-left: 4px; font: inherit; font-size: 13px; padding: 2px 10px; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+#autoBtn:hover { border-color: var(--accent); color: var(--accent); }
+#autoBtn.on { border-color: var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
