@@ -29,6 +29,7 @@
             "index.html",
             "styles.css",
             "markdown.js",
+            "highlight.js",
             "renderer.js"
         ],
         "win": {

@@ -275,3 +275,30 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
   pointer-events: none;
 }
 .toast.show { opacity: 1; }
+
+/* PHASE2-HIGHLIGHT */
+/* Title truncation the chat list always promised but never got the rule for. */
+.conv-main .conv-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Token colours per theme, so the tokenizer needs no JS for theming. */
+:root {
+  --tk-kw: #cba6f7; --tk-str: #a6e3a1; --tk-com: #7f849c; --tk-num: #fab387;
+  --tk-fn: #89b4fa; --tk-bi: #94e2d5; --tk-var: #f9e2af; --tk-tag: #89b4fa;
+  --tk-att: #f9e2af; --tk-key: #f38ba8; --tk-at: #f9e2af;
+}
+[data-theme="light"] {
+  --tk-kw: #8839ef; --tk-str: #40a02b; --tk-com: #8c8fa1; --tk-num: #d65d0e;
+  --tk-fn: #1e66f5; --tk-bi: #179299; --tk-var: #df8e1d; --tk-tag: #1e66f5;
+  --tk-att: #df8e1d; --tk-key: #d20f39; --tk-at: #df8e1d;
+}
+.codeblock .tk-kw { color: var(--tk-kw); }
+.codeblock .tk-str { color: var(--tk-str); }
+.codeblock .tk-com { color: var(--tk-com); font-style: italic; }
+.codeblock .tk-num { color: var(--tk-num); }
+.codeblock .tk-fn { color: var(--tk-fn); }
+.codeblock .tk-bi { color: var(--tk-bi); }
+.codeblock .tk-var { color: var(--tk-var); }
+.codeblock .tk-tag { color: var(--tk-tag); }
+.codeblock .tk-att { color: var(--tk-att); }
+.codeblock .tk-key { color: var(--tk-key); }
+.codeblock .tk-at { color: var(--tk-at); }

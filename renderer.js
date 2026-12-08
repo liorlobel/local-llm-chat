@@ -628,3 +628,56 @@ async function boot() {
 setupSearchBox();
 setupScrollBtn();
 boot();
+
+/* PHASE2-HIGHLIGHT */
+// Applies the tokenizer to every code block the markdown renderer produced.
+// A MutationObserver means no existing function is edited; work is batched
+// while a reply is still streaming (generating) and applied at once when idle.
+(function () {
+  const DEBOUNCE_MS = 120;
+  let pending = [];
+  let timer = null;
+
+  function flush() {
+    timer = null;
+    const list = pending;
+    pending = [];
+    for (const el of list) {
+      if (!el.isConnected || el.getAttribute("data-hl")) continue;
+      const code = el.querySelector("pre code") || el.querySelector("pre");
+      const label = el.querySelector(".codebar span");
+      if (!code || typeof Highlight === "undefined" || !Highlight.highlight) continue;
+      el.setAttribute("data-hl", "1");
+      try {
+        code.innerHTML = Highlight.highlight(code.textContent, label ? label.textContent : "");
+      } catch (e) { /* a tokeniser bug must never eat the message */ }
+    }
+  }
+
+  function schedule(el) {
+    if (pending.indexOf(el) === -1) pending.push(el);
+    if (timer) return;
+    const streaming = typeof generating !== "undefined" && generating;
+    if (streaming) timer = setTimeout(flush, DEBOUNCE_MS);
+    else flush();
+  }
+
+  const observer = new MutationObserver((records) => {
+    for (const rec of records) {
+      for (const node of rec.addedNodes) {
+        if (!node || node.nodeType !== 1) continue;
+        if (node.classList && node.classList.contains("codeblock") && !node.getAttribute("data-hl")) schedule(node);
+        const inner = node.querySelectorAll ? node.querySelectorAll(".codeblock:not([data-hl])") : [];
+        for (const el of inner) schedule(el);
+      }
+    }
+  });
+
+  function start() {
+    const root = document.getElementById("messages");
+    if (root) observer.observe(root, { childList: true, subtree: true });
+    document.querySelectorAll(".codeblock:not([data-hl])").forEach(schedule);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
+})();
