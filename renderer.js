@@ -617,7 +617,7 @@ function storeSettings() {
   settings.system = $("setSystem").value;
   settings.temperature = parseFloat($("setTemp").value);
   const ctxN = parseInt($("setCtx").value, 10);
-  settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 262144) : 0;
+  settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 400000) : 0;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
 }
