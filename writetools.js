@@ -1,0 +1,1050 @@
+"use strict";
+// The write tools: write_file (create or replace a text file) and edit_file (replace text in
+// one). They work only inside folders the user marked as writable in Settings, and they run
+// in the same worker thread as the read tools (filetools-worker.js).
+//
+// The path rules are the read tools' (filetools.js): the Windows name checks, the folder
+// check by text, links followed only when they stay inside the folders, private files
+// (keys, .env, password stores) never touched, and the app's own data folder never touched.
+// Every check on the path, by its text and by its real path, is done before anything about
+// the file (its size, its text) is looked at, so a refused full path gets the same answer
+// whether or not the file is there. (A relative path first finds its folder the way read_file
+// does, by where the file exists, so like read_file it can land in another folder.) On top of
+// that:
+//  - the chosen folder that holds the file decides: the innermost one around it (by real
+//    path; folders may be nested) must be writable (opts.writable). A read-only chosen folder
+//    that is missing now (deleted or renamed) is not made again by a write. A relative path is
+//    looked up the way the read tools do it: the first chosen folder where it exists, otherwise
+//    the first writable folder;
+//  - a link or junction at the end of the path is refused, whether or not what it leads to
+//    exists (Windows follows one even when it creates a new file), so nothing is written
+//    through one; an existing file is checked and written by its real name, so another name
+//    for it (an 8.3 short name such as CREDEN~1.JSO, or the name typed in another case) is
+//    checked as the file it opens, and the file keeps its name;
+//  - only text: a name such as .pdf, .docx or .exe is refused, and so is a file whose bytes
+//    look binary (a NUL byte anywhere in a file without a BOM, not only in its first 8 KB);
+//  - before a file is replaced or edited, the original is copied to the app's backup folder
+//    (opts.backupDir), and the result says where;
+//  - an existing file is replaced in one step (written next to it, then renamed over it), so
+//    a stopped or failed write leaves the old file whole. On Windows the new copy starts as a
+//    copy of the old file, so it keeps its attributes (Hidden, System) and its alternate data
+//    streams (such as the mark of a file that came from the internet); elsewhere it keeps the
+//    old file's permission bits. A new file is created exclusively. A write that fails removes
+//    its temporary file, a new file it wrote only partly (only while the name is still that
+//    file: never a link, a folder or someone else's file), and the folders it made;
+//  - a file keeps its encoding (UTF-8 with or without BOM, UTF-16, Windows-1252) and its line
+//    ends; an edit refuses a file whose bytes would not come back the same, since saving it
+//    would change bytes outside the edit;
+//  - "check" mode does all of the above except writing, and returns what the approval card
+//    shows (card) plus the file's path and state (expect); "run" mode with that expect refuses
+//    to write when the target or the file changed after the user saw the card;
+//  - in "run" mode opts.onCommit() is called once, just before the first change to the disk
+//    (a folder, the backup, the temporary or new file), so the caller knows that from then on
+//    stopping the run could leave something half done.
+
+const crypto = require("crypto");
+const fs = require("fs");
+const fsp = fs.promises;
+const path = require("path");
+const ft = require("./filetools");
+
+const { ToolError, fn, str, arg, boolArg, fmtSize, fmtNum, plural, ok, fail, failure, wellFormed } = ft;
+
+const WRITE_LIMITS = {
+  contentChars: 1000000,   // the text of one write_file call
+  editTextChars: 200000,   // old_text and new_text of one edit_file call
+  editFileBytes: 8 << 20,  // edit_file reads the whole file; write_file reads a file this size whole to tell its encoding
+  replaceFileBytes: 200 << 20, // write_file does not replace (and back up) a larger file
+  previewChars: 4000,      // the start of the new text shown on the approval card
+  diffLines: 120,          // lines of an edit shown on the card
+  shownLines: 30,          // lines of an edit shown to the model afterwards
+};
+const HEAD_BYTES = 64 * 1024; // the start of a larger file, for its BOM and line ends
+
+const WRITE_TOOL_DEFS = [
+  fn("write_file",
+    "Create a text file, or replace a whole file, in a folder the user lets you write to. Missing folders on the " +
+      "way are created. To change part of an existing file, use edit_file instead.",
+    {
+      path: str("File to write: a full path, or a path relative to the chosen folders (the first folder where it " +
+        "already exists, otherwise the first writable folder)."),
+      content: str("The complete text of the file."),
+      overwrite: { type: "boolean", description: "Replace the file if it already exists. Default: false." },
+    },
+    ["path", "content"]),
+  fn("edit_file",
+    "Replace text in an existing text file in a folder the user lets you write to. old_text must match the file " +
+      "exactly, including spaces and line breaks, and must occur once unless replace_all is true. Read the file first.",
+    {
+      path: str("File to change: a full path, or a path relative to the chosen folders (the first folder where it " +
+        "exists, as read_file finds it)."),
+      old_text: str("The exact text to replace, as it is in the file."),
+      new_text: str("The text to put in its place. Empty to delete old_text."),
+      replace_all: { type: "boolean", description: "Replace every occurrence of old_text. Default: false." },
+    },
+    ["path", "old_text", "new_text"]),
+];
+const WRITE_TOOL_NAMES = WRITE_TOOL_DEFS.map((t) => t.function.name);
+
+// Other names small models use for these arguments.
+const KEYS = {
+  content: ["content", "contents", "text", "data", "body", "file_content", "new_content"],
+  overwrite: ["overwrite", "force", "replace_existing"],
+  old_text: ["old_text", "old_string", "old", "search", "find", "original", "old_str"],
+  new_text: ["new_text", "new_string", "new", "replacement", "replace_with", "new_str"],
+  replace_all: ["replace_all", "all", "global", "replaceAll"],
+};
+
+function pick(args, keys) {
+  for (const k of keys) if (args[k] !== undefined && args[k] !== null) return args[k];
+  return undefined;
+}
+
+function textValue(v, label, max, allowEmpty) {
+  if (v === undefined) throw new ToolError(label + " is required.");
+  if (typeof v !== "string") {
+    if (typeof v === "number" || typeof v === "boolean") v = String(v);
+    else throw new ToolError(label + " must be text.");
+  }
+  if (!allowEmpty && v === "") throw new ToolError(label + " is empty.");
+  if (v.length > max) throw new ToolError(label + " is too long (" + fmtNum(v.length) + " characters; the limit is " + fmtNum(max) + ").");
+  if (v.indexOf("\0") !== -1) throw new ToolError(label + " contains a NUL character; these tools write text only.");
+  return v;
+}
+
+const lineCount = (s) => (s === "" ? 0 : s.split("\n").length - (s.endsWith("\n") ? 1 : 0));
+
+// ---------- encodings ----------
+
+const UTF8 = { name: "utf-8", bom: false, label: "UTF-8" };
+const CP1252 = { name: "windows-1252", bom: false, label: "Windows-1252" };
+
+// Windows-1252 as the read tools decode it, reversed, so that a file read as 1252 is written
+// back byte for byte.
+let cp1252 = null;
+function cp1252Table() {
+  if (cp1252) return cp1252;
+  const map = new Map();
+  let dec = null;
+  try { dec = new TextDecoder("windows-1252"); } catch (e) { /* small ICU: Latin-1 below */ }
+  for (let b = 0; b < 256; b++) {
+    const ch = dec ? dec.decode(Uint8Array.of(b)) : String.fromCharCode(b);
+    if (!map.has(ch)) map.set(ch, b);
+  }
+  cp1252 = map;
+  return map;
+}
+
+// Text as the bytes of an encoding; null when Windows-1252 cannot hold a character.
+function encode(text, enc) {
+  switch (enc.name) {
+    case "utf-16le": return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+    case "utf-16be": {
+      const le = Buffer.from(text, "utf16le");
+      for (let i = 0; i + 1 < le.length; i += 2) { const x = le[i]; le[i] = le[i + 1]; le[i + 1] = x; }
+      return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+    }
+    case "windows-1252": {
+      const map = cp1252Table();
+      const out = Buffer.alloc(text.length);
+      for (let i = 0; i < text.length; i++) {
+        const b = map.get(text[i]);
+        if (b === undefined) return null;
+        out[i] = b;
+      }
+      return out;
+    }
+    default: {
+      const body = Buffer.from(text, "utf8");
+      return enc.bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body;
+    }
+  }
+}
+
+// The encoding of a file's bytes (all of them), the way the read tools decode them.
+function encodingOf(buf) {
+  const bom = ft.bomOf(buf);
+  if (bom) {
+    if (bom.enc === "utf-8") return { name: "utf-8", bom: true, label: "UTF-8 with BOM" };
+    return { name: bom.enc, bom: true, label: bom.label };
+  }
+  const dec = ft.decodeWhole(buf);
+  if (dec && dec.label === "Windows-1252") return CP1252;
+  return UTF8;
+}
+
+// A NUL byte anywhere in a file without a BOM means it is not text (UTF-16 files, which are
+// full of them, have a BOM here). The read tools look only at the first 8 KB, so that a log
+// with a run of NULs further on (left by a crash) can still be read; but a file can be text
+// at the start and binary after that (an FCS file from a flow cytometer, or a FITS image, has
+// a long text header), and the write tools must not write over it or edit it as text.
+const hasNul = (buf) => buf.indexOf(0) !== -1;
+
+// A file's text and encoding for an edit, or null when it looks binary. exact is false when
+// the text would not be saved as the same bytes (bytes that are not valid in the encoding,
+// such as a Windows-1252 letter in a UTF-8 file with a BOM). A second BOM is kept as text.
+function decodeExact(buf) {
+  const bom = ft.bomOf(buf);
+  let text = null;
+  let enc = null;
+  if (bom) {
+    enc = encodingOf(buf);
+    try { text = new TextDecoder(bom.enc, { ignoreBOM: true }).decode(buf.subarray(bom.skip)); } catch (e) { /* no such decoder here */ }
+  }
+  if (text === null) {
+    if (!bom && hasNul(buf)) return null;
+    const dec = ft.decodeWhole(buf);
+    if (!dec) return null;
+    text = dec.text;
+    if (!enc) enc = dec.label === "Windows-1252" ? CP1252 : UTF8;
+  }
+  const back = encode(text, enc);
+  return { text, enc, exact: !!back && back.equals(buf) };
+}
+
+// Reads a whole (open) file without a BOM, 1 MB at a time: { nul } when it has a NUL byte
+// (it stops there), else { utf8 }: whether all of it is valid UTF-8.
+async function scanBytes(fh) {
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  const chunk = Buffer.alloc(1 << 20);
+  let utf8 = true;
+  const decode = (part) => {
+    try {
+      dec.decode(part, part ? { stream: true } : undefined);
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+      utf8 = false;
+    }
+  };
+  let pos = 0;
+  for (;;) {
+    const { bytesRead } = await fh.read(chunk, 0, chunk.length, pos);
+    if (!bytesRead) break;
+    pos += bytesRead;
+    const part = chunk.subarray(0, bytesRead);
+    if (hasNul(part)) return { nul: true };
+    if (utf8) decode(part);
+  }
+  if (utf8) decode();
+  return { nul: false, utf8 };
+}
+
+// "crlf" when most line ends are \r\n, else "lf".
+function eolOf(text) {
+  const crlf = (text.match(/\r\n/g) || []).length;
+  const lf = (text.match(/\n/g) || []).length - crlf;
+  return crlf > lf ? "crlf" : "lf";
+}
+
+// The line ends new text gets in a file: the file's own; for a file with none, Windows line
+// ends in a batch file (cmd needs them), else the text as it is (null).
+function eolFor(text, name) {
+  if (text.includes("\n")) return eolOf(text);
+  return /\.(bat|cmd)$/i.test(name) ? "crlf" : null;
+}
+
+const toCrlf = (s) => s.replace(/\r?\n/g, "\r\n");
+const withEol = (s, eol) => (eol === "crlf" ? toCrlf(s) : eol === "lf" ? s.replace(/\r\n/g, "\n") : s);
+
+// ---------- paths ----------
+
+const IS_WIN = process.platform === "win32";
+const sameCase = (s) => (IS_WIN ? s.toLowerCase() : s);
+const samePath = (a, b) => sameCase(path.resolve(a)) === sameCase(path.resolve(b));
+
+// The read tools refuse only the bare device names (NUL, COM1). Windows 10 and older also
+// open the device for such a name with an extension ("PRN.txt" is the printer); Windows 11
+// does not, but no file needs such a name, so the write tools refuse those too.
+const DEVICE_BASE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)(\.|$)/i;
+
+function noWriteFolders() {
+  return new ToolError("There is no folder you may write to. The user can mark a folder as writable in Settings.");
+}
+
+function outsideError(ctx) {
+  const list = ctx.roots.filter((r) => r.writable).map((r) => r.path).join("; ");
+  return new ToolError("That path is outside the folders you may write to: " + list + ".");
+}
+
+function kindError(name, kind) {
+  const what = { pdf: "a PDF", office: "an Office document", image: "an image", media: "a sound or video file", archive: "an archive" }[kind] ||
+    "a binary file";
+  return new ToolError(name + " is " + what + ", and these tools write text files only.");
+}
+
+const binaryError = (name) => new ToolError(name + " looks like a binary file, not text, and these tools write text files only.");
+
+// Marks each chosen folder writable or not (opts.writable). Without it (undefined) every
+// folder is writable; anything else that is not a list (null, a single path) counts as an
+// empty list, so a mistake in the options never makes more folders writable.
+// prepareContext leaves out the chosen folders that are missing now; they are kept here as
+// ctx.gone ({ path, where, writable }), so that a write does not make a read-only one again.
+async function markWritable(ctx, o) {
+  const writable = o.writable;
+  const named = new Set();
+  const reals = new Set();
+  for (const w of Array.isArray(writable) ? writable : []) {
+    if (typeof w !== "string" || !path.isAbsolute(w)) continue;
+    named.add(sameCase(path.resolve(w)));
+    try { reals.add(await fsp.realpath(w)); } catch (e) { /* gone */ }
+  }
+  const may = (p, real) => writable === undefined || named.has(sameCase(p)) || (!!real && reals.has(real));
+  for (const r of ctx.roots) r.writable = may(r.path, r.real);
+  ctx.gone = [];
+  for (const p of Array.isArray(o.roots) ? o.roots : []) {
+    if (typeof p !== "string" || !path.isAbsolute(p)) continue;
+    const abs = path.resolve(p);
+    if (ctx.roots.some((r) => r.path === abs)) continue;
+    // null: it is there, but left out for another reason (a file, the app's data, a second
+    // name for a folder in the list).
+    const where = await whereItWouldBe(abs);
+    if (where) ctx.gone.push({ path: abs, where, writable: may(abs, null) });
+  }
+}
+
+// Where a missing folder would be: the real path of the nearest folder above it that exists,
+// then the names below that. null when the folder is there.
+async function whereItWouldBe(p) {
+  const names = [];
+  let probe = p;
+  for (;;) {
+    try {
+      const real = await fsp.realpath(probe);
+      return names.length ? path.join(real, ...names) : null;
+    } catch (e) { /* not there */ }
+    const up = path.dirname(probe);
+    if (up === probe) return p;
+    names.unshift(path.basename(probe));
+    probe = up;
+  }
+}
+
+// The innermost chosen folder that holds a real path, or null.
+async function innermostRoot(real, ctx) {
+  let best = null;
+  for (const r of ctx.roots) {
+    if ((!best || r.real.length > best.real.length) && (await ft.insideRoot(real, r))) best = r;
+  }
+  return best;
+}
+
+const readOnlyError = (folder, more) => new ToolError("The folder " + folder + " is read-only for the model: \"Can write\" is off " +
+  "for it in Settings." + more + " Nothing was written.");
+
+// Whether the file may be written: the innermost chosen folder around it decides, so a folder
+// left read-only stays read-only inside a writable one. That holds for a read-only chosen
+// folder that is missing now too, by where it would be, so a write does not make it again.
+async function checkWritable(target, ctx) {
+  const r = await innermostRoot(target, ctx);
+  if (!r) throw new ToolError(ft.OUTSIDE_MSG);
+  const gone = (ctx.gone || []).find((g) => !g.writable && ft.isInside(target, g.where) && !ft.isInside(r.real, g.where));
+  if (gone) throw readOnlyError(gone.path, " It is missing now, and these tools do not make it again.");
+  if (!r.writable) throw readOnlyError(r.path, "");
+}
+
+// A folder's real path must be inside a chosen folder, not in the app's own data, and not in
+// a private folder.
+async function checkRealFolder(real, ctx) {
+  const root = await ft.rootOf(real, ctx);
+  if (!root) throw new ToolError(ft.OUTSIDE_MSG);
+  if (ctx.denyDirs.some((d) => ft.isInside(real, d))) throw new ToolError(ft.APP_DATA_MSG);
+  const rel = path.relative(root.real, real);
+  if (rel && rel.split(path.sep).some((n) => ft.isPrivateName(n, true))) throw new ToolError(ft.PRIVATE_MSG);
+}
+
+// The nearest folder on the way to dir that exists, checked by its real path, and the names
+// below it that are still to be made: { real, missing }. Nothing is created here, so nothing
+// is ever created in a place that is refused.
+async function nearestFolder(dir, ctx) {
+  const missing = [];
+  let probe = dir;
+  let dangling = null;
+  let real;
+  for (;;) {
+    try {
+      real = await fsp.realpath(probe);
+      break;
+    } catch (e) {
+      if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) {
+        throw new ToolError("Cannot open the folder " + probe + " (" + ft.codeOf(e) + ").");
+      }
+      // A name that is there but leads nowhere is a link or junction whose folder is gone.
+      if (!dangling) {
+        try { await fsp.lstat(probe); dangling = probe; } catch (e2) { /* not there yet */ }
+      }
+      const up = path.dirname(probe);
+      if (up === probe) throw new ToolError("Cannot open the folder " + dir + " (" + ft.codeOf(e) + ").");
+      missing.unshift(path.basename(probe));
+      probe = up;
+    }
+  }
+  // The folder above is checked first, so that a refused place (outside, the app's data, a
+  // private folder) gets the same refusal whatever is in it.
+  await checkRealFolder(real, ctx);
+  let st;
+  try { st = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open the folder " + real + " (" + ft.codeOf(e) + ")."); }
+  if (!st.isDirectory()) {
+    if (ft.isPrivateName(path.basename(real), false)) throw new ToolError(ft.PRIVATE_MSG);
+    throw new ToolError(real + " is a file, not a folder, so nothing can be written inside it.");
+  }
+  // The write could not make a folder there, so say so now, not after the user said yes.
+  if (dangling) throw new ToolError(dangling + " is a link or junction to a folder that does not exist, so nothing can be written in it.");
+  return { real, missing };
+}
+
+// Makes the missing folders, one at a time; returns the ones made, so that a write that fails
+// can remove them again.
+async function makeFolders(folder) {
+  const made = [];
+  let cur = folder.real;
+  try {
+    for (const n of folder.missing) {
+      cur = path.join(cur, n);
+      try {
+        await fsp.mkdir(cur);
+        made.push(cur);
+      } catch (e) {
+        if (!e || e.code !== "EEXIST") throw e; // made meanwhile: it is checked by its real path afterwards
+      }
+    }
+  } catch (e) {
+    await removeFolders(made);
+    throw new ToolError("Cannot create the folder " + cur + " (" + ft.codeOf(e) + "). Nothing was written.");
+  }
+  return made;
+}
+
+// The folders a write made, innermost first, as long as they are empty.
+async function removeFolders(made) {
+  for (let i = made.length - 1; i >= 0; i--) {
+    try { await fsp.rmdir(made[i]); } catch (e) { return; }
+  }
+}
+
+// A relative path is looked up the way the read tools do it: the first chosen folder, in the
+// list's order, where it exists; otherwise the first writable folder.
+async function pickPath(p, ctx) {
+  if (path.isAbsolute(p)) return path.resolve(p);
+  let fallback = null;
+  for (const r of ctx.roots) {
+    const abs = path.resolve(r.real, p);
+    if (!ft.textBase(abs, ctx)) continue;
+    if (!fallback && r.writable) fallback = abs;
+    let state = null;
+    try {
+      ft.checkShape(abs);
+      state = await ft.walkLinks(abs, ctx);
+    } catch (e) { /* refused below, with the reason */ }
+    if (state === "ok") return abs;
+  }
+  return fallback || path.resolve(ctx.roots.find((r) => r.writable).real, p);
+}
+
+// Turns a path from the model into the file to write, after every check on the path and
+// without writing anything. Returns { target, name, st, folder }: the file's real path (for a
+// new file, the real path of the nearest existing folder, then the names still to make), its
+// name, the lstat of an existing file (or null), and the nearest existing folder.
+async function resolveForWrite(input, ctx) {
+  const p = ft.cleanPath(input);
+  if (!p) throw new ToolError("A path is needed.");
+  // path.resolve would drop a separator (or a "." or "..") at the end, and "notes\" would
+  // become a file called notes.
+  if (/[\\/]$/.test(p) || /(^|[\\/])\.\.?$/.test(p)) {
+    throw new ToolError(p + " ends with a folder separator or a dot name, so it names a folder. Give the file's name at the end.");
+  }
+  const abs = await pickPath(p, ctx);
+  ft.checkShape(abs);
+  const base = ft.textBase(abs, ctx);
+  if (!base) throw outsideError(ctx);
+  // The app's own data by the text first, so that the answer is the same whatever is in it.
+  if (ctx.denyDirs.some((d) => ft.isInside(abs, d))) throw new ToolError(ft.APP_DATA_MSG);
+  const names = ft.namesOf(abs).slice(ft.namesOf(base.text).length);
+  if (!names.length) throw new ToolError(abs + (base.root.writable ? " is a folder you may write in, not a file." : " is a folder, not a file."));
+  for (let i = 0; i < names.length; i++) {
+    if (ft.isPrivateName(names[i], i < names.length - 1)) throw new ToolError(ft.PRIVATE_MSG);
+    if (IS_WIN && DEVICE_BASE.test(names[i])) {
+      throw new ToolError("'" + names[i] + "' starts with a name Windows reserves for a device (CON, PRN, AUX, NUL, COM1-9, " +
+        "LPT1-9), so it is not used for a file. Choose another name.");
+    }
+  }
+  const typed = names[names.length - 1];
+  const kind = ft.kindOf(typed);
+  if (kind) throw kindError(typed, kind);
+  let state;
+  try { state = await ft.walkLinks(abs, ctx); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")."); }
+  if (state === "outside") throw new ToolError(ft.OUTSIDE_MSG);
+
+  // The folder by its real path, before anything about the file is looked at.
+  const folder = await nearestFolder(path.dirname(abs), ctx);
+  // Then the last name as it is, not where it leads. A link or junction there is refused
+  // whether or not its target exists: Windows follows one even when it creates a new file
+  // (through a junction whose folder is gone, it makes that folder, wherever it is).
+  let st = null;
+  try {
+    st = await fsp.lstat(abs);
+  } catch (e) {
+    if (state === "ok" || !e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) {
+      throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ").");
+    }
+  }
+  if (st && st.isSymbolicLink()) throw new ToolError(abs + " is a link or junction, and these tools do not write through links.");
+  let target;
+  if (st) {
+    // The file by its real path and real name: another name for it (an 8.3 short name, or
+    // the name in another case) opens the same file.
+    let real;
+    try { real = await fsp.realpath(abs); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")."); }
+    await checkRealFolder(path.dirname(real), ctx);
+    if (ctx.denyDirs.some((d) => ft.isInside(real, d))) throw new ToolError(ft.APP_DATA_MSG);
+    if (ft.isPrivateName(path.basename(real), st.isDirectory())) throw new ToolError(ft.PRIVATE_MSG);
+    if (st.isDirectory()) throw new ToolError(real + " is a folder, not a file.");
+    if (!st.isFile()) throw new ToolError(real + " is not a regular file.");
+    const realKind = ft.kindOf(path.basename(real));
+    if (realKind) throw kindError(path.basename(real), realKind);
+    if (ft.isOnlineOnly(st)) {
+      throw new ToolError(real + " is online-only in OneDrive. The user can make it available offline first (right-click > Always keep on this device).");
+    }
+    target = real;
+  } else {
+    target = path.join(folder.real, ...folder.missing, typed);
+  }
+  await checkWritable(target, ctx);
+  return { target, name: path.basename(target), st, folder };
+}
+
+// What the approval card compares against: the file the card shows, whether it exists, and
+// its size and time.
+const stateOf = (st) => (st ? { exists: true, size: st.size, mtimeMs: st.mtimeMs } : { exists: false });
+const expectOf = (st, target) => Object.assign(stateOf(st), { path: target });
+
+// A run writes the file its card showed, or nothing. Checked first in a run, so that a path
+// that leads elsewhere now gets this answer, not one about the other file.
+function checkTarget(expect, target) {
+  if (!expect || typeof expect !== "object" || typeof expect.path !== "string" || !expect.path) return;
+  if (!samePath(expect.path, target)) {
+    throw new ToolError("The target changed after the user was asked: the card showed " + expect.path + ", but the path now leads to " +
+      target + " (the folders in Settings may have changed). Nothing was written. Call the tool again if it is still wanted.");
+  }
+}
+
+function checkExpect(expect, st, target) {
+  if (!expect || typeof expect !== "object") return;
+  checkTarget(expect, target);
+  const now = stateOf(st);
+  const same = now.exists === !!expect.exists &&
+    (!now.exists || (now.size === expect.size && now.mtimeMs === expect.mtimeMs));
+  if (!same) {
+    throw new ToolError("The file changed after the user was asked (" + (now.exists ? "it was modified" : "it was removed") +
+      " by something else), so nothing was written. Read it again if needed and call the tool again.");
+  }
+}
+
+// An existing file, just before it is written: still the plain file that was checked.
+async function checkUnchanged(target, st) {
+  let st2;
+  try { st2 = await fsp.lstat(target); } catch (e) { st2 = null; }
+  if (!st2 || !st2.isFile() || st2.isSymbolicLink() || st2.size !== st.size || st2.mtimeMs !== st.mtimeMs) {
+    throw new ToolError(target + " changed while it was being written; nothing was written.");
+  }
+}
+
+// opts.onCommit, called once, just before the first change to the disk.
+function committer(opts, target) {
+  let called = false;
+  return () => {
+    if (called) return;
+    called = true;
+    if (typeof opts.onCommit === "function") opts.onCommit(target);
+  };
+}
+
+// ---------- writing ----------
+
+function stamp(d) {
+  const z = (n, w) => String(n).padStart(w || 2, "0");
+  return {
+    day: d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()),
+    time: z(d.getHours()) + z(d.getMinutes()) + z(d.getSeconds()) + "-" + z(d.getMilliseconds(), 3),
+  };
+}
+
+// Copies the file about to be replaced into the backup folder; returns the copy's path.
+async function backup(file, backupDir) {
+  if (!backupDir) return null;
+  const s = stamp(new Date());
+  const dir = path.join(backupDir, s.day);
+  await fsp.mkdir(dir, { recursive: true });
+  const name = path.basename(file);
+  for (let n = 0; n < 50; n++) {
+    const dest = path.join(dir, s.time + (n ? "-" + n : "") + "-" + name);
+    try {
+      await fsp.copyFile(file, dest, fs.constants.COPYFILE_EXCL);
+      return dest;
+    } catch (e) {
+      if (!e || e.code !== "EEXIST") {
+        // A copy that stopped part way (a full disk) is not a backup: remove it.
+        await fsp.unlink(dest).catch(() => {});
+        throw e;
+      }
+    }
+  }
+  throw new Error("no free backup name");
+}
+
+// Why a write failed, and what state it left the file in: "replace" (the old file is as it
+// was), "create" (no file was made) or "partial" (a new file that could not be removed again).
+function writeError(e, file, state, left) {
+  const code = ft.codeOf(e);
+  if (code === "EEXIST" && state === "create") {
+    return new ToolError(file + " appeared while it was being written, so it was left alone. Call the tool again.");
+  }
+  let msg;
+  if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+    msg = (IS_WIN ? "Windows" : "The system") + " did not allow writing " + file + " (" + code + "). It may be open in another program, " +
+      "read-only, or in a protected folder.";
+  } else if (code === "ENOSPC") {
+    msg = "The disk is full, so " + file + " could not be written.";
+  } else {
+    msg = "Writing " + file + " failed (" + code + ").";
+  }
+  if (state === "replace") msg += " The file was not changed.";
+  else if (state === "create") msg += " No file was created.";
+  else if (state === "partial") msg += " The new file may be incomplete: check it before using it.";
+  for (const f of left || []) msg += " A temporary file was left at " + f + "; it can be deleted.";
+  return new ToolError(msg);
+}
+
+// Removes a file; true when it is gone.
+async function removeFile(f) {
+  try {
+    await fsp.unlink(f);
+    return true;
+  } catch (e) {
+    return !!e && e.code === "ENOENT";
+  }
+}
+
+// Whether a name is a plain file now (lstat: not a link or junction, and not a folder).
+async function isPlainFile(p) {
+  try {
+    return (await fsp.lstat(p)).isFile();
+  } catch (e) {
+    return false;
+  }
+}
+
+// Removes the new file a failed create made, by its name, but only while the name is still
+// that file (lstat: a plain file with the ID of the file that was opened): never a link or
+// junction, a folder, or a file someone else put there. True when no file of this write is
+// left at the name.
+async function removeCreated(target, id) {
+  let st;
+  try {
+    st = await fsp.lstat(target, { bigint: true });
+  } catch (e) {
+    return !!e && e.code === "ENOENT";
+  }
+  if (!id || !st.isFile() || st.dev !== id.dev || st.ino !== id.ino) return false;
+  return removeFile(target);
+}
+
+// A new file: created exclusively, so a file that appears meanwhile is never overwritten.
+// Windows follows a link or junction at the name even then, so nothing is written until the
+// name is seen to be the plain file just made. When writing fails, what was written is
+// removed again (see removeCreated).
+async function createFile(target, buf) {
+  let fh;
+  try {
+    fh = await fsp.open(target, "wx");
+  } catch (e) {
+    throw writeError(e, target, "create");
+  }
+  let id = null;
+  try {
+    id = await fh.stat({ bigint: true }).catch(() => null);
+    if (!(await isPlainFile(target))) {
+      throw new ToolError(target + " changed while it was being created (it is not a plain file now), so nothing was written to it. " +
+        "If it is a link or junction now, an empty file or folder may have been made where it leads.");
+    }
+    await fh.writeFile(buf);
+    await fh.close();
+  } catch (e) {
+    await fh.close().catch(() => {});
+    if (e instanceof ToolError) throw e;
+    throw writeError(e, target, (await removeCreated(target, id)) ? "create" : "partial");
+  }
+}
+
+const tmpNameFor = (target) =>
+  path.join(path.dirname(target), "." + path.basename(target) + "." + crypto.randomBytes(4).toString("hex") + ".tmp");
+
+// On Windows: a copy of the old file, opened and emptied, to write the new bytes into, so that
+// the file keeps its attributes and alternate data streams; null when it cannot be made (the
+// file is read-only, or another program holds it).
+async function openCopy(target, tmp, ours) {
+  let fh = null;
+  try {
+    await fsp.copyFile(target, tmp, fs.constants.COPYFILE_EXCL);
+    ours.push(tmp);
+    fh = await fsp.open(tmp, "r+");
+    await fh.truncate(0);
+    return fh;
+  } catch (e) {
+    if (fh) await fh.close().catch(() => {});
+    if (ours.includes(tmp) && (await removeFile(tmp))) ours.splice(ours.indexOf(tmp), 1);
+    return null;
+  }
+}
+
+// An existing file: the new bytes go to a temporary file next to it, which is then renamed
+// over it, so the file is never half written. When that fails, the temporary file is removed
+// and the old file is as it was.
+async function replaceFile(target, buf, st) {
+  const ours = []; // temporary files of this write that exist
+  let fh = null;
+  let tmp = null;
+  try {
+    if (IS_WIN) fh = await openCopy(target, (tmp = tmpNameFor(target)), ours);
+    if (!fh) {
+      tmp = tmpNameFor(target);
+      fh = IS_WIN ? await fsp.open(tmp, "wx") : await fsp.open(tmp, "wx", st.mode & 0o777);
+      ours.push(tmp);
+      if (!IS_WIN) await fh.chmod(st.mode & 0o777).catch(() => {});
+    }
+    await fh.writeFile(buf);
+    await fh.sync().catch(() => {});
+    await fh.close();
+    fh = null;
+    await fsp.rename(tmp, target);
+    ours.splice(ours.indexOf(tmp), 1);
+  } catch (e) {
+    if (fh) await fh.close().catch(() => {});
+    const left = [];
+    for (const f of ours) if (!(await removeFile(f))) left.push(f);
+    throw writeError(e, target, "replace", left);
+  }
+}
+
+// Backs up an existing file and replaces it (run mode, after the commit); returns where the
+// backup copy is.
+async function backupAndReplace(target, buf, st, backupDir) {
+  let saved;
+  try {
+    saved = await backup(target, backupDir);
+  } catch (e) {
+    throw new ToolError("The backup copy of " + target + " could not be made (" + ft.codeOf(e) + "), so nothing was written.");
+  }
+  await replaceFile(target, buf, st);
+  return saved;
+}
+
+// ---------- write_file ----------
+
+// An existing file's encoding and line ends, for write_file. A file up to 8 MB is read whole.
+// Of a larger one, the first 64 KB give the BOM and the line ends, and without a BOM all of
+// it is read, 1 MB at a time, to tell UTF-8 from Windows-1252 and to look for NUL bytes.
+// Throws for a file that looks binary: a NUL anywhere in a file without a BOM (see hasNul).
+async function formatOf(file, size, name) {
+  if (size <= WRITE_LIMITS.editFileBytes) {
+    const buf = await fsp.readFile(file);
+    if (!ft.bomOf(buf) && hasNul(buf)) throw binaryError(name);
+    const dec = ft.decodeWhole(buf);
+    return { enc: encodingOf(buf), eol: eolFor(dec ? dec.text : "", name) };
+  }
+  const fh = await fsp.open(file, "r");
+  try {
+    const head = Buffer.alloc(HEAD_BYTES);
+    const { bytesRead } = await fh.read(head, 0, head.length, 0);
+    const h = head.subarray(0, bytesRead);
+    const bom = ft.bomOf(h);
+    let text = "";
+    if (!bom) text = h.toString("latin1");
+    else try { text = new TextDecoder(bom.enc).decode(h.subarray(bom.skip), { stream: true }); } catch (e) { /* line ends unknown */ }
+    const eol = eolFor(text, name);
+    if (bom) return { enc: encodingOf(h), eol };
+    const scan = await scanBytes(fh);
+    if (scan.nul) throw binaryError(name);
+    return { enc: scan.utf8 ? UTF8 : CP1252, eol };
+  } finally {
+    await fh.close();
+  }
+}
+
+async function writeFileTool(args, ctx, opts) {
+  const t = await resolveForWrite(arg(args, "path"), ctx);
+  if (opts.mode !== "check") checkTarget(opts.expect, t.target);
+  const content = textValue(pick(args, KEYS.content), "content", WRITE_LIMITS.contentChars, true);
+  const overwrite = boolArg(pick(args, KEYS.overwrite));
+  if (t.st && !overwrite) {
+    throw new ToolError("The file " + t.target + " already exists (" + fmtSize(t.st.size) + "). To replace all of it, call write_file " +
+      "again with overwrite: true; to change part of it, use edit_file.");
+  }
+  if (t.st && t.st.size > WRITE_LIMITS.replaceFileBytes) {
+    throw new ToolError(t.target + " is " + fmtSize(t.st.size) + ", too large to replace with write_file.");
+  }
+
+  // The new bytes: an existing file keeps its encoding and line ends; a new file is UTF-8,
+  // with Windows line ends for batch files, which need them.
+  let enc = UTF8;
+  let eol = eolFor("", t.name);
+  let was = null;
+  if (t.st) {
+    const f = await formatOf(t.target, t.st.size, t.name);
+    enc = f.enc;
+    eol = f.eol;
+    was = enc.label;
+  }
+  const text = withEol(content, eol);
+  let buf = encode(text, enc);
+  let note = "";
+  const warnings = [];
+  if (!buf) {
+    note = " It was saved as UTF-8, because the text has characters that Windows-1252 cannot hold.";
+    warnings.push("The file is Windows-1252 now. It will be saved as UTF-8, because the new text has characters that Windows-1252 cannot hold.");
+    enc = UTF8;
+    buf = encode(text, enc);
+  }
+
+  const action = t.st ? "Replace" : "Create";
+  const card = {
+    tool: "write_file",
+    action,
+    path: t.target,
+    exists: !!t.st,
+    oldSize: t.st ? t.st.size : 0,
+    newSize: buf.length,
+    newLines: lineCount(content),
+    encoding: enc.label,
+    preview: ft.cutAt(content, WRITE_LIMITS.previewChars),
+    previewCut: content.length > WRITE_LIMITS.previewChars ? content.length - ft.cutAt(content, WRITE_LIMITS.previewChars).length : 0,
+  };
+  if (was) card.oldEncoding = was;
+  if (t.folder.missing.length) card.newFolders = true;
+  if (warnings.length) card.warnings = warnings;
+  if (opts.mode === "check") return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
+
+  checkExpect(opts.expect, t.st, t.target);
+  const commit = committer(opts, t.target);
+  let target = t.target;
+  let saved = null;
+  if (t.st) {
+    await checkUnchanged(target, t.st);
+    commit();
+    saved = await backupAndReplace(target, buf, t.st, opts.backupDir);
+  } else {
+    let made = [];
+    if (t.folder.missing.length) {
+      commit();
+      made = await makeFolders(t.folder);
+      // The folders exist now: they must be the ones the checks were for.
+      try {
+        const real = await fsp.realpath(path.dirname(target));
+        await checkRealFolder(real, ctx);
+        if (!samePath(path.join(real, t.name), target)) {
+          throw new ToolError("The folder " + path.dirname(target) + " changed while it was being made, so nothing was written.");
+        }
+        await checkWritable(path.join(real, t.name), ctx);
+        target = path.join(real, t.name);
+      } catch (e) {
+        await removeFolders(made);
+        throw e instanceof ToolError ? e : new ToolError("Cannot open the folder " + path.dirname(target) + " (" + ft.codeOf(e) + "). Nothing was written.");
+      }
+    }
+    commit();
+    try {
+      await createFile(target, buf);
+    } catch (e) {
+      await removeFolders(made);
+      throw e;
+    }
+  }
+  const what = (t.st ? "Replaced " : "Created ") + target + " (" + fmtSize(buf.length) + ", " + plural(lineCount(content), "line") + ", " + enc.label + ").";
+  const text2 = what + note + (saved ? "\nThe previous version was saved as " + saved + "." : "");
+  return ok(text2, (t.st ? "Replaced " : "Created ") + path.basename(target) + " (" + fmtSize(buf.length) + ")");
+}
+
+// ---------- edit_file ----------
+
+// Where each occurrence starts.
+function occurrences(text, needle) {
+  const at = [];
+  let i = text.indexOf(needle);
+  while (i !== -1) {
+    at.push(i);
+    i = text.indexOf(needle, i + needle.length);
+  }
+  return at;
+}
+
+// Where old_text occurs, as [start, end) in text. A line end in old_text (\n or \r\n) matches
+// either kind in the file, since read_file shows lines without their \r, and a match takes a
+// Windows line end whole: it never starts or ends between its \r and its \n.
+function findAll(text, oldText) {
+  const needle = oldText.replace(/\r\n/g, "\n");
+  if (!text.includes("\r\n")) return occurrences(text, needle).map((i) => [i, i + needle.length]);
+  // The text with each \r\n as \n, and where the \n of each one is in it.
+  const norm = text.replace(/\r\n/g, "\n");
+  const pairs = [];
+  for (let i = text.indexOf("\r\n"), k = 0; i !== -1; i = text.indexOf("\r\n", i + 2), k++) pairs.push(i - k);
+  // A place in norm, back in text: one more for each \r\n before it.
+  const back = (k) => {
+    let lo = 0;
+    let hi = pairs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[mid] < k) lo = mid + 1; else hi = mid;
+    }
+    return k + lo;
+  };
+  return occurrences(norm, needle).map((i) => [back(i), back(i + needle.length)]);
+}
+
+const lineAt = (text, i) => text.slice(0, i).split("\n").length;
+
+const UTF8_WARNING = "The whole file will be saved as UTF-8 (it is Windows-1252 now), because the new text has characters that " +
+  "Windows-1252 cannot hold. Accented letters and symbols elsewhere in it are then stored differently, and programs that " +
+  "expect Windows-1252 may show them wrongly.";
+
+async function editFileTool(args, ctx, opts) {
+  const t = await resolveForWrite(arg(args, "path"), ctx);
+  if (opts.mode !== "check") checkTarget(opts.expect, t.target);
+  if (!t.st) throw new ToolError("Not found: " + t.target + ". edit_file changes existing files; use write_file to create one.");
+  const oldText = textValue(pick(args, KEYS.old_text), "old_text", WRITE_LIMITS.editTextChars, false);
+  const newText = textValue(pick(args, KEYS.new_text), "new_text", WRITE_LIMITS.editTextChars, true);
+  const all = boolArg(pick(args, KEYS.replace_all));
+  const same = "old_text and new_text are the same, so there is nothing to change.";
+  if (oldText.replace(/\r\n/g, "\n") === newText.replace(/\r\n/g, "\n")) throw new ToolError(same);
+  if (t.st.size > WRITE_LIMITS.editFileBytes) {
+    throw new ToolError(t.target + " is " + fmtSize(t.st.size) + "; edit_file works on files up to " + fmtSize(WRITE_LIMITS.editFileBytes) + ".");
+  }
+
+  const buf = await fsp.readFile(t.target);
+  const dec = decodeExact(buf);
+  if (!dec) throw new ToolError(t.name + " looks like a binary file, not text.");
+  if (!dec.exact) {
+    throw new ToolError(t.name + " has bytes that are not valid " + dec.enc.label + ", so saving an edit would change them too. " +
+      "The file was not changed.");
+  }
+  const enc = dec.enc;
+  const text = dec.text;
+
+  const hits = findAll(text, oldText);
+  if (!hits.length) throw new ToolError(notFoundMessage(text, oldText, t.target));
+  if (hits.length > 1 && !all) {
+    const lines = hits.slice(0, 10).map((h) => lineAt(text, h[0])).join(", ");
+    throw new ToolError("old_text occurs " + hits.length + " times in " + t.target + " (lines " + lines + (hits.length > 10 ? ", ..." : "") +
+      "). Include more of the surrounding text so that it occurs once, or set replace_all: true.");
+  }
+  // new_text gets the file's line ends.
+  const put = withEol(newText, eolFor(text, t.name));
+  const use = all ? hits : hits.slice(0, 1);
+  let result = "";
+  let last = 0;
+  for (const [s, e] of use) {
+    result += text.slice(last, s) + put;
+    last = e;
+  }
+  result += text.slice(last);
+  if (result === text) throw new ToolError(same);
+  let out = encode(result, enc);
+  let note = "";
+  let label = enc.label;
+  const warnings = [];
+  if (!out) {
+    out = encode(result, UTF8);
+    label = "UTF-8";
+    note = " The file was saved as UTF-8, because the new text has characters that Windows-1252 cannot hold.";
+    warnings.push(UTF8_WARNING);
+  }
+
+  const card = {
+    tool: "edit_file",
+    action: "Edit",
+    path: t.target,
+    count: use.length,
+    encoding: label,
+    oldEncoding: enc.label,
+    diff: diffLines(text, hits[0][0], hits[0][1], put),
+  };
+  if (warnings.length) card.warnings = warnings;
+  if (opts.mode === "check") return Object.assign(ok("", "Edit " + t.name), { card, expect: expectOf(t.st, t.target) });
+
+  checkExpect(opts.expect, t.st, t.target);
+  const target = t.target;
+  await checkUnchanged(target, t.st);
+  committer(opts, target)();
+  const saved = await backupAndReplace(target, out, t.st, opts.backupDir);
+
+  const at = hits[0][0];
+  const firstLine = lineAt(result, at);
+  const shown = ft.splitLines(result).slice(Math.max(0, firstLine - 3), firstLine - 1 + Math.max(1, lineCount(put)) + 2);
+  const from = Math.max(1, firstLine - 2);
+  const body = shown.slice(0, WRITE_LIMITS.shownLines).map((l, k) => (from + k) + ": " + ft.cutAt(l, 2000)).join("\n");
+  const text2 = "Edited " + target + ": replaced " + plural(use.length, "occurrence") + " (" + label + ")." + note +
+    "\nAround the " + (use.length > 1 ? "first " : "") + "change it now reads:\n" + body +
+    (saved ? "\nThe previous version was saved as " + saved + "." : "");
+  return ok(text2, "Edited " + path.basename(target) + ": " + plural(use.length, "change"));
+}
+
+// Why old_text was not found, with a hint when it differs only in spaces at line ends or in
+// the line numbers a model may have copied from read_file. (Line ends need no hint: \n and
+// \r\n match each other.)
+function notFoundMessage(text, oldText, file) {
+  let msg = "old_text was not found in " + file + ".";
+  const norm = (s) => s.replace(/\r\n/g, "\n").split("\n").map((l) => l.replace(/[ \t]+$/, "")).join("\n");
+  if (norm(text).includes(norm(oldText))) {
+    msg += " It matches if spaces at the ends of lines are ignored: copy the text exactly, including trailing spaces.";
+  } else if (/^\s*\d+: /m.test(oldText)) {
+    msg += " It looks like it includes the line numbers that read_file adds; leave those out.";
+  } else {
+    msg += " Read the file again and copy the text exactly, including spaces, tabs and line breaks.";
+  }
+  return msg;
+}
+
+// The changed lines for the approval card: a few lines before, the old lines with "-", the
+// new ones with "+", a few after. start and end are where old_text is in text.
+function diffLines(text, start, end, put) {
+  const before = text.slice(0, start);
+  const startLine = before.split("\n").length;
+  const lineStart = before.lastIndexOf("\n") + 1;
+  const lineEndAt = text.indexOf("\n", end);
+  const oldBlock = text.slice(lineStart, lineEndAt === -1 ? text.length : lineEndAt);
+  const newBlock = text.slice(lineStart, start) + put + text.slice(end, lineEndAt === -1 ? text.length : lineEndAt);
+  const strip = (l) => (l.endsWith("\r") ? l.slice(0, -1) : l);
+  const all = ft.splitLines(text);
+  const out = [];
+  for (let n = Math.max(1, startLine - 2); n < startLine; n++) out.push({ n, t: " ", text: all[n - 1] });
+  oldBlock.split("\n").forEach((l, k) => out.push({ n: startLine + k, t: "-", text: strip(l) }));
+  newBlock.split("\n").forEach((l) => out.push({ n: null, t: "+", text: strip(l) }));
+  const oldEnd = startLine + oldBlock.split("\n").length - 1;
+  for (let n = oldEnd + 1; n <= Math.min(all.length, oldEnd + 2); n++) out.push({ n, t: " ", text: all[n - 1] });
+  return out.slice(0, WRITE_LIMITS.diffLines).map((d) => ({ n: d.n, t: d.t, text: ft.cutAt(String(d.text), 2000) }));
+}
+
+// ---------- entry ----------
+
+// Runs or checks one write tool. Never throws. opts: { roots: the chosen folders, writable:
+// the ones the model may write in (all of them when absent), denyDirs, backupDir, mode:
+// "check" | "run", expect, onCommit }.
+async function runWriteTool(name, args, opts) {
+  const o = opts || {};
+  const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  let r;
+  try {
+    const ctx = await ft.prepareContext(o);
+    await markWritable(ctx, o);
+    if (!ctx.roots.some((x) => x.writable)) throw noWriteFolders();
+    if (name === "write_file") r = await writeFileTool(a, ctx, o);
+    else if (name === "edit_file") r = await editFileTool(a, ctx, o);
+    else r = fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
+  } catch (e) {
+    r = failure(e);
+  }
+  const res = { ok: r.ok, text: wellFormed(String(r.text)), summary: wellFormed(String(r.summary || "")) };
+  if (r.card) res.card = JSON.parse(JSON.stringify(r.card, (k, v) => (typeof v === "string" ? wellFormed(v) : v)));
+  if (r.expect) res.expect = r.expect;
+  return res;
+}
+
+module.exports = { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES, WRITE_LIMITS, runWriteTool, encode, encodingOf, eolOf };

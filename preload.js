@@ -10,4 +10,15 @@ contextBridge.exposeInMainWorld("api", {
   onError: (cb) => ipcRenderer.on("chat-error", (_e, d) => cb(d)),
   exportChat: (payload) => ipcRenderer.invoke("export:chat", payload),
   onUI: (cb) => ipcRenderer.on("ui:event", (e, d) => cb(d)),
+  // FILE-ACCESS: the model's tools (fileaccess-main.js): settings, the approval card's
+  // look-ahead, runs and Stop. Folders are added only through the native picker that
+  // addFileRoot opens in the main process.
+  getFileAccess: () => ipcRenderer.invoke("tools:get"),
+  setFileAccess: (patch) => ipcRenderer.invoke("tools:set", patch),
+  addFileRoot: () => ipcRenderer.invoke("tools:add-root"),
+  removeFileRoot: (folder) => ipcRenderer.invoke("tools:remove-root", folder),
+  checkTool: (req) => ipcRenderer.invoke("tools:check", req),
+  runTool: (req) => ipcRenderer.invoke("tools:run", req),
+  cancelTool: (runId) => ipcRenderer.invoke("tools:cancel", runId),
+  onNotice: (cb) => ipcRenderer.on("chat-notice", (_e, d) => cb(d)),
 });

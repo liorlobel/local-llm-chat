@@ -4,7 +4,7 @@
     "main": "main.js",
     "scripts": {
         "start": "electron .",
-        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js",
+        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js test/filetools.test.js test/writetools.test.js test/webtools.test.js test/shelltools.test.js test/tools-stream.test.js test/fileaccess.test.js test/page-tools.test.js test/packaging.test.js",
         "dist": "electron-builder --win nsis",
         "lint": "eslint ."
     },
@@ -32,7 +32,15 @@
             "styles.css",
             "markdown.js",
             "highlight.js",
-            "renderer.js"
+            "renderer.js",
+            "fileaccess.js",
+            "fileaccess.css",
+            "fileaccess-main.js",
+            "filetools.js",
+            "filetools-worker.js",
+            "writetools.js",
+            "webtools.js",
+            "shelltools.js"
         ],
         "win": {
             "target": "nsis",

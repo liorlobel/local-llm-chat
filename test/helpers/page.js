@@ -1,0 +1,243 @@
+"use strict";
+// Loads the page scripts (markdown.js, highlight.js, renderer.js, fileaccess.js) into one vm
+// context with a fake DOM (fakedom.js) and a fake window.api, so that the tool loop of a turn
+// (the reply's tool calls, the approval cards, the runs, the next request) can be driven from
+// Node: the test plays the server (token, done) and the main process (checkTool, runTool).
+
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const { Document, FakeStorage, buildPage, makeEvent } = require("./fakedom");
+
+const APP = path.join(__dirname, "..", "..");
+const clone = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
+const tick = () => new Promise((r) => setImmediate(r));
+async function settle(n = 8) { for (let i = 0; i < n; i++) await tick(); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// What tools:check returns in the app, worked out from the arguments alone, for the chosen
+// folder C:\notes: the same fields as the real check (tools-stream.test.js compares them).
+function defaultCheck(req) {
+  const a = req.args || {};
+  const given = typeof a.path === "string" && a.path.trim() ? a.path : "";
+  const where = given ? { path: given, folders: null } : { path: null, folders: ["C:\\notes"] };
+  // A read runs only on what its card shows: the file, or the folders when no path is given.
+  const shown = given ? { path: given } : { folders: ["C:\\notes"] };
+  const fail = (text, summary) => ({ ok: false, text: "Error: " + text, summary });
+  const pass = (card, expect) => (expect ? { ok: true, text: "", summary: "", card, expect } : { ok: true, text: "", summary: "", card });
+  const now = (p) => ({ exists: true, size: 120, mtimeMs: 1700000000000, path: p });
+  switch (req.name) {
+    case "list_directory":
+      return pass(Object.assign({ tool: req.name }, where), shown);
+    case "find_files":
+      return pass(Object.assign({ tool: req.name }, where, { pattern: String(a.pattern || "") }), shown);
+    case "search_text": {
+      const card = Object.assign({ tool: req.name }, where, { query: String(a.query || ""), regex: a.regex === true });
+      if (typeof a.include === "string" && a.include.trim()) card.include = a.include;
+      return pass(card, shown);
+    }
+    case "read_file":
+      if (!given) return fail("A path is needed.", "A path is needed.");
+      return pass({ tool: req.name, path: given, folders: null, start: Number(a.start_line) || null, end: Number(a.end_line) || null }, shown);
+    case "write_file": {
+      const content = String(a.content || "");
+      const card = {
+        tool: "write_file", action: a.overwrite === true ? "Replace" : "Create", path: given, exists: a.overwrite === true,
+        oldSize: a.overwrite === true ? 120 : 0, newSize: content.length, newLines: content ? content.split("\n").length : 0,
+        encoding: "UTF-8", preview: content, previewCut: 0,
+      };
+      if (a.overwrite === true) card.oldEncoding = "UTF-8";
+      return pass(card, a.overwrite === true ? now(given) : { exists: false, path: given });
+    }
+    case "edit_file":
+      return pass({
+        tool: "edit_file", action: "Edit", path: given, count: 1, encoding: "UTF-8", oldEncoding: "UTF-8",
+        diff: [{ n: 1, t: "-", text: String(a.old_text || "") }, { n: null, t: "+", text: String(a.new_text || "") }],
+      }, now(given));
+    case "fetch_url": {
+      // The address and the start, read the way webtools.js fetchArgs reads them.
+      const raw = ["url", "link", "href", "address", "uri", "website", "page"].map((k) => a[k]).find((v) => typeof v === "string" && v.trim());
+      if (!raw) return fail("url is required: the web address to read, e.g. https://example.com/page.", "No URL given");
+      const v = ["start", "offset", "start_char"].map((k) => a[k]).find((x) => x !== undefined && x !== null && x !== "");
+      const n = v === undefined ? 0 : typeof v === "number" ? v : Number(String(v).trim().replace(/[,_]/g, ""));
+      if (!Number.isFinite(n)) return fail("start must be a whole number (a character position), not " + JSON.stringify(String(v).slice(0, 50)) + ".", "Bad start");
+      const s = raw.trim();
+      let u;
+      try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : "https://" + s); } catch (e) { return fail("not a web address.", "Bad address"); }
+      if (u.protocol !== "http:" && u.protocol !== "https:") return fail("not a web address.", "Bad address");
+      if (/^(localhost|127\.|0\.0\.0\.0$|\[::1?\]$)/i.test(u.hostname)) return fail("Refused: " + u.hostname + " is on this computer.", "Refused");
+      return pass({ tool: "fetch_url", url: u.href, host: u.hostname, start: Math.max(0, Math.trunc(n)) });
+    }
+    case "run_command": {
+      const command = String(a.command || "");
+      if (!command.trim()) return fail("The command is empty.", "Empty command");
+      return pass({ tool: "run_command", command, cwd: "C:\\work", timeoutSec: 60, shell: "PowerShell 7" }, { cwd: "C:\\work" });
+    }
+    default:
+      return fail("there is no tool named " + JSON.stringify(String(req.name)) + ".", "Unknown tool");
+  }
+}
+
+// opts: { tools: the state tools:get returns, server, check(req), autoRun(req), storage,
+//         holdChecks: checks wait for finishCheck() or cancelTool, as a slow one does }
+async function load(opts = {}) {
+  const doc = new Document();
+  buildPage(doc);
+  const storage = new FakeStorage(opts.storage);
+  const log = { startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], notifications: [], errors: [], confirms: [] };
+  const cbs = {};
+  const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
+  const pendingRuns = new Map();
+  const pendingChecks = new Map(); // check id -> { req, resolve }
+  const server = opts.server || { baseUrl: "http://127.0.0.1:8080", backend: "openai", models: ["m1"] };
+
+  const api = {
+    detect: async () => clone(server),
+    probe: async () => clone(server),
+    startChat: async (p) => { log.startChat.push(clone(p)); },
+    stopChat: async (id) => { log.stopChat.push(id); },
+    onToken: (cb) => { cbs.token = cb; },
+    onDone: (cb) => { cbs.done = cb; },
+    onError: (cb) => { cbs.error = cb; },
+    onUI: (cb) => { cbs.ui = cb; },
+    onNotice: (cb) => { cbs.notice = cb; },
+    exportChat: async () => ({ saved: false }),
+    getFileAccess: async () => clone(tools),
+    setFileAccess: async (patch) => { Object.assign(tools, patch); return clone(tools); },
+    addFileRoot: async () => ({ added: false, state: clone(tools) }),
+    removeFileRoot: async () => clone(tools),
+    checkTool: async (req) => {
+      log.checkTool.push(clone(req));
+      const answer = () => clone(opts.check ? opts.check(clone(req)) : defaultCheck(req));
+      if (opts.holdChecks) return new Promise((resolve) => pendingChecks.set(req.runId, { req: clone(req), resolve, answer }));
+      return answer();
+    },
+    runTool: (req) => {
+      log.runTool.push(clone(req));
+      if (opts.autoRun) return Promise.resolve(clone(opts.autoRun(clone(req))));
+      return new Promise((resolve) => pendingRuns.set(req.runId, resolve));
+    },
+    // As in the main process: a stopped run answers with what it has; a stopped check
+    // answers that it was stopped.
+    cancelTool: async (runId) => {
+      log.cancelTool.push(runId);
+      const r = pendingRuns.get(runId);
+      if (r) { pendingRuns.delete(runId); r({ ok: false, text: "Stopped by the user.", summary: "Stopped", stopped: true }); }
+      const c = pendingChecks.get(runId);
+      if (c) { pendingChecks.delete(runId); c.resolve({ ok: false, error: "Stopped by the user." }); }
+    },
+  };
+
+  const sandbox = {
+    document: doc,
+    localStorage: storage,
+    navigator: { clipboard: { writeText: async () => {} } },
+    console: { log: () => {}, warn: () => {}, error: (...a) => log.errors.push(a.join(" ")) },
+    setTimeout, clearTimeout, setInterval, clearInterval, URL,
+    requestAnimationFrame: (fn) => setImmediate(fn),
+    MutationObserver: class { observe() {} disconnect() {} },
+    Notification: class {
+      constructor(title, o) { log.notifications.push(o && o.body); }
+      static get permission() { return "granted"; }
+      static requestPermission() { return Promise.resolve("granted"); }
+    },
+    FileReader: class {},
+    Image: class {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    confirm: (text) => { log.confirms.push(text); return true; },
+    api,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  for (const f of ["markdown.js", "highlight.js", "renderer.js", "fileaccess.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
+  }
+  const run = (code) => vm.runInContext(code, sandbox);
+  await settle();
+
+  const h = {
+    doc, log, cbs, run, pendingRuns, pendingChecks, settle, sleep,
+    generating: () => run("generating"),
+    conv: () => clone(run("currentConv()")),
+    lastStart: () => log.startChat[log.startChat.length - 1],
+    // The user sends a message.
+    send: async (text) => {
+      doc.getElementById("input").value = text;
+      doc.getElementById("sendBtn").click();
+      await settle();
+    },
+    // The server streams text, then ends the reply, with tool calls or without.
+    token: (text) => cbs.token({ id: run("streamId"), text }),
+    done: async (toolCalls) => {
+      cbs.done(clone(toolCalls ? { id: run("streamId"), toolCalls } : { id: run("streamId") }));
+      await settle();
+    },
+    cards: () => doc.querySelectorAll(".fa-card"),
+    cardText: (which = 0) => {
+      const c = doc.querySelectorAll(".fa-card")[which];
+      return c ? c.textContent : null;
+    },
+    buttons: (which = 0) => {
+      const c = doc.querySelectorAll(".fa-card")[which];
+      return c ? c.querySelectorAll("button").map((b) => b.textContent) : [];
+    },
+    // Clicks a card button once it is enabled (a new card waits ASK_DELAY_MS).
+    choose: async (label, which = 0) => {
+      for (let i = 0; i < 60; i++) {
+        const c = doc.querySelectorAll(".fa-card")[which];
+        const b = c && c.querySelectorAll("button").find((x) => x.textContent === label);
+        if (!b) throw new Error("no button " + label + " on card " + which + ": " + JSON.stringify(h.buttons(which)));
+        if (!b.disabled) {
+          b.click();
+          await settle();
+          return;
+        }
+        await sleep(50);
+      }
+      throw new Error("the button " + label + " stayed disabled");
+    },
+    // The click a user makes the moment the card appears.
+    clickNow: async (label, which = 0) => {
+      const c = doc.querySelectorAll(".fa-card")[which];
+      const b = c.querySelectorAll("button").find((x) => x.textContent === label);
+      b.click();
+      await settle();
+    },
+    stop: async () => {
+      doc.getElementById("stopBtn").click();
+      await settle();
+    },
+    // Esc pressed with nothing focused, or in the element `on` (the key goes up from there to
+    // the document, as in the browser).
+    escape: async (on, extra) => {
+      (on || doc).dispatchEvent(makeEvent("keydown", Object.assign({ key: "Escape" }, extra)));
+      await settle();
+    },
+    // The main process finishes the run that is waiting.
+    finishRun: async (res) => {
+      const [id, r] = [...pendingRuns.entries()][0];
+      pendingRuns.delete(id);
+      r(clone(res));
+      await settle();
+    },
+    // The main process answers the check that is waiting (holdChecks), with res or what
+    // opts.check or defaultCheck say.
+    finishCheck: async (res) => {
+      const [id, c] = [...pendingChecks.entries()][0];
+      pendingChecks.delete(id);
+      c.resolve(res === undefined ? c.answer() : clone(res));
+      await settle();
+    },
+    waitFor: async (fn, what, ms = 3000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fn()) return;
+        await sleep(20);
+      }
+      throw new Error("timed out waiting for " + what);
+    },
+  };
+  return h;
+}
+
+module.exports = { load, settle, clone, defaultCheck };

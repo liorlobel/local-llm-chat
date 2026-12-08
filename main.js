@@ -2,6 +2,14 @@ const { app, BrowserWindow, ipcMain, shell } = require("electron");
 const path = require("path");
 const fs = require("fs");
 
+// For tests and development: keep this run's chats and settings in another folder.
+if (process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") {
+  app.setPath("userData", process.env.LLMCHAT_USER_DATA);
+}
+
+// FILE-ACCESS: lets the model read files in folders chosen in Settings (fileaccess-main.js).
+const fileAccess = require("./fileaccess-main");
+
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
 
@@ -72,11 +80,35 @@ function createWindow() {
   });
   mainWindow.webContents.on("will-navigate", (e) => e.preventDefault());
 
+  // FILE-ACCESS: a page that reloads (F5, View > Reload), crashes or closes leaves its tool
+  // actions and its reply with nobody to show the result or to stop them, so they are stopped.
+  // A navigation the page starts itself fires did-start-navigation too, before will-navigate
+  // above refuses it; only one started from outside the page (no initiator) is a reload.
+  // did-navigate, once a new page is in, also catches anything the old one started meanwhile.
+  const wc = mainWindow.webContents;
+  wc.on("did-start-navigation", (details) => {
+    if (details && details.isMainFrame && !details.isSameDocument && !details.initiator) stopEverything();
+  });
+  wc.on("did-navigate", () => { stopEverything(); });
+  wc.on("render-process-gone", () => { stopEverything(); });
+
   mainWindow.loadFile("index.html");
   mainWindow.on("close", saveState);
   mainWindow.on("maximize", saveState);
   mainWindow.on("unmaximize", saveState);
-  mainWindow.on("closed", () => { mainWindow = null; });
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+    stopEverything();
+  });
+}
+
+// FILE-ACCESS: stops every chat reply, and every tool check and run (stopAll in
+// fileaccess-main.js; a command is ended with the programs it started). Settles when they have
+// ended, or after 5 seconds. When the app quits (quitting), no tool starts after this either
+// (closeAll).
+function stopEverything(quitting) {
+  for (const controller of activeStreams.values()) controller.abort();
+  return quitting === true ? fileAccess.closeAll() : fileAccess.stopAll();
 }
 
 // ---------- server detection ----------
@@ -156,8 +188,30 @@ async function detect(preferredUrl) {
 
 // ---------- streaming chat ----------
 
+const OLLAMA_TOOLS_CTX = 16384;
+
+// FILE-ACCESS: what a turn is told when its model was found earlier not to take tools.
+const NO_TOOLS_AGAIN = "This model or server does not support tool calls, so it answers without files, the web or commands. " +
+  "If you have changed the server, press Connect in Settings to try the tools again.";
+
+// FILE-ACCESS: the tools to offer with a turn's request, or null. A model found earlier not
+// to take them gets none, and the page is told so on every such turn; tools that cannot be
+// loaded are left out with a notice, and the turn goes on without them.
+function toolsForTurn(id, baseUrl, model, send) {
+  if (fileAccess.knownNoTools(baseUrl, model)) {
+    send("chat-notice", { id, text: NO_TOOLS_AGAIN });
+    return null;
+  }
+  try {
+    return fileAccess.toolsFor(baseUrl, model);
+  } catch (err) {
+    send("chat-notice", { id, text: "The tools could not be loaded (" + String((err && err.message) || err).slice(0, 200) + "), so the model answers without them." });
+    return null;
+  }
+}
+
 async function streamChat(payload) {
-  const { id, baseUrl, backend, model, messages, temperature, contextLength } = payload;
+  const { id, baseUrl, backend, model, messages, temperature, contextLength, useTools, keepToolHistory } = payload;
   const controller = new AbortController();
   activeStreams.set(id, controller);
 
@@ -167,27 +221,68 @@ async function streamChat(payload) {
 
   let finished = false;  // the server sent its end-of-stream marker
   let errorSent = false; // chat-error went out, which already ends the turn for the renderer
+  let aborted = false;   // the user pressed Stop
+  // FILE-ACCESS: the tools go with the request when any are on; the tool calls the reply
+  // makes are collected here and handed to the page with chat-done. A request without tools
+  // has the tool calls and results taken out of its history, unless the page asks to keep
+  // them (the last reply of a turn that used the tools as often as it may: it must answer
+  // from what they returned).
+  let tools = null;
+  const toolCalls = [];
   try {
-    let url;
-    let body;
+    // Inside the try, so that the turn still ends with chat-done or chat-error.
+    if (useTools) tools = toolsForTurn(id, baseUrl, model, send);
     const headers = { "Content-Type": "application/json" };
+    const request = (withTools, strip) => {
+      // The tool calls and results stay in a request with tools, and in the last answer of a
+      // long tool turn (keepToolHistory) unless the retry without tools strips them. The page
+      // added its tools paragraph to the system prompt only when it offered tools (useTools).
+      const keepHistory = !!(withTools || (keepToolHistory && !strip));
+      const msgs = keepHistory ? messages : fileAccess.stripToolHistory(messages, { noteAdded: !!useTools });
+      let url;
+      let body;
+      if (backend === "ollama") {
+        url = baseUrl + "/api/chat";
+        // PHASE3-CTX: num_ctx widens the context window when the user asked for it.
+        const ollamaOpts = { temperature };
+        const ctx = Number(contextLength) || 0;
+        if (ctx > 0) ollamaOpts.num_ctx = ctx;
+        // FILE-ACCESS: Ollama's default window is 4,096 tokens on most GPUs, and a single file
+        // or page can be longer; Ollama then drops the oldest messages, the user's question
+        // first, without an error. So with tools on, or with what they returned in the history
+        // (the last answer of a long tool turn), and no length set, ask for more.
+        else if (keepHistory) {
+          ollamaOpts.num_ctx = OLLAMA_TOOLS_CTX;
+          fileAccess.noticeOnce("ctx " + baseUrl + " " + model, () => send("chat-notice", {
+            id,
+            text: "Tools need a longer context than Ollama's default, so this chat asks Ollama for " +
+              OLLAMA_TOOLS_CTX.toLocaleString("en-US") + " tokens. Set Context length in Settings to change it.",
+          }));
+        }
+        body = { model, messages: msgs, stream: true, options: ollamaOpts };
+      } else {
+        url = baseUrl + "/v1/chat/completions";
+        body = { model, messages: msgs, stream: true, temperature };
+      }
+      if (withTools) body.tools = withTools;
+      return fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
+    };
 
-    if (backend === "ollama") {
-      url = baseUrl + "/api/chat";
-      // PHASE3-CTX: num_ctx widens the context window when the user asked for it.
-      const ollamaOpts = { temperature };
-      const ctx = Number(contextLength) || 0;
-      if (ctx > 0) ollamaOpts.num_ctx = ctx;
-      body = JSON.stringify({ model, messages, stream: true, options: ollamaOpts });
-    } else {
-      url = baseUrl + "/v1/chat/completions";
-      body = JSON.stringify({ model, messages, stream: true, temperature });
-    }
-
-    const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
+    let res = await request(tools);
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error("HTTP " + res.status + ": " + text.slice(0, 300));
+      // FILE-ACCESS: a model or server without tool support gets the request again without them.
+      if (!tools || !fileAccess.isNoToolsError(res.status, text)) {
+        throw new Error("HTTP " + res.status + ": " + text.slice(0, 300));
+      }
+      fileAccess.rememberNoTools(baseUrl, model);
+      tools = null;
+      send("chat-notice", { id, text: "This model or server does not support tool calls, so it cannot use files, the web or commands. It answers without them." });
+      res = await request(null, true);
+      if (!res.ok) {
+        const text2 = await res.text().catch(() => "");
+        throw new Error("HTTP " + res.status + ": " + text2.slice(0, 300));
+      }
     }
     if (!res.body) throw new Error("Server returned an empty response.");
 
@@ -205,6 +300,10 @@ async function streamChat(payload) {
         if (obj.error) throw new Error(String(obj.error));
         const piece = obj.message && obj.message.content;
         if (piece) send("chat-token", { id, text: piece });
+        // FILE-ACCESS: Ollama sends each tool call whole.
+        if (tools && obj.message && Array.isArray(obj.message.tool_calls)) {
+          fileAccess.addOllamaCalls(toolCalls, obj.message.tool_calls);
+        }
         return !!obj.done;
       }
 
@@ -214,9 +313,23 @@ async function streamChat(payload) {
       if (data === "[DONE]") return true;
       let obj;
       try { obj = JSON.parse(data); } catch (e) { return false; }
+      // An error after the stream started (llama-server sends one when, for example, a tool
+      // call does not parse) comes as data: {"error": ...} and the stream just ends.
+      if (obj && obj.error) {
+        const err = obj.error;
+        throw new Error(typeof err === "string" ? err : (err && err.message) || JSON.stringify(err));
+      }
       const choice = obj.choices && obj.choices[0];
       const piece = choice && choice.delta && choice.delta.content;
       if (piece) send("chat-token", { id, text: piece });
+      // FILE-ACCESS: tool calls arrive in pieces (delta.tool_calls); a few servers send them
+      // whole in a final message instead.
+      const deltaCalls = choice && choice.delta && choice.delta.tool_calls;
+      if (tools && Array.isArray(deltaCalls)) {
+        fileAccess.addOpenAICallDeltas(toolCalls, deltaCalls);
+      } else if (tools && !toolCalls.length && choice && choice.message && Array.isArray(choice.message.tool_calls)) {
+        fileAccess.addOpenAICallDeltas(toolCalls, choice.message.tool_calls);
+      }
       return false;
     };
 
@@ -236,6 +349,7 @@ async function streamChat(payload) {
   } catch (err) {
     if (err && err.name === "AbortError") {
       // User pressed Stop - the finally block sends chat-done.
+      aborted = true;
     } else {
       send("chat-error", { id, error: String((err && err.message) || err) });
       errorSent = true;
@@ -244,20 +358,41 @@ async function streamChat(payload) {
     activeStreams.delete(id);
     // Every turn ends with exactly one of chat-error or chat-done, however the stream
     // stopped: end-of-stream marker, connection closed, or aborted by the user.
-    if (!errorSent) send("chat-done", { id });
+    if (!errorSent) {
+      // FILE-ACCESS: tool calls go to the page only if the tools were offered and the user
+      // did not stop the reply.
+      const calls = tools && !aborted ? fileAccess.finishCalls(toolCalls) : [];
+      send("chat-done", calls.length ? { id, toolCalls: calls } : { id });
+    }
   }
 }
 
 // ---------- IPC ----------
 
+// FILE-ACCESS: connecting to a server again forgets which of its models were found without
+// tool support, so that a server restarted with them (llama-server with --jinja) gets them.
+function connected(found) {
+  if (found) fileAccess.forgetNoTools(found.baseUrl);
+  return found;
+}
+
 // Start-up and "Auto-detect": may fall back to the default local ports.
-ipcMain.handle("app:detect", async (_e, preferredUrl) => detect(preferredUrl));
+ipcMain.handle("app:detect", async (_e, preferredUrl) => connected(await detect(preferredUrl)));
 
 // "Connect": the URL the user typed and nothing else.
-ipcMain.handle("app:probe", async (_e, url) => probe(url));
+ipcMain.handle("app:probe", async (_e, url) => connected(await probe(url)));
 
 ipcMain.handle("chat:start", (_e, payload) => {
-  streamChat(payload); // runs in background; results arrive as events
+  // FILE-ACCESS: once the app has begun to quit (see before-quit), no new request goes to the
+  // model; the turn ends with an error instead.
+  if (quitStage) {
+    const id = payload && typeof payload === "object" ? payload.id : undefined;
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("chat-error", { id, error: "The app is closing." });
+    return;
+  }
+  // Runs in the background; results arrive as events. streamChat ends every turn with
+  // chat-done or chat-error itself; this is for a payload it cannot even read.
+  streamChat(payload).catch((err) => console.error("chat:start:", err));
 });
 
 ipcMain.handle("chat:stop", (_e, id) => {
@@ -276,6 +411,25 @@ app.whenReady().then(() => {
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
+});
+
+// FILE-ACCESS: the app quits only after the tool actions still running have stopped (at most
+// 5 seconds), so that a command's programs are ended rather than left running on their own.
+// The quit is held back once; when the tools have stopped, it goes ahead. Meanwhile the page
+// is still there: the actions stopped answer it as interrupted, no new tool action starts
+// (closeAll), and no new request goes to the model (chat:start).
+let quitStage = "";  // "" -> "stopping" -> "go"
+app.on("before-quit", (e) => {
+  if (quitStage === "go") return;
+  if (quitStage === "" && !fileAccess.anyRunning()) return;
+  e.preventDefault();
+  if (quitStage === "stopping") return;
+  quitStage = "stopping";
+  const go = () => {
+    quitStage = "go";
+    app.quit();
+  };
+  stopEverything(true).then(go, go);
 });
 
 // PHASE1
