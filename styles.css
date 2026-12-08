@@ -234,6 +234,9 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
   border-right: 6px solid transparent;
   border-top: 7px solid currentColor;
 }
+/* The suggestions go under the "No chat yet" card, not beside it. If the window is too
+   short for both, the area scrolls from the top instead of clipping at both ends. */
+#emptyState { flex-direction: column; justify-content: safe center; min-height: 0; overflow-y: auto; }
 .suggestions {
   display: flex;
   flex-wrap: wrap;
