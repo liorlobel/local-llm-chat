@@ -56,3 +56,12 @@ test("every file the app loads is in build.files", () => {
 test("every file in build.files exists", () => {
   for (const f of listed) assert.ok(fs.existsSync(path.join(ROOT, f)), f + " is listed but missing");
 });
+
+test("each release carries what the app needs to update itself", () => {
+  assert.ok(pkg.dependencies && pkg.dependencies["electron-updater"]);
+  assert.deepEqual(pkg.build.publish.map((p) => p.provider + " " + p.owner + "/" + p.repo), ["github liorlobel/local-llm-chat"]);
+  // GitHub renames spaces in asset names, and latest.yml would then point at a missing file.
+  assert.ok(pkg.build.nsis.artifactName && !/\s|\$\{productName\}/.test(pkg.build.nsis.artifactName));
+  const workflow = fs.readFileSync(path.join(ROOT, ".github", "workflows", "release.yml"), "utf8");
+  for (const f of ["dist/*.exe", "dist/*.exe.blockmap", "dist/latest.yml"]) assert.ok(workflow.includes(f), f);
+});

@@ -21,4 +21,10 @@ contextBridge.exposeInMainWorld("api", {
   runTool: (req) => ipcRenderer.invoke("tools:run", req),
   cancelTool: (runId) => ipcRenderer.invoke("tools:cancel", runId),
   onNotice: (cb) => ipcRenderer.on("chat-notice", (_e, d) => cb(d)),
+  // Upgrading the app (updates.js): its state, and check, download, restart.
+  getUpdate: () => ipcRenderer.invoke("update:get"),
+  checkUpdate: () => ipcRenderer.invoke("update:check"),
+  downloadUpdate: () => ipcRenderer.invoke("update:download"),
+  installUpdate: () => ipcRenderer.invoke("update:install"),
+  onUpdate: (cb) => ipcRenderer.on("update:state", (_e, d) => cb(d)),
 });
