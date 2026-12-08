@@ -10,7 +10,7 @@ const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1",
 let conversations = [];
 try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
 let currentId = null;
-let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7 };
+let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0 };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(LS.settings)) || {}); } catch (e) {}
 let models = [];
 let model = localStorage.getItem(LS.model) || "";
@@ -365,6 +365,8 @@ async function startGeneration(conv) {
       model: conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model,
       messages: apiMessages,
       temperature: Number(settings.temperature),
+      // PHASE3-CTX: 0 means "use the server's default context window".
+      contextLength: Number(settings.contextLength) || 0,
     });
   } catch (e) {
     streamMsg.error = String((e && e.message) || e);
@@ -437,6 +439,8 @@ window.api.onError((d) => {
 window.api.onDone((d) => {
   if (!generating || d.id !== streamId) return;
   finishStream();
+  // PHASE3-NOTIFY: ping when the reply finished while the window was away.
+  if (!document.hasFocus()) notifyDone();
 });
 
 $("sendBtn").addEventListener("click", () => send());
@@ -503,11 +507,14 @@ function openSettings() {
   $("setSystem").value = settings.system || "";
   $("setTemp").value = String(settings.temperature);
   $("tempVal").textContent = String(settings.temperature);
+  $("setCtx").value = String(settings.contextLength || 0);
   $("settingsOverlay").classList.remove("hidden");
 }
 function closeSettings() {
   settings.system = $("setSystem").value;
   settings.temperature = parseFloat($("setTemp").value);
+  const ctxN = parseInt($("setCtx").value, 10);
+  settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 262144) : 0;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
   $("settingsOverlay").classList.add("hidden");
@@ -1012,3 +1019,20 @@ function injectAttachUI() {
   });
 }
 injectAttachUI();
+
+
+/* PHASE3-NOTIFY */
+// Best-effort desktop notification when a reply finishes while the window is not
+// focused. Electron's renderer Notification works on Windows without a prompt;
+// the guards keep this harmless on any permission state or platform.
+function notifyDone() {
+  try {
+    if (typeof Notification === "undefined") return;
+    const fire = () => { try { new Notification("Local LLM Chat", { body: "Reply finished." }); } catch (e) { /* ignore */ } };
+    if (Notification.permission === "granted") { fire(); return; }
+    if (Notification.permission === "denied") return;
+    if (typeof Notification.requestPermission === "function") {
+      Notification.requestPermission().then((p) => { if (p === "granted") fire(); });
+    }
+  } catch (e) { /* notifications are best-effort */ }
+}

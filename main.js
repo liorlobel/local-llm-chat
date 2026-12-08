@@ -157,7 +157,7 @@ async function detect(preferredUrl) {
 // ---------- streaming chat ----------
 
 async function streamChat(payload) {
-  const { id, baseUrl, backend, model, messages, temperature } = payload;
+  const { id, baseUrl, backend, model, messages, temperature, contextLength } = payload;
   const controller = new AbortController();
   activeStreams.set(id, controller);
 
@@ -174,7 +174,11 @@ async function streamChat(payload) {
 
     if (backend === "ollama") {
       url = baseUrl + "/api/chat";
-      body = JSON.stringify({ model, messages, stream: true, options: { temperature } });
+      // PHASE3-CTX: num_ctx widens the context window when the user asked for it.
+      const ollamaOpts = { temperature };
+      const ctx = Number(contextLength) || 0;
+      if (ctx > 0) ollamaOpts.num_ctx = ctx;
+      body = JSON.stringify({ model, messages, stream: true, options: ollamaOpts });
     } else {
       url = baseUrl + "/v1/chat/completions";
       body = JSON.stringify({ model, messages, stream: true, temperature });
