@@ -216,6 +216,7 @@ function renderConvList() {
 
 function renderConversation() {
   const conv = currentConv();
+  refreshPromptBtn(); // PHASE3-PRESETS: the topbar badge follows the chat's prompt
   const sug = emptyStateEl.querySelector(".suggestions");
   if (!conv || !conv.messages.length) {
     messagesEl.innerHTML = "";
@@ -324,7 +325,9 @@ function startEdit(el, i) {
 
 function buildApiMessages(conv, upTo) {
   const out = [];
-  if (settings.system && settings.system.trim()) out.push({ role: "system", content: settings.system.trim() });
+  // PHASE3-PRESETS: a chat's own prompt wins over the global default.
+  const sysText = conv && conv.system && conv.system.trim() ? conv.system.trim() : (settings.system || "").trim();
+  if (sysText) out.push({ role: "system", content: sysText });
   for (let j = 0; j < upTo; j++) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
@@ -1036,3 +1039,149 @@ function notifyDone() {
     }
   } catch (e) { /* notifications are best-effort */ }
 }
+
+
+/* PHASE3-PRESETS */
+// Per-chat system prompt with reusable presets. A chat's own prompt wins over the
+// global default (buildApiMessages, patched above). Everything lives in this block:
+// a "Prompt" button in the topbar, a small modal, presets in localStorage. No IPC,
+// no index.html changes.
+const PRESET_LS = "llmchat.presets.v1";
+let presets = [];
+try {
+  const pr = JSON.parse(localStorage.getItem(PRESET_LS));
+  if (Array.isArray(pr)) presets = pr.filter((x) => x && typeof x.name === "string" && typeof x.text === "string");
+} catch (e) {}
+const savePresets = () => localStorage.setItem(PRESET_LS, JSON.stringify(presets));
+
+let promptModal = null;
+
+function chatHasCustomPrompt() {
+  const conv = currentConv();
+  return !!(conv && conv.system && conv.system.trim());
+}
+
+function refreshPromptBtn() {
+  const btn = document.getElementById("promptBtn");
+  if (btn) btn.classList.toggle("active", chatHasCustomPrompt());
+}
+
+function fillPresetSel(selectedName) {
+  const sel = document.getElementById("presetSel");
+  sel.innerHTML = "";
+  const opt0 = document.createElement("option");
+  opt0.value = "";
+  opt0.textContent = "Presets...";
+  sel.appendChild(opt0);
+  for (const pr of presets) {
+    const o = document.createElement("option");
+    o.value = pr.name;
+    o.textContent = pr.name;
+    sel.appendChild(o);
+  }
+  if (selectedName) sel.value = selectedName;
+}
+
+function loadPreset() {
+  const sel = document.getElementById("presetSel");
+  const pr = presets.find((x) => x.name === sel.value);
+  if (!pr) { toast("Pick a preset first"); return; }
+  document.getElementById("promptText").value = pr.text;
+  document.getElementById("presetName").value = pr.name;
+}
+
+function savePreset() {
+  const text = document.getElementById("promptText").value.trim();
+  const name = document.getElementById("presetName").value.trim() || text.split("\n")[0].slice(0, 32);
+  if (!name) { toast("Nothing to save"); return; }
+  const entry = { name: name, text: text };
+  const idx = presets.findIndex((x) => x.name === name);
+  if (idx !== -1) presets[idx] = entry; else presets.push(entry);
+  savePresets();
+  fillPresetSel(name);
+  toast("Preset saved: " + name);
+}
+
+function deletePreset() {
+  const sel = document.getElementById("presetSel");
+  const idx = presets.findIndex((x) => x.name === sel.value);
+  if (idx === -1) { toast("Pick a preset first"); return; }
+  presets.splice(idx, 1);
+  savePresets();
+  fillPresetSel("");
+}
+
+function buildPromptModal() {
+  const ov = document.createElement("div");
+  ov.id = "promptOverlay";
+  ov.className = "hidden";
+  ov.innerHTML =
+    '<div class="prompt-card">' +
+    "<h3>Chat prompt</h3>" +
+    '<p class="prompt-hint">System prompt for this chat only. Empty = use the global default from Settings.</p>' +
+    '<textarea id="promptText" rows="5" placeholder="You are a helpful assistant."></textarea>' +
+    '<div class="prompt-row">' +
+    '<select id="presetSel"></select>' +
+    '<button type="button" id="presetLoad">Load</button>' +
+    '<input id="presetName" type="text" placeholder="Preset name" />' +
+    '<button type="button" id="presetSave">Save</button>' +
+    '<button type="button" id="presetDel">Delete</button>' +
+    "</div>" +
+    '<div class="prompt-row end">' +
+    '<button type="button" id="promptClear">Use global default</button>' +
+    '<button type="button" id="promptDone">Done</button>' +
+    "</div>" +
+    "</div>";
+  document.body.appendChild(ov);
+  ov.addEventListener("click", (e) => { if (e.target === ov) closePromptModal(); });
+  ov.querySelector("#presetLoad").addEventListener("click", loadPreset);
+  ov.querySelector("#presetSave").addEventListener("click", savePreset);
+  ov.querySelector("#presetDel").addEventListener("click", deletePreset);
+  ov.querySelector("#promptClear").addEventListener("click", () => {
+    document.getElementById("promptText").value = "";
+  });
+  ov.querySelector("#promptDone").addEventListener("click", closePromptModal);
+  return ov;
+}
+
+function openPromptModal() {
+  if (!currentConv()) { toast("Start or open a chat first"); return; }
+  if (!promptModal) promptModal = buildPromptModal();
+  const conv = currentConv();
+  promptModal.querySelector("#promptText").value = conv.system || "";
+  promptModal.querySelector("#presetName").value = "";
+  fillPresetSel("");
+  promptModal.classList.remove("hidden");
+  promptModal.querySelector("#promptText").focus();
+}
+
+function closePromptModal() {
+  if (!promptModal) return;
+  const conv = currentConv();
+  const text = promptModal.querySelector("#promptText").value.trim();
+  if (conv) {
+    conv.system = text;
+    saveConvs();
+  }
+  refreshPromptBtn();
+  promptModal.classList.add("hidden");
+}
+
+function injectPromptBtn() {
+  const topbar = document.getElementById("topbar");
+  const sel = document.getElementById("modelSelect");
+  if (!topbar || !sel || document.getElementById("promptBtn")) return;
+  const btn = document.createElement("button");
+  btn.id = "promptBtn";
+  btn.type = "button";
+  btn.textContent = "Prompt";
+  btn.title = "System prompt and presets for this chat";
+  btn.addEventListener("click", openPromptModal);
+  topbar.appendChild(btn);
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && promptModal && !promptModal.classList.contains("hidden")) closePromptModal();
+});
+
+injectPromptBtn();

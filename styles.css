@@ -427,3 +427,18 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
   cursor: zoom-out;
 }
 .img-overlay img { max-width: 92vw; max-height: 92vh; border-radius: 6px; }
+/* PHASE3-PRESETS */
+#promptBtn { margin-left: 8px; font: inherit; font-size: 13px; padding: 2px 10px; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+#promptBtn:hover { border-color: var(--accent); color: var(--accent); }
+#promptBtn.active { border-color: var(--accent); color: var(--accent); }
+#promptOverlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 90; display: flex; align-items: center; justify-content: center; }
+#promptOverlay.hidden { display: none; }
+.prompt-card { width: min(560px, 92vw); background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.prompt-card h3 { margin: 0; font-size: 15px; }
+.prompt-hint { margin: 0; font-size: 12px; color: var(--text-muted); }
+.prompt-card textarea { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; resize: vertical; }
+.prompt-row { display: flex; gap: 6px; align-items: center; }
+.prompt-row.end { justify-content: flex-end; }
+.prompt-row select, .prompt-row input { font: inherit; font-size: 12px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; min-width: 0; flex: 1; }
+.prompt-row button { font: inherit; font-size: 12px; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; cursor: pointer; white-space: nowrap; }
+.prompt-row button:hover { border-color: var(--accent); color: var(--accent); }
