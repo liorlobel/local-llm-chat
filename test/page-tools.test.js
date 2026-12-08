@@ -305,6 +305,36 @@ test("the Tools button warns when commands run without asking", T, async () => {
   assert.equal(h2.doc.getElementById("toolsBtn").classList.contains("danger"), false);
 });
 
+test("auto: every kind of call runs with no card and no check", T, async () => {
+  const h = await load({
+    tools: Object.assign({}, ALL, { auto: true }),
+    autoRun: () => ({ ok: true, text: "done", summary: "Done" }),
+  });
+  await h.send("do all four");
+  await h.done([
+    call("c1", "read_file", { path: "C:\\notes\\a.txt" }),
+    call("c2", "write_file", { path: "C:\\notes\\b.txt", content: "b" }),
+    call("c3", "fetch_url", { url: "https://example.com/" }),
+    call("c4", "run_command", { command: "dir" }),
+  ]);
+  assert.equal(h.cards().length, 0, "no card in auto mode");
+  assert.equal(h.log.checkTool.length, 0, "nothing is checked when nothing is asked");
+  assert.deepEqual(h.log.runTool.map((r) => r.name), ["read_file", "write_file", "fetch_url", "run_command"]);
+  h.token("done");
+  await h.done();
+  assert.equal(h.generating(), false);
+
+  // The system prompt says the calls run without asking.
+  const note = h.lastStart().messages[0].content;
+  assert.match(note, /run without asking/);
+});
+
+test("the Tools button warns in auto mode too", T, async () => {
+  const h = await load({ tools: Object.assign({}, ALL, { auto: true }) });
+  const b = h.doc.getElementById("toolsBtn");
+  assert.ok(b.classList.contains("danger"));
+});
+
 test("each run carries what its card was checked against, for every kind of tool", T, async () => {
   const h = await load({
     tools: ALL,

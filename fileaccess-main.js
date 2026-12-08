@@ -65,11 +65,11 @@ const configPath = () => path.join(app.getPath("userData"), "file-access.json");
 const backupDir = () => path.join(app.getPath("userData"), "backups");
 
 function load() {
-  const c = { enabled: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true };
+  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true };
   let raw = null;
   try { raw = JSON.parse(fs.readFileSync(configPath(), "utf8")); } catch (e) { /* first run, or unreadable */ }
   if (raw && typeof raw === "object") {
-    for (const k of ["enabled", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
+    for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
       if (typeof raw[k] === "boolean") c[k] = raw[k];
     }
     if (Array.isArray(raw.roots)) {
@@ -88,7 +88,7 @@ function save(c) {
   const file = configPath();
   const tmp = file + ".tmp";
   const keep = {
-    enabled: c.enabled, ask: c.ask, roots: c.roots, writable: c.writable.filter((r) => c.roots.includes(r)),
+    enabled: c.enabled, auto: c.auto, ask: c.ask, roots: c.roots, writable: c.writable.filter((r) => c.roots.includes(r)),
     askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
   };
   fs.writeFileSync(tmp, JSON.stringify(keep, null, 2));
@@ -113,7 +113,7 @@ async function publicState(c) {
   // offline share): Settings says which, and does not wait half a minute for it.
   const roots = c.roots.map((p, i) => ({ path: p, exists: there[i], writable: c.writable.includes(p) }));
   return {
-    enabled: c.enabled, ask: c.ask, roots, askWrite: c.askWrite,
+    enabled: c.enabled, auto: c.auto, ask: c.ask, roots, askWrite: c.askWrite,
     web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
     // For the system prompt and Settings: the shell, where commands start, and where the
     // copies of changed files go.
@@ -157,7 +157,7 @@ ipcMain.handle("tools:get", async () => publicState(load()));
 ipcMain.handle("tools:set", async (_e, patch) => {
   const c = load();
   const p = patch && typeof patch === "object" ? patch : {};
-  for (const k of ["enabled", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
+  for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
     if (typeof p[k] === "boolean") c[k] = p[k];
   }
   // One folder at a time, and only a folder already in the list (chosen with the picker).
