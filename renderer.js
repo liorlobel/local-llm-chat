@@ -350,6 +350,16 @@ function closeSettings() {
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
   $("settingsOverlay").classList.add("hidden");
+  // A failed Connect/Auto-detect leaves its message in the status line. If a server is
+  // still connected, go back to showing that once the dialog is closed.
+  if (server) setStatus("ok", shortHost(server.baseUrl));
+}
+// Adopt a server found from the settings dialog. The URL field is updated first so that
+// closeSettings() stores the address actually in use (normalised by the main process).
+function useServerFromSettings(found) {
+  $("setServerUrl").value = found.baseUrl;
+  setServer(found);
+  closeSettings();
 }
 $("settingsBtn").addEventListener("click", openSettings);
 $("emptySettingsBtn").addEventListener("click", openSettings);
@@ -359,14 +369,16 @@ $("setTemp").addEventListener("input", () => { $("tempVal").textContent = $("set
 $("detectBtn").addEventListener("click", async () => {
   setStatus("wait", "Scanning...");
   const found = await window.api.detect("");
-  if (found) { setServer(found); closeSettings(); } else setStatus("bad", "No server found");
+  if (found) useServerFromSettings(found); else setStatus("bad", "No server found");
 });
 $("connectBtn").addEventListener("click", async () => {
   const url = $("setServerUrl").value.trim();
   if (!url) return;
   setStatus("wait", "Connecting...");
-  const found = await window.api.detect(url);
-  if (found) { setServer(found); closeSettings(); } else setStatus("bad", "Could not connect to " + url);
+  // Probe this URL only. Falling back to the default ports here would report success
+  // while connected to a different server from the one that was asked for.
+  const found = await window.api.probe(url);
+  if (found) useServerFromSettings(found); else setStatus("bad", "Could not connect to " + url);
 });
 
 /* ---------------- copy buttons ---------------- */

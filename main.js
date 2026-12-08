@@ -81,17 +81,41 @@ function createWindow() {
 
 // ---------- server detection ----------
 
+// Turns what people paste into the base URL that the endpoint paths are appended to:
+//   "127.0.0.1:1234"        -> "http://127.0.0.1:1234"
+//   "http://host:1234/v1/"  -> "http://host:1234"
+// Returns "" for anything that is not an http(s) URL.
+function normalizeBaseUrl(input) {
+  let s = String(input || "").trim();
+  if (!s) return "";
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = "http://" + s;
+  let u;
+  try { u = new URL(s); } catch (e) { return ""; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+  const path = u.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "").replace(/\/+$/, "");
+  return u.origin + path;
+}
+
+const namesOf = (list, key) =>
+  list.map((m) => m && m[key]).filter((name) => typeof name === "string" && name);
+
+// Probes exactly one server. Returns null unless it answers like a known backend.
 async function probe(baseUrl) {
-  const base = String(baseUrl || "").trim().replace(/\/+$/, "");
+  const base = normalizeBaseUrl(baseUrl);
   if (!base) return null;
+
+  // A 200 on its own does not identify the backend: some servers answer unknown paths
+  // with "200 OK" and an error object (LM Studio has done this), so the body has to
+  // have the expected shape as well.
 
   // Ollama
   try {
     const res = await fetch(base + "/api/tags", { signal: AbortSignal.timeout(1500) });
     if (res.ok) {
       const data = await res.json();
-      const models = (data.models || []).map((m) => m.name).filter(Boolean);
-      return { baseUrl: base, backend: "ollama", models };
+      if (data && Array.isArray(data.models)) {
+        return { baseUrl: base, backend: "ollama", models: namesOf(data.models, "name") };
+      }
     }
   } catch (e) { /* not Ollama */ }
 
@@ -100,8 +124,9 @@ async function probe(baseUrl) {
     const res = await fetch(base + "/v1/models", { signal: AbortSignal.timeout(1500) });
     if (res.ok) {
       const data = await res.json();
-      const models = (data.data || []).map((m) => m.id).filter(Boolean);
-      return { baseUrl: base, backend: "openai", models };
+      if (data && Array.isArray(data.data)) {
+        return { baseUrl: base, backend: "openai", models: namesOf(data.data, "id") };
+      }
     }
   } catch (e) { /* not OpenAI-compatible */ }
 
@@ -115,10 +140,13 @@ const DEFAULT_SERVERS = [
   "http://127.0.0.1:1337",  // Jan
 ];
 
+// The preferred URL first (if any), then the default local ports.
 async function detect(preferredUrl) {
-  const candidates = [];
-  if (preferredUrl && preferredUrl.trim()) candidates.push(preferredUrl.trim());
-  candidates.push(...DEFAULT_SERVERS);
+  const preferred = normalizeBaseUrl(preferredUrl);
+  const candidates = preferred ? [preferred] : [];
+  for (const url of DEFAULT_SERVERS) {
+    if (url !== preferred) candidates.push(url);
+  }
   for (const url of candidates) {
     const r = await probe(url);
     if (r) return r;
@@ -218,7 +246,11 @@ async function streamChat(payload) {
 
 // ---------- IPC ----------
 
+// Start-up and "Auto-detect": may fall back to the default local ports.
 ipcMain.handle("app:detect", async (_e, preferredUrl) => detect(preferredUrl));
+
+// "Connect": the URL the user typed and nothing else.
+ipcMain.handle("app:probe", async (_e, url) => probe(url));
 
 ipcMain.handle("chat:start", (_e, payload) => {
   streamChat(payload); // runs in background; results arrive as events

@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("api", {
   detect: (preferredUrl) => ipcRenderer.invoke("app:detect", preferredUrl || ""),
+  probe: (url) => ipcRenderer.invoke("app:probe", url || ""),
   startChat: (payload) => ipcRenderer.invoke("chat:start", payload),
   stopChat: (id) => ipcRenderer.invoke("chat:stop", id),
   onToken: (cb) => ipcRenderer.on("chat-token", (_e, d) => cb(d)),
