@@ -365,3 +365,65 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .artifact-panel .tk-att { color: var(--tk-att); }
 .artifact-panel .tk-key { color: var(--tk-key); }
 .artifact-panel .tk-at { color: var(--tk-at); }
+/* PHASE3-IMAGES */
+#composer { position: relative; }
+#composer.dragover { outline: 2px dashed var(--accent); outline-offset: -6px; border-radius: 8px; }
+.attach-btn {
+  font: inherit;
+  font-size: 13px;
+  padding: 0 10px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.attach-btn:hover { border-color: var(--accent); color: var(--accent); }
+#attachRow {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 10px);
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  z-index: 30;
+}
+#attachRow.show { display: flex; }
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 4px 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text);
+}
+.attach-chip img { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; display: block; }
+.attach-chip .chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-x { border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 13px; padding: 0 2px; }
+.chip-x:hover { color: var(--accent); }
+.msg-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.msg-images img {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  cursor: zoom-in;
+  display: block;
+}
+.img-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-out;
+}
+.img-overlay img { max-width: 92vw; max-height: 92vh; border-radius: 6px; }
