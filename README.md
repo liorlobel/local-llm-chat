@@ -13,6 +13,7 @@ dependencies.
 - Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
+- Image attachments: Attach button, Ctrl+V or drag-drop (needs a vision model such as llava or qwen2-vl)
 
 ## Requirements
 
@@ -112,6 +113,8 @@ Content-Security-Policy that allows only the app's own scripts and styles.
 - Chat history is kept in `localStorage`, which has a fixed size limit. Single chats can be
   exported; there is no import and no backup of the whole history.
 - Markdown support is a practical subset: no math or images.
+- Editing a message that has images drops the images from the resent message.
+- Attached images are resized to fit 1024 px before they are stored.
 - The HTML preview in the artifacts panel is static: styles and data: images render, scripts do not run.
 
 ## License

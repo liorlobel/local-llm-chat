@@ -22,7 +22,10 @@ let renderQueued = false;
 let searchQuery = "";
 let renamingId = null;
 
-const saveConvs = () => localStorage.setItem(LS.convs, JSON.stringify(conversations));
+const saveConvs = () => {
+  try { localStorage.setItem(LS.convs, JSON.stringify(conversations)); }
+  catch (e) { toast("Storage is full - remove some attached images or old chats"); }
+};
 const saveSettings = () => localStorage.setItem(LS.settings, JSON.stringify(settings));
 
 /* ---------------- theme ---------------- */
@@ -59,6 +62,20 @@ function messageEl(msg, isStreaming) {
     bubble.className = "bubble";
     bubble.textContent = msg.content;
     wrap.appendChild(bubble);
+    // PHASE3-IMAGES: thumbnails for attached images; click opens a lightbox.
+    if (Array.isArray(msg.images) && msg.images.length) {
+      const strip = document.createElement("div");
+      strip.className = "msg-images";
+      for (const im of msg.images) {
+        const img = document.createElement("img");
+        img.src = im.url;
+        img.alt = im.name || "attached image";
+        img.title = im.name || "attached image";
+        img.addEventListener("click", () => openImagePreview(im.url));
+        strip.appendChild(img);
+      }
+      wrap.appendChild(strip);
+    }
   } else {
     const who = document.createElement("div");
     who.className = "who";
@@ -312,7 +329,19 @@ function buildApiMessages(conv, upTo) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
     if (m.role === "assistant" && !m.content) continue;
-    out.push({ role: m.role, content: m.content });
+    // PHASE3-IMAGES: serialize attachments per backend format.
+    if (Array.isArray(m.images) && m.images.length) {
+      if (server && server.backend === "ollama") {
+        out.push({ role: m.role, content: m.content, images: m.images.map((im) => String(im.url).split(",")[1] || "") });
+      } else {
+        const parts = [];
+        if (m.content) parts.push({ type: "text", text: m.content });
+        for (const im of m.images) parts.push({ type: "image_url", image_url: { url: im.url } });
+        out.push({ role: m.role, content: parts });
+      }
+    } else {
+      out.push({ role: m.role, content: m.content });
+    }
   }
   return out;
 }
@@ -347,18 +376,19 @@ async function send(textOverride) {
   if (generating) return;
   const isOverride = typeof textOverride === "string";
   const text = (isOverride ? textOverride : inputEl.value).trim();
-  if (!text) return;
+  if (!text && !hasAttachments()) return;
   if (!server || !model) { openSettings(); return; }
   let conv = currentConv();
   if (!conv) {
-    conv = { id: Date.now(), title: text.slice(0, 48), messages: [], model: model, createdAt: Date.now() };
+    conv = { id: Date.now(), title: (text || "Image chat").slice(0, 48), messages: [], model: model, createdAt: Date.now() };
     conversations.unshift(conv);
     currentId = conv.id;
   }
   if (!conv.createdAt) conv.createdAt = Date.now();
-  conv.messages.push({ role: "user", content: text });
+  const pendingImages = isOverride ? [] : takeAttachments();
+  conv.messages.push(pendingImages.length ? { role: "user", content: text, images: pendingImages } : { role: user, content: text });
   saveConvs();
-  if (!isOverride) { inputEl.value = ""; autoGrow(); }
+  if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); }
   renderConvList();
   startGeneration(conv);
 }
@@ -536,6 +566,7 @@ function convToMarkdown(conv) {
   for (const m of conv.messages) {
     lines.push("## " + (m.role === "user" ? "You" : "Assistant"), "");
     lines.push(m.content && m.content.length ? m.content : "*(empty)*", "");
+    if (Array.isArray(m.images) && m.images.length) lines.push("*(images attached: " + m.images.length + ")*", "");
   }
   return lines.join("\n");
 }
@@ -822,3 +853,162 @@ boot();
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 })();
+
+/* PHASE3-IMAGES */
+// Image attachments: "Attach" button, Ctrl+V paste, or drag-drop onto the window.
+// Files are downscaled to <=1024 px JPEG before touching localStorage, max 4 per
+// message. buildApiMessages (patched above) serializes per backend: Ollama wants
+// bare base64 in images[], OpenAI-compatible wants image_url data URIs. A vision
+// model is required (llava, qwen2-vl, ...); anything else errors server-side and
+// the error surfaces in the chat.
+let attachments = [];
+const ATT_MAX = 4;
+const ATT_DIM = 1024;
+
+function hasAttachments() { return attachments.length > 0; }
+function takeAttachments() { const list = attachments; attachments = []; renderAttachChips(); return list; }
+
+function renderAttachChips() {
+  const row = document.getElementById("attachRow");
+  if (!row) return;
+  row.innerHTML = "";
+  for (let i = 0; i < attachments.length; i++) {
+    const att = attachments[i];
+    const chip = document.createElement("span");
+    chip.className = "attach-chip";
+    const thumb = document.createElement("img");
+    thumb.src = att.url;
+    thumb.alt = att.name || "image";
+    const nm = document.createElement("span");
+    nm.className = "chip-name";
+    nm.textContent = att.name || "image";
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "chip-x";
+    x.textContent = "x";
+    x.title = "Remove";
+    x.addEventListener("click", () => { attachments.splice(i, 1); renderAttachChips(); });
+    chip.append(thumb, nm, x);
+    row.appendChild(chip);
+  }
+  row.classList.toggle("show", attachments.length > 0);
+}
+
+function downscale(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onerror = () => reject(new Error("Could not read " + (file.name || "file")));
+    fr.onload = () => {
+      const raw = String(fr.result);
+      const img = new Image();
+      const keep = () => {
+        if (raw.length > 2000000) { reject(new Error((file.name || "image") + " is too large to attach")); return; }
+        resolve({ url: raw, name: file.name || "image" });
+      };
+      img.onerror = keep;
+      img.onload = () => {
+        const w = img.naturalWidth || 0;
+        const h = img.naturalHeight || 0;
+        if (!w || !h) { keep(); return; }
+        const scale = Math.min(1, ATT_DIM / Math.max(w, h));
+        const cw = Math.max(1, Math.round(w * scale));
+        const ch = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+        let url = raw;
+        try { url = canvas.toDataURL("image/jpeg", 0.85); } catch (e) { url = raw; }
+        resolve({ url: url, name: file.name || "image" });
+      };
+      img.src = raw;
+    };
+    fr.readAsDataURL(file);
+  });
+}
+
+async function addFiles(fileList) {
+  const files = Array.prototype.slice.call(fileList || []);
+  const ok = [];
+  for (const f of files) {
+    if (!f || !f.type || f.type.indexOf("image/") !== 0 || f.type === "image/svg+xml") {
+      toast("Only image files can be attached");
+      continue;
+    }
+    if (f.size > 20 * 1024 * 1024) { toast((f.name || "image") + " is over 20 MB"); continue; }
+    if (attachments.length + ok.length >= ATT_MAX) { toast("Up to " + ATT_MAX + " images per message"); break; }
+    ok.push(f);
+  }
+  for (const f of ok) {
+    try {
+      const att = await downscale(f);
+      if (attachments.length < ATT_MAX) attachments.push(att);
+    } catch (e) { toast(String((e && e.message) || e)); }
+  }
+  renderAttachChips();
+  if (inputEl) inputEl.focus();
+}
+
+function openImagePreview(url) {
+  const ov = document.createElement("div");
+  ov.className = "img-overlay";
+  const img = document.createElement("img");
+  img.src = url;
+  img.alt = "Attached image";
+  ov.appendChild(img);
+  ov.addEventListener("click", () => ov.remove());
+  document.body.appendChild(ov);
+}
+
+function isImageFile(type) {
+  return !!type && type.indexOf("image/") === 0 && type !== "image/svg+xml";
+}
+
+document.addEventListener("paste", (e) => {
+  const data = e.clipboardData;
+  if (!data || !data.items) return;
+  const files = [];
+  for (const it of data.items) {
+    if (it.kind === "file" && isImageFile(it.type)) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+
+function injectAttachUI() {
+  const composer = document.getElementById("composer");
+  const sendBtn = document.getElementById("sendBtn");
+  if (!composer || !sendBtn || document.getElementById("attachBtn")) return;
+  const row = document.createElement("div");
+  row.id = "attachRow";
+  const btn = document.createElement("button");
+  btn.id = "attachBtn";
+  btn.type = "button";
+  btn.className = "attach-btn";
+  btn.textContent = "Attach";
+  btn.title = "Attach images - or press Ctrl+V, or drop a file here";
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp";
+  picker.multiple = true;
+  picker.style.display = "none";
+  picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; });
+  btn.addEventListener("click", () => picker.click());
+  composer.insertBefore(btn, sendBtn);
+  composer.appendChild(row);
+  composer.appendChild(picker);
+
+  const hasFiles = (e) => e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") !== -1;
+  document.addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); composer.classList.add("dragover"); } });
+  document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) composer.classList.remove("dragover"); });
+  document.addEventListener("drop", (e) => {
+    composer.classList.remove("dragover");
+    if (hasFiles(e)) { e.preventDefault(); addFiles(e.dataTransfer.files); }
+  });
+}
+injectAttachUI();
