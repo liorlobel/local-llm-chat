@@ -1110,8 +1110,11 @@ function injectAttachUI() {
   btn.id = "attachBtn";
   btn.type = "button";
   btn.className = "attach-btn";
-  btn.textContent = "Attach";
+  // A paperclip, drawn as an inline SVG so it follows the text colour (currentColor)
+  // and needs no image file.
+  btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
   btn.title = "Attach images - or press Ctrl+V, or drop a file here";
+  btn.setAttribute("aria-label", "Attach images");
   const picker = document.createElement("input");
   picker.type = "file";
   picker.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp";

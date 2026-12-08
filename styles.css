@@ -370,12 +370,17 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 #composer.dragover { outline: 2px dashed var(--accent); outline-offset: -6px; border-radius: 8px; }
 .attach-btn {
   font: inherit;
-  font-size: 13px;
-  padding: 0 10px;
+  height: 42px;
+  width: 42px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
   background: transparent;
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 10px;
   cursor: pointer;
 }
 .attach-btn:hover { border-color: var(--accent); color: var(--accent); }
