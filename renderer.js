@@ -391,7 +391,7 @@ async function send(textOverride) {
   }
   if (!conv.createdAt) conv.createdAt = Date.now();
   const pendingImages = isOverride ? [] : takeAttachments();
-  conv.messages.push(pendingImages.length ? { role: "user", content: text, images: pendingImages } : { role: user, content: text });
+  conv.messages.push(pendingImages.length ? { role: "user", content: text, images: pendingImages } : { role: "user", content: text });
   saveConvs();
   if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); }
   renderConvList();
