@@ -10,7 +10,7 @@ const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1",
 let conversations = [];
 try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
 let currentId = null;
-let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0 };
+let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, compress: true };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(LS.settings)) || {}); } catch (e) {}
 let models = [];
 let model = localStorage.getItem(LS.model) || "";
@@ -436,6 +436,9 @@ async function startGeneration(conv, opts) {
       temperature: Number(settings.temperature),
       // PHASE3-CTX: 0 means "use the server's default context window".
       contextLength: Number(settings.contextLength) || 0,
+      // AUTO-COMPRESS: the main process replaces the older part of a long history with a
+      // summary the model writes of it (Settings > Compress long chats).
+      compress: settings.compress !== false,
       useTools,
       keepToolHistory,
     });
@@ -501,6 +504,17 @@ window.api.onToken((d) => {
   if (!generating || d.id !== streamId || !streamMsg) return;
   streamMsg.content += d.text;
   scheduleStreamRender();
+});
+// AUTO-COMPRESS: the main process replaced the older part of this chat with a summary;
+// the chat keeps it as a marker, and the messages it replaced, so they can be got back.
+window.api.onCompressed((d) => {
+  if (!generating || d.id !== streamId) return;
+  const conv = currentConv();
+  if (!conv) return;
+  conv.messages.splice(d.replaced.from, d.replaced.to - d.replaced.from,
+    { role: "user", content: d.note, compressed: true, replaced: d.replaced.text });
+  saveConvs();
+  renderConversation();
 });
 window.api.onError((d) => {
   if (!generating || d.id !== streamId || !streamMsg) return;
@@ -609,6 +623,7 @@ function openSettings() {
   $("setTemp").value = String(settings.temperature);
   $("tempVal").textContent = String(settings.temperature);
   $("setCtx").value = String(settings.contextLength || 0);
+  $("setCompress").checked = settings.compress !== false;
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
 }
@@ -617,7 +632,8 @@ function storeSettings() {
   settings.system = $("setSystem").value;
   settings.temperature = parseFloat($("setTemp").value);
   const ctxN = parseInt($("setCtx").value, 10);
-  settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 262144) : 0;
+  settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 400000) : 0;
+  settings.compress = $("setCompress").checked;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
 }

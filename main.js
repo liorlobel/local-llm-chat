@@ -199,6 +199,124 @@ async function detect(preferredUrl) {
 
 const OLLAMA_TOOLS_CTX = 16384;
 
+// ---------- auto-compression of long chats ----------
+
+// When the history grows past this fraction of the context window, the older part is
+// replaced by a summary the model writes of it (summarizeOld). The window is the Context
+// length setting, or 8,192 tokens when it is 0 (the window a server defaults to is not
+// known here, and small chats are never touched).
+const COMPRESS_FRACTION = 0.8;
+const COMPRESS_DEFAULT_CTX = 8192;
+// The last exchanges are never summarized: the model has to see what it is answering.
+const COMPRESS_KEEP_MESSAGES = 6;
+// A summary must be shorter than what it replaces, or compression did nothing.
+const COMPRESS_MIN_RATIO = 0.6;
+// Rough tokens per character, for the threshold only (a real count needs the server).
+const COMPRESS_CHARS_PER_TOKEN = 4;
+
+const COMPRESS_PROMPT = "Write a summary of the conversation so far, to replace its older part in a " +
+  "longer conversation. Keep: what the user asked for and why; decisions and conclusions; file paths, " +
+  "names, numbers and settings that matter; what was already done and what is still open. Write it as a " +
+  "plain note to yourself, in the same language as the conversation. Answer with the summary only.";
+
+// The text of a message, whatever its content is (a plain string, or OpenAI-style parts).
+function messageText(m) {
+  if (!m) return "";
+  if (typeof m.content === "string") return m.content;
+  if (Array.isArray(m.content)) {
+    return m.content.map((p) => (p && typeof p === "object" && typeof p.text === "string" ? p.text : "")).join("\n");
+  }
+  return "";
+}
+
+// About as many tokens as this history holds, characters being a rough stand-in.
+function historyTokens(messages) {
+  let chars = 0;
+  for (const m of messages || []) {
+    chars += messageText(m).length;
+    if (m && Array.isArray(m.images)) chars += m.images.length * 1000; // a picture is worth many tokens
+  }
+  return Math.ceil(chars / COMPRESS_CHARS_PER_TOKEN);
+}
+
+// The messages to ask for a summary, and the index its place starts at: the plain messages
+// from the start, up to messages.length - COMPRESS_KEEP_MESSAGES, without the system
+// prompt and without anything carrying tool calls or results (a summary cannot carry them,
+// and the reply whose calls they belong to is dropped with them). Returns null when there
+// is nothing old enough to summarize.
+function compressionSplit(messages) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  const lastOld = msgs.length - COMPRESS_KEEP_MESSAGES;
+  if (lastOld < 1) return null;
+  const part = [];
+  for (let j = 0; j < lastOld; j++) {
+    const m = msgs[j];
+    if (!m || m.role === "system") continue;
+    if (m.role === "tool" || m.tool_calls || m.tool_call_id) continue;
+    if (!messageText(m).trim()) continue;
+    part.push((m.role === "assistant" ? "Assistant: " : "User: ") + messageText(m).trim());
+  }
+  if (!part.length) return null;
+  return { text: part.join("\n\n"), from: lastOld };
+}
+
+// One non-streaming request to the model; resolves its text, or throws.
+async function askOnce(baseUrl, backend, model, messages, temperature, signal) {
+  const body = backend === "ollama"
+    ? { model, messages, stream: false }
+    : { model, messages, stream: false, temperature };
+  const res = await fetch(backend === "ollama" ? baseUrl + "/api/chat" : baseUrl + "/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) throw new Error("HTTP " + res.status + ": " + (await res.text().catch(() => "")).slice(0, 200));
+  const data = await res.json().catch(() => null);
+  if (!data) return "";
+  const m = data.message || (data.choices && data.choices[0] && data.choices[0].message);
+  return m && typeof m.content === "string" ? m.content.trim() : "";
+}
+
+// The history of one request, with its older part replaced by a summary of it. Returns the
+// messages to send (or null: nothing to do, or the summary did not help), a note for the
+// chat, and what was replaced, for the chat to keep.
+async function compressIfNeeded(payload, send) {
+  const { id, baseUrl, backend, model, messages, temperature } = payload;
+  const window_ = (Number(payload.contextLength) || 0) > 0 ? Number(payload.contextLength) : COMPRESS_DEFAULT_CTX;
+  const limit = Math.floor(window_ * COMPRESS_FRACTION);
+  if (historyTokens(messages) <= limit) return { messages: null, note: null, replaced: null };
+
+  const split = compressionSplit(messages);
+  if (!split) return { messages: null, note: null, replaced: null };
+  const before = historyTokens(messages);
+  const head = messages.slice(0, split.from).filter((m) => m && m.role === "system");
+  const tail = messages.slice(split.from);
+
+  let summary = "";
+  try {
+    summary = await askOnce(baseUrl, backend, model,
+      head.concat([{ role: "user", content: COMPRESS_PROMPT + "\n\n" + split.text }]),
+      temperature, AbortSignal.timeout(120000));
+  } catch (e) {
+    // Stop, or a failed summary: the request goes as it is (Ollama then drops the oldest
+    // messages itself, as it always has).
+    send("chat-notice", { id, text: "The chat is long and it could not be summarized (" + String((e && e.message) || e).slice(0, 120) + "), so it goes on as it is." });
+    return { messages: null, note: null, replaced: null };
+  }
+  if (!summary || historyTokens([{ role: "user", content: summary }]) >= before * COMPRESS_MIN_RATIO) {
+    return { messages: null, note: null, replaced: null };
+  }
+
+  const note = "[Summary of the earlier part of this chat]\n" + summary;
+  send("chat-notice", { id, text: "This chat got long; its older part was replaced by a summary so the conversation can go on." });
+  return {
+    messages: head.concat([{ role: "user", content: note }], tail),
+    note,
+    replaced: { from: split.from, to: messages.length, text: split.text },
+  };
+}
+
 // FILE-ACCESS: what a turn is told when its model was found earlier not to take tools.
 const NO_TOOLS_AGAIN = "This model or server does not support tool calls, so it answers without files, the web or commands. " +
   "If you have changed the server, press Connect in Settings to try the tools again.";
@@ -220,7 +338,8 @@ function toolsForTurn(id, baseUrl, model, send) {
 }
 
 async function streamChat(payload) {
-  const { id, baseUrl, backend, model, messages, temperature, contextLength, useTools, keepToolHistory } = payload;
+  const { id, baseUrl, backend, model, temperature, contextLength, useTools, keepToolHistory } = payload;
+  let messages = payload.messages; // AUTO-COMPRESS may replace the older part with a summary
   const controller = new AbortController();
   activeStreams.set(id, controller);
 
@@ -277,6 +396,15 @@ async function streamChat(payload) {
       return fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
     };
 
+    // AUTO-COMPRESS: a history past most of the context window goes with its older part
+    // replaced by a summary the model writes of it. Stop ends the wait for the summary.
+    if (payload.compress) {
+      const comp = await compressIfNeeded(payload, send);
+      if (comp.messages) {
+        messages = comp.messages;
+        send("chat-compressed", { id, note: comp.note, replaced: comp.replaced });
+      }
+    }
     let res = await request(tools);
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -537,3 +665,7 @@ app.on("before-quit", (e) => {
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 })();
+
+// AUTO-COMPRESS: for the tests (test/compress.test.js), which drive streamChat through the
+// electron stub and check the split and the token estimate directly.
+module.exports = { historyTokens, compressionSplit, COMPRESS_FRACTION, COMPRESS_DEFAULT_CTX, COMPRESS_KEEP_MESSAGES };

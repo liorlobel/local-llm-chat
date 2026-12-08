@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld("api", {
   stopChat: (id) => ipcRenderer.invoke("chat:stop", id),
   onToken: (cb) => ipcRenderer.on("chat-token", (_e, d) => cb(d)),
   onDone: (cb) => ipcRenderer.on("chat-done", (_e, d) => cb(d)),
+  // AUTO-COMPRESS: the older part of a long chat was replaced by a summary.
+  onCompressed: (cb) => ipcRenderer.on("chat-compressed", (_e, d) => cb(d)),
   onError: (cb) => ipcRenderer.on("chat-error", (_e, d) => cb(d)),
   exportChat: (payload) => ipcRenderer.invoke("export:chat", payload),
   onUI: (cb) => ipcRenderer.on("ui:event", (e, d) => cb(d)),

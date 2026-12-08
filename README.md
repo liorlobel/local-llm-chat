@@ -12,6 +12,8 @@ dependencies.
 - Model picker (each chat remembers its model), system prompt and temperature
 - Per-chat system prompt with saved presets (the **Prompt** button); a chat with its own prompt highlights the button
 - Context length setting (`num_ctx`, Ollama only) for when the server default is too small
+- Auto-compression: a long chat's older part is replaced by a summary the model writes of it,
+  so the conversation can go on without filling the context window
 - A desktop notification when a reply finishes while the window is not focused
 - Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
 - Dark and light theme
@@ -68,6 +70,16 @@ Context length is sent to Ollama as `num_ctx`; `0` means the model's default win
 on and Context length at `0`, Ollama is asked for 16,384 tokens instead (its default is too small
 for what the tools return), also for the last answer of a long tool turn; the app says so once
 per model. Servers that speak the OpenAI API ignore the setting.
+
+## Long chats
+
+When a chat's history grows past about four fifths of the context window (or of 8,192 tokens
+when the window is the server's default), its older part is replaced by a summary the model
+writes of it, and the conversation goes on with that summary in place of the old messages. The
+last exchanges are never summarized, a summary that is not much shorter than what it replaces
+is not used, and a failed summary leaves the request as it is, with a notice. The chat shows a
+"Summary of the earlier part of this chat" marker where the old messages were; the messages it
+replaced are kept with it. Turn this off under **Settings** ("Compress long chats").
 
 ## Tools: files, web pages and commands
 

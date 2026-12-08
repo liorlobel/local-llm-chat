@@ -77,6 +77,9 @@ function ollamaServer(initialMode = "done") {
       server.bodies.push(body);
       const { hasTools, lastRole } = requestShape(body);
       if (mode === "http500") return json(res, 500, { error: "model failed to load" });
+      // AUTO-COMPRESS: a non-streaming request (no stream in the body) is the summary
+      // request; it gets a short answer, whatever was asked.
+      if (!body.stream) return json(res, 200, { message: { role: "assistant", content: "Short summary." }, done: true });
       if (mode === "notools" && hasTools) return json(res, 400, { error: "registry.ollama.ai/library/mock:latest does not support tools" });
       res.writeHead(200, { "Content-Type": "application/x-ndjson" });
       if (mode === "tools" && hasTools && lastRole !== "tool") {
@@ -127,6 +130,7 @@ function openaiServer(initialMode = "done", unknownPathStatus = 404) {
       const mode = server.mode;
       server.bodies.push(body);
       const { hasTools, lastRole } = requestShape(body);
+      if (!body.stream) return json(res, 200, { choices: [{ message: { role: "assistant", content: "Short summary." }, finish_reason: "stop" }] });
       if (mode === "notools" && hasTools) {
         return json(res, 500, { error: { code: 500, message: "tools param requires --jinja flag", type: "server_error" } });
       }
