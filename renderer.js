@@ -686,6 +686,7 @@ async function send(textOverride) {
   if (pendingImages.length) msg.images = pendingImages;
   if (pendingFiles.length) msg.files = pendingFiles;
   conv.messages.push(msg);
+  window.chatActivityAt = Date.now(); // for the idle unload (launchers-ui.js)
   saveConvs();
   if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); }
   renderConvList();
@@ -725,6 +726,7 @@ function finishStream() {
   }
   streamMsg = null;
   streamId = null;
+  window.chatActivityAt = Date.now(); // for the idle unload (launchers-ui.js)
   updateComposer();
   saveConvs();
   renderConvList();

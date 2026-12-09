@@ -328,7 +328,10 @@ function createLaunchers(deps) {
     return { ok: true };
   }
 
-  async function stop() {
+  // opts.auto: the app unloads an idle model by itself (the page's timer, Settings > Local
+  // models): no question is asked, but everything else is checked as for a click.
+  async function stop(opts) {
+    const auto = !!(opts && opts.auto === true);
     if (!sys.supported) return fail("Loading models from the app works on Windows only.");
     if (BUSY.has(state.phase)) return fail("A model is already being loaded or unloaded.");
     const cfg = getConfig();
@@ -337,11 +340,11 @@ function createLaunchers(deps) {
     if (!st.running.ours) return fail("Port " + cfg.port + " is used by " + (st.running.image || "another program") + ", not " + cfg.serverProcess + ". It was not touched.");
     if (isBusy()) return fail("A reply is still being written. Wait for it, or press Stop, then unload the model.");
     const now = st.running.name || "the model";
-    if (!(await confirm("Unload " + now + "?", "It is removed from the graphics card. Load it again from the same menu.", "Unload"))) return { ok: false, cancelled: true };
+    if (!auto && !(await confirm("Unload " + now + "?", "It is removed from the graphics card. Load it again from the same menu.", "Unload"))) return { ok: false, cancelled: true };
     const l = cfg.launchers.find((x) => x.id === st.running.id) || null;
     setPhase("stopping", l, "Unloading " + now + "...", cfg);
     stopServer(cfg).then(
-      () => finish("unloaded", l, now + " is unloaded.", cfg),
+      () => finish("unloaded", l, auto ? now + " was unloaded because nobody was chatting. Load it again from the Models menu." : now + " is unloaded.", cfg),
       (e) => finish("failed", l, String(e && e.message ? e.message : e), cfg));
     return { ok: true };
   }

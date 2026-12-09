@@ -36,9 +36,10 @@
     write_file: "write", edit_file: "write", write_docx: "write", write_xlsx: "write", write_pptx: "write",
     fetch_url: "web",
     run_command: "shell",
+    search_library: "library", read_library_paper: "library", list_library_collections: "library",
   };
   const TOOL_NAMES = Object.keys(KIND);
-  const KINDS = ["read", "write", "web", "shell"];
+  const KINDS = ["read", "write", "web", "shell", "library"];
   const kindOf = (name) => (Object.prototype.hasOwnProperty.call(KIND, name) ? KIND[name] : null);
 
   // The system-prompt paragraph starts with this; fileaccess-main.js removes the paragraph
@@ -220,6 +221,19 @@
         d = "Fetch " + (pick(a, KEYS.url) || "?") + (s && s !== "0" ? " from character " + s : "");
         break;
       }
+      case "search_library": {
+        const col = pick(a, ["collection"]);
+        d = "Search the library for \"" + (pick(a, KEYS.query) || "?") + "\"" + (col ? " in " + col : "");
+        break;
+      }
+      case "read_library_paper": {
+        const qn = pick(a, ["question"]);
+        d = "Read library paper " + (pick(a, ["item", "key", "doi", "title"]) || "?") + (qn ? " for \"" + qn + "\"" : "");
+        break;
+      }
+      case "list_library_collections":
+        d = "List the library's collections";
+        break;
       case "run_command": {
         const cwd = pick(a, KEYS.cwd);
         d = "Run " + (oneLine(pick(a, KEYS.command), 300) || "?") + (cwd ? " (in " + cwd + ")" : "");
@@ -380,6 +394,8 @@
       case "write": return c.askWrite !== false && !a.write;
       case "web": return c.askWeb !== false && !(host && Object.prototype.hasOwnProperty.call(a.web, host) && a.web[host] === true);
       case "shell": return c.askShell !== false;
+      // The user's Zotero library: turning it on in Settings is the permission; no card per call.
+      case "library": return false;
       default: return true;
     }
   }
@@ -409,7 +425,7 @@
 
   const OFF = {
     enabled: false, auto: false, ask: true, roots: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true,
-    shellName: "", shellCwd: "", backupDir: "",
+    library: false, libraryDir: "", shellName: "", shellCwd: "", backupDir: "",
   };
   let cfg = Object.assign({}, OFF);
   // The turn whose tool calls are being handled:
@@ -435,6 +451,8 @@
         askWeb: state.askWeb !== false,
         shell: state.shell === true,
         askShell: state.askShell !== false,
+        library: state.library === true,
+        libraryDir: str(state.libraryDir),
         shellName: str(state.shellName),
         shellCwd: str(state.shellCwd),
         backupDir: str(state.backupDir),
@@ -456,6 +474,7 @@
       case "write": return files && cfg.roots.some((r) => r.writable);
       case "web": return cfg.web;
       case "shell": return cfg.shell;
+      case "library": return cfg.library && !!cfg.libraryDir;
       default: return false;
     }
   }
@@ -482,6 +501,7 @@
         "\"- \" bullets, \"1. \" numbered items; it cannot write formatting, images or tables.");
     }
     if (kindOn("web")) lines.push("Web: fetch_url reads a public web page or text file from its address.");
+    if (kindOn("library")) lines.push("Library: search_library, read_library_paper and list_library_collections search the user's own Zotero library (papers they collected, with the text of their PDFs). Search it first for what the user already has on a topic.");
     if (kindOn("shell")) {
       lines.push("Commands: run_command runs a " + (cfg.shellName || "shell") + " command on the user's computer" +
         (cfg.shellCwd ? ", in " + cfg.shellCwd + " unless you give another folder" : "") + "." +
@@ -1061,6 +1081,10 @@
       "from this chat, including from your files, to the site.</p>" +
       "</div>" +
       '<div class="fa-group">' +
+      '<label class="fa-check"><input type="checkbox" id="faLibrary" /> <b>Zotero library</b>: let the model search and read the papers in it</label>' +
+      '<p class="fa-hint" id="faLibraryHint"></p>' +
+      "</div>" +
+      '<div class="fa-group">' +
       '<label class="fa-check"><input type="checkbox" id="faShell" /> <b>Commands</b>: let the model run <span id="faShellName">shell</span> commands</label>' +
       '<label class="fa-check fa-sub"><input type="checkbox" id="faAskShell" /> Ask me before each command</label>' +
       '<p class="fa-hint" id="faShellHint"></p>' +
@@ -1073,6 +1097,7 @@
     on("faAskWrite", (b) => update({ askWrite: b.checked }));
     on("faWeb", (b) => update({ web: b.checked }));
     on("faAskWeb", (b) => update({ askWeb: b.checked }));
+    on("faLibrary", (b) => update({ library: b.checked }));
     on("faShell", (b) => (b.checked ? confirmShell({ shell: true }, b) : update({ shell: false })));
     on("faAskShell", (b) => (b.checked ? update({ askShell: true }) : confirmShell({ askShell: false }, b)));
     section.querySelector("#faAdd").addEventListener("click", addFolder);
@@ -1091,6 +1116,12 @@
     q("faWeb").checked = cfg.web;
     q("faAskWeb").checked = cfg.askWeb;
     q("faShell").checked = cfg.shell;
+    q("faLibrary").checked = cfg.library;
+    q("faLibrary").disabled = !cfg.libraryDir;
+    q("faLibraryHint").textContent = cfg.libraryDir
+      ? "Reads your Zotero library in " + cfg.libraryDir + " (read-only, no network): titles, authors, abstracts and the text Zotero extracted from your PDFs. " +
+        "What it finds goes to the model, with no card to allow each search."
+      : "No Zotero library was found (the app looks in your Zotero folder, or the one named by ZOTERO_DIR).";
     q("faAskShell").checked = cfg.askShell;
     q("faAskWeb").disabled = !cfg.web;
     q("faAskShell").disabled = !cfg.shell;
@@ -1139,6 +1170,7 @@
       can.push("read files in:\n" + cfg.roots.map((r) => "    " + r.path + (r.writable ? " (can write)" : "")).join("\n"));
     }
     if (kindOn("web")) can.push("fetch web pages" + (cfg.askWeb ? "" : " without asking"));
+    if (kindOn("library")) can.push("search your Zotero library");
     if (kindOn("shell")) can.push("run commands" + (cfg.askShell ? "" : " WITHOUT asking"));
     b.classList.toggle("active", can.length > 0);
     b.classList.toggle("danger", cfg.auto || (kindOn("shell") && !cfg.askShell));
@@ -1184,7 +1216,7 @@
     if (!phase) return null;
     for (const now of phase.live.values()) {
       if (now.state === "ask") return { text: "Waiting for your answer", since: now.askedAt };
-      const text = now.kind === "shell" ? "Running a command" : now.kind === "web" ? "Reading a web page" : "Working with files";
+      const text = now.kind === "shell" ? "Running a command" : now.kind === "web" ? "Reading a web page" : now.kind === "library" ? "Searching your library" : "Working with files";
       return { text, since: now.since };
     }
     return { text: "Using tools" };

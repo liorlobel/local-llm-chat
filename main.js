@@ -560,7 +560,7 @@ const launchers = createLaunchers({
 });
 ipcMain.handle("launchers:status", () => launchers.status());
 ipcMain.handle("launchers:start", (_e, id) => launchers.start(String(id || "")));
-ipcMain.handle("launchers:stop", () => launchers.stop());
+ipcMain.handle("launchers:stop", (_e, opts) => launchers.stop({ auto: !!(opts && opts.auto === true) }));
 ipcMain.handle("launchers:open-file", () => launchers.openFile());
 
 // ---------- where the chats are kept ----------

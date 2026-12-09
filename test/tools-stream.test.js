@@ -111,7 +111,7 @@ test("each kind adds its own tools", async (t) => {
 test("the page and the main process sort the tools into the same kinds", () => {
   const page = require("../fileaccess.js");
   const all = [...TOOL_NAMES, ...require("../writetools").WRITE_TOOL_NAMES, ...require("../webtools").WEB_TOOL_NAMES,
-    ...require("../shelltools").SHELL_TOOL_NAMES];
+    ...require("../shelltools").SHELL_TOOL_NAMES, ...require("../librarytools").LIBRARY_TOOL_NAMES];
   assert.deepEqual([...all].sort(), [...page.TOOL_NAMES].sort());
   for (const name of all) assert.equal(page.kindOf(name), fileAccess.kindOf(name), name);
   assert.equal(page.kindOf("constructor"), null);

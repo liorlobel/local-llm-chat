@@ -32,6 +32,7 @@ const { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES } = require("./writetools");
 
 // Loaded when first needed: most sessions never fetch or run a command.
 const web = () => require("./webtools");
+const library = () => require("./librarytools");
 const shell = () => require("./shelltools");
 
 const TIMEOUT_MS = 30000;        // a file tool still running then is stopped (find and search stop themselves at 20 s)
@@ -45,6 +46,7 @@ const STOP_ALL_MS = 5000;        // stopAll() waits at most this long for the ru
 const FOLDER_WAIT_MS = 2000;     // a chosen folder that has not answered by then (an offline share) is passed over
 const COMMIT_LIMIT_MS = 120000;  // a write that has started changing the disk is waited for this long at most
 const EXIT_WAIT_MS = 2000;       // a write ended before that is answered once its thread has exited, or after this
+const LIBRARY_TIMEOUT_MS = 120000; // a library search that has not answered by then is stopped
 const TIMED_OUT = "Timed out";   // the summary of a check or run ended at its time limit (runRead looks for it)
 
 // The paragraph the page adds to the system prompt while tools are on starts with this line
@@ -56,6 +58,7 @@ function kindOf(name) {
   if (ft.TOOL_NAMES.includes(name)) return "read";
   if (WRITE_TOOL_NAMES.includes(name)) return "write";
   if (name === "fetch_url") return "web";
+  if (library().LIBRARY_TOOL_NAMES.includes(name)) return "library";
   if (name === "run_command") return "shell";
   return null;
 }
@@ -66,11 +69,11 @@ const configPath = () => path.join(app.getPath("userData"), "file-access.json");
 const backupDir = () => path.join(app.getPath("userData"), "backups");
 
 function load() {
-  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true };
+  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true, library: false };
   let raw = null;
   try { raw = JSON.parse(fs.readFileSync(configPath(), "utf8")); } catch (e) { /* first run, or unreadable */ }
   if (raw && typeof raw === "object") {
-    for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
+    for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
       if (typeof raw[k] === "boolean") c[k] = raw[k];
     }
     if (Array.isArray(raw.roots)) {
@@ -90,7 +93,7 @@ function save(c) {
   const tmp = file + ".tmp";
   const keep = {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots: c.roots, writable: c.writable.filter((r) => c.roots.includes(r)),
-    askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
+    askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell, library: c.library,
   };
   fs.writeFileSync(tmp, JSON.stringify(keep, null, 2));
   fs.renameSync(tmp, file);
@@ -116,6 +119,8 @@ async function publicState(c) {
   return {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots, askWrite: c.askWrite,
     web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
+    // The Zotero library: on or off, and where it was found (null: nowhere, so it cannot be turned on).
+    library: c.library, libraryDir: library().findLibrary(),
     // For the system prompt and Settings: the shell, where commands start, and where the
     // copies of changed files go.
     shellName: shellName(), shellCwd: opts ? opts.defaultCwd : "", backupDir: backupDir(),
@@ -158,7 +163,7 @@ ipcMain.handle("tools:get", async () => publicState(load()));
 ipcMain.handle("tools:set", async (_e, patch) => {
   const c = load();
   const p = patch && typeof patch === "object" ? patch : {};
-  for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
+  for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
     if (typeof p[k] === "boolean") c[k] = p[k];
   }
   // One folder at a time, and only a folder already in the list (chosen with the picker).
@@ -648,6 +653,7 @@ function offMessage(kind, c) {
       if (!c.enabled || !c.roots.length) return "file access is turned off in Settings.";
       return c.writable.length ? null : "no folder is writable. The user can allow writing in a folder in Settings.";
     case "web": return c.web ? null : "fetching web pages is turned off in Settings.";
+    case "library": return !c.library ? "the Zotero library is turned off in Settings." : library().findLibrary() ? null : "no Zotero library was found on this computer.";
     case "shell": return c.shell ? null : "running commands is turned off in Settings.";
     default: return "there is no such tool.";
   }
@@ -710,6 +716,10 @@ async function checkCall(req) {
     if (kind === "read" && res.ok === true) res.expect = readTarget(res.card);
     return cleanCheck(res);
   }
+  if (kind === "library") {
+    // Nothing to look ahead at: the tools only read the user's own library, which Settings turned on.
+    return cleanCheck({ ok: true, text: "", summary: "", card: { tool: name } });
+  }
   if (kind === "web") {
     // The address and start read the way the run reads them (webtools.js fetchArgs), so the
     // card shows what runs, and a missing address or a bad start gets the run's own error.
@@ -765,6 +775,10 @@ async function runCall(req) {
   }
   if (kind === "web") {
     return cleanResult(await runInWorker(runId, name, args, { timeoutMs: WEB_TIMEOUT_MS }, WEB_TIMEOUT_MS + 10000));
+  }
+  if (kind === "library") {
+    // Copying a big database the first time (and after Zotero changes it) takes a while.
+    return cleanResult(await runInWorker(runId, name, args, { libraryDir: library().findLibrary() }, LIBRARY_TIMEOUT_MS));
   }
   return cleanResult(await runShell(runId, args, c, expect));
 }
@@ -958,6 +972,7 @@ function defsFor(c) {
   if (c.enabled && c.roots.length) defs.push(...ft.TOOL_DEFS);
   if (c.enabled && c.roots.length && c.writable.length) defs.push(...WRITE_TOOL_DEFS);
   if (c.web) defs.push(...web().WEB_TOOL_DEFS);
+  if (c.library && library().findLibrary()) defs.push(...library().LIBRARY_TOOL_DEFS);
   if (c.shell) defs.push(...shell().SHELL_TOOL_DEFS);
   return defs;
 }

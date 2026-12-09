@@ -66,7 +66,7 @@ contextBridge.exposeInMainWorld("api", {
   launchers: {
     status: () => ipcRenderer.invoke("launchers:status"),
     start: (id) => ipcRenderer.invoke("launchers:start", id),
-    stop: () => ipcRenderer.invoke("launchers:stop"),
+    stop: (opts) => ipcRenderer.invoke("launchers:stop", opts),
     openFile: () => ipcRenderer.invoke("launchers:open-file"),
     onState: (cb) => ipcRenderer.on("launcher:state", (_e, d) => cb(d)),
   },
