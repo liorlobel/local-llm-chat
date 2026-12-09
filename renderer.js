@@ -10,8 +10,15 @@ const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1",
 let conversations = [];
 try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
 let currentId = null;
-let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, compress: true };
-try { Object.assign(settings, JSON.parse(localStorage.getItem(LS.settings)) || {}); } catch (e) {}
+let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, autoSummary: true };
+let storedSettings = {};
+try { storedSettings = JSON.parse(localStorage.getItem(LS.settings)) || {}; } catch (e) {}
+Object.assign(settings, storedSettings);
+// 1.2.3 reads "compress", and with it on it deletes messages from long chats. The switch has
+// another name here and "compress" is kept off, so that a 1.2.3 copy started later on the same
+// profile does not do that. Someone who switched it off in 1.2.3 stays switched off.
+if (storedSettings.compress === false && !("autoSummary" in storedSettings)) settings.autoSummary = false;
+settings.compress = false;
 let models = [];
 let model = localStorage.getItem(LS.model) || "";
 let server = null;
@@ -28,6 +35,9 @@ const saveConvs = () => {
   catch (e) { toast("Storage is full - remove some attached images or old chats"); }
 };
 const saveSettings = () => localStorage.setItem(LS.settings, JSON.stringify(settings));
+// Written at once, not first when Settings is closed (see above). Full storage must not stop
+// the app from starting.
+if (storedSettings.compress !== false) { try { saveSettings(); } catch (e) {} }
 
 /* ---------------- theme ---------------- */
 function applyTheme(theme) {
@@ -708,7 +718,7 @@ function openSettings() {
   $("setTemp").value = String(settings.temperature);
   $("tempVal").textContent = String(settings.temperature);
   $("setCtx").value = String(settings.contextLength || 0);
-  $("setCompress").checked = settings.compress !== false;
+  $("setCompress").checked = settings.autoSummary !== false;
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
 }
@@ -718,7 +728,7 @@ function storeSettings() {
   settings.temperature = parseFloat($("setTemp").value);
   const ctxN = parseInt($("setCtx").value, 10);
   settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 400000) : 0;
-  settings.compress = $("setCompress").checked;
+  settings.autoSummary = $("setCompress").checked;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
 }

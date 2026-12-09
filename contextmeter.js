@@ -377,7 +377,7 @@
   // when there is nothing to do; otherwise a promise of false if the user pressed Stop.
   function beforeRequest(conv) {
     // One that failed is not tried again before every step of a tool turn.
-    if (settings.compress === false || gaveUp) return null;
+    if (settings.autoSummary === false || gaveUp) return null;
     const size = windowSize();
     if (!size || usedTokens(conv).tokens <= size * AUTO_AT) return null;
     const cut = cutPoint(conv, 2, Math.max(MIN_PART, size * 0.1));
@@ -487,8 +487,8 @@
     const row = el("label", "", "ctx-auto");
     const auto = el("input", "ctxAuto");
     auto.type = "checkbox";
-    auto.checked = settings.compress !== false;
-    auto.addEventListener("change", () => { settings.compress = auto.checked; saveSettings(); });
+    auto.checked = settings.autoSummary !== false;
+    auto.addEventListener("change", () => { settings.autoSummary = auto.checked; saveSettings(); });
     row.append(auto, el("span", "", "", "Summarize older messages by itself when 80% full"));
     box.button = el("button", "ctxCompress", "", "Compress now");
     box.button.type = "button";

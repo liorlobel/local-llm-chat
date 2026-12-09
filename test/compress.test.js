@@ -227,6 +227,38 @@ test("automatic compression can be switched off", T, async () => {
   assert.equal(summaries(h).length, 0);
 });
 
+// 1.2.3 deletes messages when its "compress" setting is on; this version must leave it off.
+test("the setting 1.2.3 reads is left off, and the choice is kept under another name", T, async () => {
+  const saved = (h) => JSON.parse(h.run("localStorage.getItem(LS.settings)"));
+  const from = async (s) => load({ window: 2000, storage: s ? { "llmchat.settings.v1": JSON.stringify(s) } : {} });
+
+  // a fresh profile, and one last saved by 1.2.3 with compression on: on here, off for 1.2.3
+  for (const before of [null, { compress: true, temperature: 0.2 }]) {
+    const h = await from(before);
+    assert.equal(saved(h).compress, false, "written at start-up, before Settings is ever opened");
+    assert.equal(saved(h).autoSummary, true);
+    if (before) assert.equal(saved(h).temperature, 0.2);
+    h.run("openSettings(); closeSettings()");
+    assert.equal(saved(h).compress, false);
+    assert.equal(saved(h).autoSummary, true);
+  }
+
+  // switched off in 1.2.3: still off here
+  const off = await from({ compress: false });
+  off.run("openSettings(); closeSettings()");
+  assert.equal(saved(off).autoSummary, false);
+  assert.equal(saved(off).compress, false);
+
+  // switching it back on here does not switch 1.2.3's on
+  off.run("openSettings(); document.getElementById('setCompress').checked = true; closeSettings()");
+  assert.equal(saved(off).autoSummary, true);
+  assert.equal(saved(off).compress, false);
+
+  // the choice survives another start
+  const again = await from({ compress: false, autoSummary: true });
+  assert.equal(again.run("settings.autoSummary"), true);
+});
+
 test("Stop while summarizing ends the turn and leaves the chat as it was", T, async () => {
   const h = await load({ window: 4000 });
   await exchange(h, long("question1", 1000), "answer1");
