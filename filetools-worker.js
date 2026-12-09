@@ -12,7 +12,7 @@ const { parentPort, workerData } = require("worker_threads");
 
 async function run({ name, args, opts }) {
   const o = opts || {};
-  if (name === "write_file" || name === "edit_file") {
+  if (name === "write_file" || name === "edit_file" || name === "write_xlsx" || name === "write_pptx") {
     const onCommit = (target) => parentPort.postMessage({ type: "commit", path: typeof target === "string" ? target : "" });
     return require("./writetools").runWriteTool(name, args, Object.assign({}, o, { onCommit }));
   }

@@ -183,6 +183,62 @@ test("a write's card shows the file and the text, and the run carries the card's
   assert.deepEqual(h.log.runTool[0].expect, { exists: false, path: "C:\\notes\\out.md" });
 });
 
+test("a workbook write's card shows what it will hold and the replacement warning", T, async () => {
+  const warn = "This workbook is replaced by a new one made from the text below. Formatting and charts in the old one are lost.";
+  const card = {
+    tool: "write_xlsx", action: "Replace", path: "C:\\notes\\t.xlsx", exists: true, oldSize: 20480, newSize: 5120,
+    detail: "2 sheets: \"Data\" (11 rows, 6 columns), \"Notes\" (3 rows, 2 columns)", preview: "## Data\nName,Qty\nApple,3", warnings: [warn],
+  };
+  const expect = { exists: true, path: "C:\\notes\\t.xlsx" };
+  const h = await load({ tools: ALL, check: () => ({ ok: true, text: "", summary: "", card, expect }) });
+  await h.send("make the sheet");
+  await h.done([call("c1", "write_xlsx", { path: "C:\\notes\\t.xlsx", content: "x", overwrite: true })]);
+  const text = h.cardText();
+  assert.match(text, /Allow the model to replace this file\?/);
+  assert.match(text, /Workbook\s*C:\\notes\\t\.xlsx/);
+  assert.match(text, /Now\s*20(\.0)? KB; this copy is kept as a backup/);
+  assert.match(text, /New\s*5(\.0)? KB, 2 sheets: "Data" \(11 rows, 6 columns\)/);
+  assert.match(text, /## Data/);
+  assert.ok(text.includes(warn), text);
+  assert.deepEqual(h.buttons(), ["Allow", "Allow writing for this chat", "Deny"]);
+  await h.choose("Allow");
+  assert.equal(h.log.runTool[0].name, "write_xlsx");
+  assert.deepEqual(h.log.runTool[0].expect, expect);
+
+  // A new presentation: the file does not exist yet, and its folder will be made.
+  const card2 = { tool: "write_pptx", action: "Create", path: "C:\\notes\\new\\d.pptx", exists: false, newFolders: true, newSize: 41000, detail: "5 slides", preview: "## Aims" };
+  const h2 = await load({ tools: ALL, check: () => ({ ok: true, text: "", summary: "", card: card2, expect: { exists: false, path: card2.path } }) });
+  await h2.send("make the deck");
+  await h2.done([call("c1", "write_pptx", { path: card2.path, content: "## Aims" })]);
+  const text2 = h2.cardText();
+  assert.match(text2, /Allow the model to create this file\?/);
+  assert.match(text2, /Presentation\s*C:\\notes\\new\\d\.pptx/);
+  assert.match(text2, /it does not exist yet; its folder will be created too/);
+  assert.match(text2, /New\s*40(\.0)? KB, 5 slides/);
+  await h2.choose("Deny");
+});
+
+test("a workbook or presentation read's card shows the sheet, the cells or the slide", T, async () => {
+  const card = { tool: "read_xlsx", path: "C:\\notes\\t.xlsx", sheet: "Data", range: "A1:C9" };
+  const h = await load({ tools: ALL, check: () => ({ ok: true, text: "", summary: "", card }) });
+  await h.send("what is in it");
+  await h.done([call("c1", "read_xlsx", { path: "C:\\notes\\t.xlsx", sheet: "Data", range: "A1:C9" })]);
+  const text = h.cardText();
+  assert.match(text, /Allow the model to read this file\?/);
+  assert.match(text, /Workbook\s*C:\\notes\\t\.xlsx/);
+  assert.match(text, /Sheet\s*Data/);
+  assert.match(text, /Cells\s*A1:C9/);
+  await h.choose("Deny");
+
+  const card2 = { tool: "read_pptx", path: "C:\\notes\\d.pptx", slide: 3 };
+  const h2 = await load({ tools: ALL, check: () => ({ ok: true, text: "", summary: "", card: card2 }) });
+  await h2.send("what is on slide 3");
+  await h2.done([call("c1", "read_pptx", { path: "C:\\notes\\d.pptx", slide: 3 })]);
+  assert.match(h2.cardText(), /Presentation\s*C:\\notes\\d\.pptx/);
+  assert.match(h2.cardText(), /Slide\s*3/);
+  await h2.choose("Deny");
+});
+
 test("a write card shows the write tools' own warnings and an encoding change", T, async () => {
   const warn = "The whole file will be saved as UTF-8 (it is Windows-1252 now), because the new text needs it.";
   const card = {

@@ -47,6 +47,7 @@ const fs = require("fs");
 const fsp = fs.promises;
 const path = require("path");
 const ft = require("./filetools");
+const officeWrite = require("./officewrite");
 
 const { ToolError, fn, str, arg, boolArg, fmtSize, fmtNum, plural, ok, fail, failure, wellFormed } = ft;
 
@@ -84,6 +85,8 @@ const WRITE_TOOL_DEFS = [
     },
     ["path", "old_text", "new_text"]),
 ];
+// write_xlsx and write_pptx (officewrite.js, which uses this file's checks and writing).
+WRITE_TOOL_DEFS.push(...officeWrite.defs(fn, str));
 const WRITE_TOOL_NAMES = WRITE_TOOL_DEFS.map((t) => t.function.name);
 
 // Other names small models use for these arguments.
@@ -269,8 +272,14 @@ function outsideError(ctx) {
 function kindError(name, kind) {
   const what = { pdf: "a PDF", office: "an Office document", image: "an image", media: "a sound or video file", archive: "an archive" }[kind] ||
     "a binary file";
-  return new ToolError(name + " is " + what + ", and these tools write text files only.");
+  const tool = { xlsx: "write_xlsx", pptx: "write_pptx" }[path.extname(name).slice(1).toLowerCase()];
+  return new ToolError(name + " is " + what + ", and write_file and edit_file write text files only." +
+    (tool ? " Use " + tool + " to make it." : ""));
 }
+
+// A name that one of the Office write tools may write: kind says it is a binary kind, and exts
+// (the extensions that tool writes, without the dot) says it is theirs.
+const officeName = (name, exts) => !!exts && exts.includes(path.extname(name).slice(1).toLowerCase());
 
 const binaryError = (name) => new ToolError(name + " looks like a binary file, not text, and these tools write text files only.");
 
@@ -444,7 +453,9 @@ async function pickPath(p, ctx) {
 // without writing anything. Returns { target, name, st, folder }: the file's real path (for a
 // new file, the real path of the nearest existing folder, then the names still to make), its
 // name, the lstat of an existing file (or null), and the nearest existing folder.
-async function resolveForWrite(input, ctx) {
+// exts is for the tools that write one kind of binary file (write_xlsx: ["xlsx"]): the name must
+// end in one of them, and it then passes the check that refuses binary kinds.
+async function resolveForWrite(input, ctx, exts) {
   const p = ft.cleanPath(input);
   if (!p) throw new ToolError("A path is needed.");
   // path.resolve would drop a separator (or a "." or "..") at the end, and "notes\" would
@@ -469,7 +480,10 @@ async function resolveForWrite(input, ctx) {
   }
   const typed = names[names.length - 1];
   const kind = ft.kindOf(typed);
-  if (kind) throw kindError(typed, kind);
+  if (exts && !officeName(typed, exts)) {
+    throw new ToolError(typed + " does not end in ." + exts[0] + ". Choose a name ending in ." + exts[0] + ".");
+  }
+  if (kind && !officeName(typed, exts)) throw kindError(typed, kind);
   let state;
   try { state = await ft.walkLinks(abs, ctx); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")."); }
   if (state === "outside") throw new ToolError(ft.OUTSIDE_MSG);
@@ -500,7 +514,11 @@ async function resolveForWrite(input, ctx) {
     if (st.isDirectory()) throw new ToolError(real + " is a folder, not a file.");
     if (!st.isFile()) throw new ToolError(real + " is not a regular file.");
     const realKind = ft.kindOf(path.basename(real));
-    if (realKind) throw kindError(path.basename(real), realKind);
+    if (realKind && !officeName(path.basename(real), exts)) throw kindError(path.basename(real), realKind);
+    // An existing file that is not the kind this tool writes (a link's target, another name for it).
+    if (exts && !officeName(path.basename(real), exts)) {
+      throw new ToolError(path.basename(real) + " does not end in ." + exts[0] + ", so it is not replaced by this tool.");
+    }
     if (ft.isOnlineOnly(st)) {
       throw new ToolError(real + " is online-only in OneDrive. The user can make it available offline first (right-click > Always keep on this device).");
     }
@@ -738,6 +756,50 @@ async function backupAndReplace(target, buf, st, backupDir) {
   return saved;
 }
 
+// Writes buf as the file t names (from resolveForWrite): a new file, with the folders it needs,
+// or a replacement of the existing one after a backup. Run mode only, after the user agreed to
+// the card: it first checks that nothing changed since (opts.expect), and calls opts.onCommit
+// just before the first change to the disk. Returns { target, saved }: where the file is (its
+// real path, after the folders were made) and where the backup copy is (null for a new file).
+async function saveBytes(t, buf, ctx, opts) {
+  checkExpect(opts.expect, t.st, t.target);
+  const commit = committer(opts, t.target);
+  let target = t.target;
+  let saved = null;
+  if (t.st) {
+    await checkUnchanged(target, t.st);
+    commit();
+    saved = await backupAndReplace(target, buf, t.st, opts.backupDir);
+  } else {
+    let made = [];
+    if (t.folder.missing.length) {
+      commit();
+      made = await makeFolders(t.folder);
+      // The folders exist now: they must be the ones the checks were for.
+      try {
+        const real = await fsp.realpath(path.dirname(target));
+        await checkRealFolder(real, ctx);
+        if (!samePath(path.join(real, t.name), target)) {
+          throw new ToolError("The folder " + path.dirname(target) + " changed while it was being made, so nothing was written.");
+        }
+        await checkWritable(path.join(real, t.name), ctx);
+        target = path.join(real, t.name);
+      } catch (e) {
+        await removeFolders(made);
+        throw e instanceof ToolError ? e : new ToolError("Cannot open the folder " + path.dirname(target) + " (" + ft.codeOf(e) + "). Nothing was written.");
+      }
+    }
+    commit();
+    try {
+      await createFile(target, buf);
+    } catch (e) {
+      await removeFolders(made);
+      throw e;
+    }
+  }
+  return { target, saved };
+}
+
 // ---------- write_file ----------
 
 // An existing file's encoding and line ends, for write_file. A file up to 8 MB is read whole.
@@ -823,41 +885,7 @@ async function writeFileTool(args, ctx, opts) {
   if (warnings.length) card.warnings = warnings;
   if (opts.mode === "check") return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
 
-  checkExpect(opts.expect, t.st, t.target);
-  const commit = committer(opts, t.target);
-  let target = t.target;
-  let saved = null;
-  if (t.st) {
-    await checkUnchanged(target, t.st);
-    commit();
-    saved = await backupAndReplace(target, buf, t.st, opts.backupDir);
-  } else {
-    let made = [];
-    if (t.folder.missing.length) {
-      commit();
-      made = await makeFolders(t.folder);
-      // The folders exist now: they must be the ones the checks were for.
-      try {
-        const real = await fsp.realpath(path.dirname(target));
-        await checkRealFolder(real, ctx);
-        if (!samePath(path.join(real, t.name), target)) {
-          throw new ToolError("The folder " + path.dirname(target) + " changed while it was being made, so nothing was written.");
-        }
-        await checkWritable(path.join(real, t.name), ctx);
-        target = path.join(real, t.name);
-      } catch (e) {
-        await removeFolders(made);
-        throw e instanceof ToolError ? e : new ToolError("Cannot open the folder " + path.dirname(target) + " (" + ft.codeOf(e) + "). Nothing was written.");
-      }
-    }
-    commit();
-    try {
-      await createFile(target, buf);
-    } catch (e) {
-      await removeFolders(made);
-      throw e;
-    }
-  }
+  const { target, saved } = await saveBytes(t, buf, ctx, opts);
   const what = (t.st ? "Replaced " : "Created ") + target + " (" + fmtSize(buf.length) + ", " + plural(lineCount(content), "line") + ", " + enc.label + ").";
   const text2 = what + note + (saved ? "\nThe previous version was saved as " + saved + "." : "");
   return ok(text2, (t.st ? "Replaced " : "Created ") + path.basename(target) + " (" + fmtSize(buf.length) + ")");
@@ -1035,7 +1063,8 @@ async function runWriteTool(name, args, opts) {
     const ctx = await ft.prepareContext(o);
     await markWritable(ctx, o);
     if (!ctx.roots.some((x) => x.writable)) throw noWriteFolders();
-    if (name === "write_file") r = await writeFileTool(a, ctx, o);
+    if (officeWrite.NAMES.includes(name)) r = await officeWrite.run(name, a, ctx, o, INTERNALS);
+    else if (name === "write_file") r = await writeFileTool(a, ctx, o);
     else if (name === "edit_file") r = await editFileTool(a, ctx, o);
     else r = fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
   } catch (e) {
@@ -1046,5 +1075,8 @@ async function runWriteTool(name, args, opts) {
   if (r.expect) res.expect = r.expect;
   return res;
 }
+
+// What officewrite.js builds on: the path checks, the card's comparison state and the writing.
+const INTERNALS = { resolveForWrite, checkTarget, saveBytes, expectOf, pick, textValue, KEYS, WRITE_LIMITS };
 
 module.exports = { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES, WRITE_LIMITS, runWriteTool, encode, encodingOf, eolOf };

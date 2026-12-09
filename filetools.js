@@ -91,6 +91,11 @@ const TOOL_DEFS = [
     },
     ["path"]),
 ];
+
+// read_xlsx and read_pptx (officetools.js).
+const officeTools = require("./officetools");
+TOOL_DEFS.push(...officeTools.defs(fn, str));
+
 const TOOL_NAMES = TOOL_DEFS.map((t) => t.function.name);
 
 // Small models do not always use the parameter names they were given.
@@ -425,8 +430,11 @@ function kindMessage(kind, name) {
     case "pdf":
       return name + " is a PDF, and these tools read only text files. If it is a paper in Zotero, " +
         "its extracted text is in the .zotero-ft-cache file in the same storage folder.";
-    case "office":
+    case "office": {
+      const tool = { xlsx: "read_xlsx", xlsm: "read_xlsx", pptx: "read_pptx", pptm: "read_pptx" }[path.extname(name).slice(1).toLowerCase()];
+      if (tool) return name + " is an Office document, which read_file cannot open. Use " + tool + " to read it.";
       return name + " is an Office document, which these tools cannot open. Saved as .txt, .md or .csv, it could be read.";
+    }
     case "image":
       return name + " is an image. To show it to a vision model, attach it to a message with the Attach button.";
     default:
@@ -1010,6 +1018,7 @@ async function runToolRaw(name, args, opts) {
     if (!ctx.roots.length) {
       return fail("Error: none of the allowed folders can be opened. The user can check them in Settings.", "No folders available");
     }
+    if (officeTools.OFFICE_READ_NAMES.includes(name)) return await officeTools.runReadTool(name, a, ctx);
     switch (name) {
       case "list_directory": return await listDirectory(a, ctx);
       case "find_files": return await findFiles(a, ctx);
@@ -1037,10 +1046,11 @@ async function checkTool(name, args, opts) {
     if (given !== undefined && String(given).trim()) {
       const t = await resolveInside(given, ctx);
       card.path = t.real;
+      if (officeTools.OFFICE_READ_NAMES.includes(name)) Object.assign(card, officeTools.checkCard(name, a, t, module.exports));
       if (name === "read_file" && t.stat.isDirectory()) throw new ToolError(t.real + " is a folder. Use list_directory to see what is in it.");
       if (name === "list_directory" && !t.stat.isDirectory()) throw new ToolError(t.real + " is a file, not a folder. Use read_file to read it.");
       if (name === "find_files" && !t.stat.isDirectory()) throw new ToolError(t.real + " is not a folder.");
-    } else if (name === "read_file") {
+    } else if (name === "read_file" || officeTools.OFFICE_READ_NAMES.includes(name)) {
       throw new ToolError("A path is needed.");
     } else {
       card.folders = ctx.roots.map((x) => x.path);

@@ -30,7 +30,8 @@
   // Which setting each tool belongs to (kindOf in fileaccess-main.js says the same).
   const KIND = {
     list_directory: "read", find_files: "read", search_text: "read", read_file: "read",
-    write_file: "write", edit_file: "write",
+    read_xlsx: "read", read_pptx: "read",
+    write_file: "write", edit_file: "write", write_xlsx: "write", write_pptx: "write",
     fetch_url: "web",
     run_command: "shell",
   };
@@ -51,6 +52,9 @@
     query: ["query", "text", "search", "keyword", "pattern", "search_text", "q"],
     startLine: ["start_line", "start", "from_line", "startLine"],
     endLine: ["end_line", "end", "to_line", "endLine"],
+    sheet: ["sheet", "sheet_name", "sheetname", "worksheet", "tab", "sheet_number", "sheet_index"],
+    range: ["range", "cell_range", "cells", "area", "cell"],
+    slide: ["slide", "slide_number", "slide_no", "page"],
     url: ["url", "link", "href", "address", "uri", "website", "page"],
     start: ["start", "offset", "start_char"],
     command: ["command", "cmd", "script", "code", "powershell"],
@@ -179,7 +183,22 @@
         d = "Read " + (p || "?") + (s || e ? ", lines " + (s || "1") + "-" + (e || "...") : "");
         break;
       }
+      case "read_xlsx": {
+        const sh = pick(a, KEYS.sheet);
+        const rg = pick(a, KEYS.range);
+        d = "Read " + (p || "?") + (sh ? ", sheet " + sh : "") + (rg ? ", " + rg : "");
+        break;
+      }
+      case "read_pptx": {
+        const sl = pick(a, KEYS.slide);
+        const s = pick(a, KEYS.startLine);
+        const e = pick(a, KEYS.endLine);
+        d = "Read " + (p || "?") + (sl ? ", slide " + sl : s || e ? ", lines " + (s || "1") + "-" + (e || "...") : "");
+        break;
+      }
       case "write_file":
+      case "write_xlsx":
+      case "write_pptx":
         d = "Write " + (p || "?");
         break;
       case "edit_file":
@@ -439,10 +458,12 @@
     if (kindOn("read")) {
       lines.push("Files: list_directory, find_files, search_text and read_file read files (they never change them), only inside these folders:");
       for (const r of cfg.roots) lines.push("- " + r.path);
+      lines.push("read_xlsx and read_pptx read Excel workbooks and PowerPoint presentations.");
     }
     if (kindOn("write")) {
       lines.push("Writing: write_file and edit_file create and change text files, only inside these folders:");
       for (const r of cfg.roots) if (r.writable) lines.push("- " + r.path);
+      lines.push("write_xlsx and write_pptx make Excel and PowerPoint files from text.");
       lines.push("Read a file before you change it.");
     }
     if (kindOn("web")) lines.push("Web: fetch_url reads a public web page or text file from its address.");
@@ -708,8 +729,12 @@
       case "list_directory": return "Allow the model to list this folder?";
       case "find_files": return "Allow the model to look for files?";
       case "search_text": return "Allow the model to search your files?";
-      case "read_file": return "Allow the model to read this file?";
-      case "write_file": return c.exists ? "Allow the model to replace this file?" : "Allow the model to create this file?";
+      case "read_file":
+      case "read_xlsx":
+      case "read_pptx": return "Allow the model to read this file?";
+      case "write_file":
+      case "write_xlsx":
+      case "write_pptx": return c.exists ? "Allow the model to replace this file?" : "Allow the model to create this file?";
       case "edit_file": return "Allow the model to change this file?";
       case "fetch_url": return "Allow the model to fetch this web page?";
       case "run_command": return "Run this command on your computer?";
@@ -735,6 +760,24 @@
       case "read_file":
         rows.push(["File", c.path || ""]);
         if (c.start || c.end) rows.push(["Lines", (c.start || 1) + " to " + (c.end || "the end")]);
+        break;
+      case "read_xlsx":
+        rows.push(["Workbook", c.path || ""]);
+        if (c.sheet) rows.push(["Sheet", c.sheet]);
+        if (c.range) rows.push(["Cells", c.range]);
+        break;
+      case "read_pptx":
+        rows.push(["Presentation", c.path || ""]);
+        if (c.slide) rows.push(["Slide", String(c.slide)]);
+        else if (c.start || c.end) rows.push(["Lines", (c.start || 1) + " to " + (c.end || "the end")]);
+        break;
+      case "write_xlsx":
+      case "write_pptx":
+        rows.push([name === "write_xlsx" ? "Workbook" : "Presentation", c.path || ""]);
+        rows.push(["Now", c.exists
+          ? fmtSize(c.oldSize) + "; this copy is kept as a backup"
+          : "it does not exist yet" + (c.newFolders ? "; its folder will be created too" : "")]);
+        rows.push(["New", fmtSize(c.newSize) + (c.detail ? ", " + c.detail : "")]);
         break;
       case "write_file":
         rows.push(["File", c.path || ""]);
@@ -764,7 +807,7 @@
       box.appendChild(grid);
     }
 
-    if (name === "write_file" && typeof c.preview === "string") {
+    if ((name === "write_file" || name === "write_xlsx" || name === "write_pptx") && typeof c.preview === "string") {
       box.appendChild(el("div", "fa-cap", "The new text" + (c.previewCut ? ", first part" : "") + ":"));
       box.appendChild(el("pre", "fa-pre", visible(c.preview) +
         (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
