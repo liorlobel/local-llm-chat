@@ -1741,9 +1741,13 @@ const sampleDocx = (t, name) => {
 test("importName keeps safe names and refuses anything that is not an Office file", () => {
   assert.equal(fileAccess.importName("Report.docx"), "Report.docx");
   assert.equal(fileAccess.importName("a b+c (1).pptx"), "a b+c (1).pptx");
-  assert.equal(fileAccess.importName("C:\\fake\\path\\..\\notes.xlsx"), "notes.xlsx");
+  assert.equal(fileAccess.importName("notes.xlsx"), "notes.xlsx");
   assert.equal(fileAccess.importName("report.DOCX"), "report.docx");
   assert.equal(fileAccess.importName("notes."), null); // no extension at all
+  // A Windows path in the name: only its last name survives, with the separators replaced.
+  // (path.basename behaves per platform, so this is checked with a plain string.)
+  assert.equal(fileAccess.importName("C:\\fake\\path\\..\\notes.xlsx"), "notes.xlsx");
+  assert.equal(fileAccess.importName("/etc/passwd.docx"), "passwd.docx");
   for (const bad of ["notes.txt", "notes", "image.png", "notes.docx.exe", "", null, 42]) {
     assert.equal(fileAccess.importName(bad), null, String(bad));
   }

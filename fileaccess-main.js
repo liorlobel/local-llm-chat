@@ -788,9 +788,10 @@ const IMPORT_EXTENSIONS = new Set(["docx", "xlsx", "pptx", "docm", "xlsm", "pptm
 const attachmentsDir = () => path.join(app.getPath("userData"), "attachments");
 
 // The name the copy gets: a safe version of the file's own name, with its extension.
-// Returns null when the name is not an Office file at all.
+// Returns null when the name is not an Office file at all. Separators of either kind are
+// cut off, so a name that carries a path keeps only its last name on every platform.
 function importName(name) {
-  const base = path.basename(String(name || "")).replace(/[\x00-\x1f<>:"/\\|?*]/g, "_").slice(0, 120);
+  let base = String(name || "").replace(/^.*[\\/]/, "").replace(/[\x00-\x1f<>:"|?*]/g, "_").slice(0, 120);
   const ext = path.extname(base).slice(1).toLowerCase();
   if (!IMPORT_EXTENSIONS.has(ext)) return null;
   let stem = base.slice(0, base.length - ext.length - 1).replace(/^\.+/, "").trim();
