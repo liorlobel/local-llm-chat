@@ -29,8 +29,8 @@
 
   // Which setting each tool belongs to (kindOf in fileaccess-main.js says the same).
   const KIND = {
-    list_directory: "read", find_files: "read", search_text: "read", read_file: "read",
-    write_file: "write", edit_file: "write",
+    list_directory: "read", find_files: "read", search_text: "read", read_file: "read", read_docx: "read",
+    write_file: "write", edit_file: "write", write_docx: "write",
     fetch_url: "web",
     run_command: "shell",
   };
@@ -179,11 +179,20 @@
         d = "Read " + (p || "?") + (s || e ? ", lines " + (s || "1") + "-" + (e || "...") : "");
         break;
       }
+      case "read_docx": {
+        const s = pick(a, KEYS.startLine);
+        const e = pick(a, KEYS.endLine);
+        d = "Read " + (p || "?") + (s || e ? ", lines " + (s || "1") + "-" + (e || "...") : "");
+        break;
+      }
       case "write_file":
         d = "Write " + (p || "?");
         break;
       case "edit_file":
         d = "Edit " + (p || "?");
+        break;
+      case "write_docx":
+        d = "Write " + (p || "?");
         break;
       case "fetch_url": {
         const s = pick(a, KEYS.start);
@@ -439,11 +448,14 @@
     if (kindOn("read")) {
       lines.push("Files: list_directory, find_files, search_text and read_file read files (they never change them), only inside these folders:");
       for (const r of cfg.roots) lines.push("- " + r.path);
+      lines.push("read_docx reads the text of a .docx (Word) document the same way.");
     }
     if (kindOn("write")) {
       lines.push("Writing: write_file and edit_file create and change text files, only inside these folders:");
       for (const r of cfg.roots) if (r.writable) lines.push("- " + r.path);
       lines.push("Read a file before you change it.");
+      lines.push("write_docx creates a .docx (Word) document from text: lines become paragraphs, # headings, " +
+        "\"- \" bullets, \"1. \" numbered items; it cannot write formatting, images or tables.");
     }
     if (kindOn("web")) lines.push("Web: fetch_url reads a public web page or text file from its address.");
     if (kindOn("shell")) {
@@ -709,8 +721,10 @@
       case "find_files": return "Allow the model to look for files?";
       case "search_text": return "Allow the model to search your files?";
       case "read_file": return "Allow the model to read this file?";
+      case "read_docx": return "Allow the model to read this Word document?";
       case "write_file": return c.exists ? "Allow the model to replace this file?" : "Allow the model to create this file?";
       case "edit_file": return "Allow the model to change this file?";
+      case "write_docx": return c.exists ? "Allow the model to replace this Word document?" : "Allow the model to create this Word document?";
       case "fetch_url": return "Allow the model to fetch this web page?";
       case "run_command": return "Run this command on your computer?";
       default: return "Allow the model to do this?";
@@ -736,6 +750,10 @@
         rows.push(["File", c.path || ""]);
         if (c.start || c.end) rows.push(["Lines", (c.start || 1) + " to " + (c.end || "the end")]);
         break;
+      case "read_docx":
+        rows.push(["Document", c.path || ""]);
+        if (c.start || c.end) rows.push(["Lines", (c.start || 1) + " to " + (c.end || "the end")]);
+        break;
       case "write_file":
         rows.push(["File", c.path || ""]);
         rows.push(["Now", c.exists
@@ -748,6 +766,13 @@
         rows.push(["File", c.path || ""]);
         rows.push(["Changes", plural(Number(c.count) || 1, "place", "places") + "; the old version is kept as a backup"]);
         if (encodingChanges(c)) rows.push(["Encoding", c.oldEncoding + " now; saved as " + c.encoding]);
+        break;
+      case "write_docx":
+        rows.push(["Document", c.path || ""]);
+        rows.push(["Now", c.exists
+          ? fmtSize(c.oldSize) + "; this copy is kept as a backup"
+          : "it does not exist yet" + (c.newFolders ? "; its folder will be created too" : "")]);
+        rows.push(["New", fmtSize(c.newSize) + ", " + plural(Number(c.newLines) || 0, "paragraph", "paragraphs")]);
         break;
       case "fetch_url":
         rows.push(["Site", c.host || ""], ["Address", c.url || ""]);
@@ -766,6 +791,11 @@
 
     if (name === "write_file" && typeof c.preview === "string") {
       box.appendChild(el("div", "fa-cap", "The new text" + (c.previewCut ? ", first part" : "") + ":"));
+      box.appendChild(el("pre", "fa-pre", visible(c.preview) +
+        (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
+    }
+    if (name === "write_docx" && typeof c.preview === "string") {
+      box.appendChild(el("div", "fa-cap", "The text of the document" + (c.previewCut ? ", first part" : "") + ":"));
       box.appendChild(el("pre", "fa-pre", visible(c.preview) +
         (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
     }

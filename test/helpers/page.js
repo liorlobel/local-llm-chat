@@ -40,6 +40,9 @@ function defaultCheck(req) {
     case "read_file":
       if (!given) return fail("A path is needed.", "A path is needed.");
       return pass({ tool: req.name, path: given, folders: null, start: Number(a.start_line) || null, end: Number(a.end_line) || null }, shown);
+    case "read_docx":
+      if (!given) return fail("A path is needed.", "A path is needed.");
+      return pass({ tool: req.name, path: given, folders: null, start: Number(a.start_line) || null, end: Number(a.end_line) || null }, shown);
     case "write_file": {
       const content = String(a.content || "");
       const card = {
@@ -49,6 +52,15 @@ function defaultCheck(req) {
       };
       if (a.overwrite === true) card.oldEncoding = "UTF-8";
       return pass(card, a.overwrite === true ? now(given) : { exists: false, path: given });
+    }
+    case "write_docx": {
+      const content = String(a.content || "");
+      const paragraphs = content.split("\n").filter((l) => l.trim()).length;
+      return pass({
+        tool: "write_docx", action: a.overwrite === true ? "Replace" : "Create", path: given, exists: a.overwrite === true,
+        oldSize: a.overwrite === true ? 120 : 0, newSize: content.length, newLines: paragraphs,
+        preview: content, previewCut: 0,
+      }, a.overwrite === true ? now(given) : { exists: false, path: given });
     }
     case "edit_file":
       return pass({

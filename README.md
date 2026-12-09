@@ -174,8 +174,10 @@ list order, for reading and for writing alike; a new file goes into the first fo
 | `find_files`     | Finds files and folders by name, in all subfolders: a pattern such as `*.csv` or `src/**/*.py`, or a word |
 | `search_text`    | Gives the lines that contain a word, phrase or regular expression, with paths and line numbers |
 | `read_file`      | Gives a text file with line numbers, up to 500 lines or 16,000 characters at a time; longer files come in parts |
+| `read_docx`      | Gives the text of a Word `.docx` document with line numbers: paragraphs, headings as `#` lines, tables as tab-separated rows, and footnotes and headers when there are any; images and other objects are left out |
 | `write_file`     | Creates a text file (and any missing folders on the way), or replaces a whole file when the model says so |
 | `edit_file`      | Replaces an exact piece of text in a file, once or everywhere                     |
+| `write_docx`     | Creates a `.docx` document from text: lines become paragraphs, `#`, `##` and `###` become Heading 1–3, `- ` makes a bullet and `1. ` a numbered item. Formatting, images and tables cannot be written; the document is read back before it is saved, and an old version is backed up when one is replaced |
 
 Writing is careful with your files:
 
@@ -196,10 +198,12 @@ Writing is careful with your files:
 - Nothing is written through a link or junction at the end of a path, and a short 8.3 name
   (`PROGRA~1`) is checked as the file it opens. A path that ends in `\` or `/` is refused.
 - Text files only. A file with a NUL byte anywhere in it counts as binary and is refused
-  whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, Office
-  files, images and programs, files whose bytes do not fit their own encoding, and names
-  Windows reserves for devices (`CON`, `PRN.txt`, `COM1.log`, ...). A file that is text at
-  the start, such as a log with NUL bytes further on, can still be read, but not changed.
+  whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, images
+  and programs, files whose bytes do not fit their own encoding, and names Windows reserves for
+  devices (`CON`, `PRN.txt`, `COM1.log`, ...). Office files are the exception: `read_docx` reads
+  the text of a `.docx` and `write_docx` writes one (older formats such as `.doc` have to be
+  saved as `.docx` first). A file that is text at the start, such as a log with NUL bytes
+  further on, can still be read, but not changed.
 
 ### Web pages
 

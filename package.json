@@ -42,6 +42,7 @@
             "filetools.js",
             "filetools-worker.js",
             "writetools.js",
+            "docx.js",
             "webtools.js",
             "shelltools.js"
         ],
