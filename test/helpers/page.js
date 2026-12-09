@@ -234,7 +234,7 @@ async function load(opts = {}) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
-  for (const f of ["markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js"]) {
+  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "projects-ui.js", "compare-ui.js"]) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);

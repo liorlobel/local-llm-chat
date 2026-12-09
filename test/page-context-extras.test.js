@@ -126,3 +126,44 @@ test("the context meter counts a dropped result as the short note", T, async () 
   const small = api(h, true);
   assert.ok(JSON.stringify(small).length < JSON.stringify(big).length);
 });
+
+// ---------- editing a message keeps its images and files ----------
+
+const IMG = { url: "data:image/png;base64,AAAA", name: "a.png" };
+const FILE = { name: "r.docx", path: "C:/att/r.docx", file: true };
+const editConv = () => ({ id: 1, title: "t", createdAt: 1, messages: [m("user", "describe this", { images: [IMG], files: [FILE] }), m("assistant", "A cat.")] });
+const editFirst = async (h, text, untick) => {
+  const bar = h.doc.querySelectorAll(".msg-actions")[0];
+  bar.querySelectorAll("button").find((b) => b.textContent === "Edit").click();
+  await h.settle();
+  h.doc.querySelectorAll(".edit-box textarea")[0].value = text;
+  if (untick) h.doc.querySelectorAll(".edit-keep input")[0].checked = false;
+  h.doc.querySelectorAll(".edit-actions button").find((b) => b.textContent === "Save and resend").click();
+  await h.settle();
+};
+
+test("Save and resend keeps the message's images and files; the box can be unticked to drop them", T, async () => {
+  const h = await open(editConv());
+  assert.equal(h.doc.querySelectorAll(".msg-actions").length, 2);
+  await editFirst(h, "describe this better", false);
+  const first = JSON.parse(h.run("JSON.stringify(currentConv().messages[0])"));
+  assert.equal(first.content, "describe this better");
+  assert.deepEqual(first.images, [IMG]);
+  assert.deepEqual(first.files, [FILE]);
+  const sent = h.lastStart().messages.filter((x) => x.role === "user")[0];
+  assert.ok(Array.isArray(sent.content) && sent.content.some((p) => p.type === "image_url" && p.image_url.url === IMG.url), "the image goes with the new request");
+  assert.match(JSON.stringify(sent), /Attached file: C:\/att\/r\.docx/);
+
+  const h2 = await open(editConv());
+  await editFirst(h2, "just text", true);
+  const again = JSON.parse(h2.run("JSON.stringify(currentConv().messages[0])"));
+  assert.equal(again.images, undefined);
+  assert.equal(again.files, undefined);
+});
+
+test("a message with no images has no 'keep' box", T, async () => {
+  const h = await open({ id: 1, title: "t", createdAt: 1, messages: [m("user", "plain"), m("assistant", "ok")] });
+  h.doc.querySelectorAll(".msg-actions")[0].querySelectorAll("button").find((b) => b.textContent === "Edit").click();
+  await h.settle();
+  assert.equal(h.doc.querySelectorAll(".edit-keep").length, 0);
+});

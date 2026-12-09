@@ -1,7 +1,7 @@
 "use strict";
 // Settings > Your chats: where they are kept, Export all, Import, and the daily backups.
 // Importing (a file, or a backup) only ever adds: see dataio.js.
-/* global conversations, presets, attachments, savePresets, saveConvs, renderConvList, renderConversation, currentConv, toast, DataIO */
+/* global conversations, presets, attachments, settings, saveSettings, savePresets, saveConvs, renderConvList, renderConversation, currentConv, toast, DataIO */
 (function () {
   const card = document.getElementById("settingsCard");
   const doneRow = card && card.querySelector(".btnrow.end");
@@ -47,7 +47,12 @@
     let id = Date.now();
     const used = new Set(conversations.map((c) => String(c.id)));
     const makeId = () => { while (used.has(String(id))) id++; used.add(String(id)); return id; };
-    const m = DataIO.mergeConversations(conversations, r.conversations, makeId);
+    // Projects: the file's projects join by name, and its chats follow to the ids they have here.
+    const known = Array.isArray(settings.projects) ? settings.projects : [];
+    const pj = DataIO.mergeProjects(known, r.projects, () => "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    if (pj.added) { settings.projects = pj.list; saveSettings(); }
+    const incoming = DataIO.remapProjects(r.conversations, pj.map, pj.list.map((x) => x.id));
+    const m = DataIO.mergeConversations(conversations, incoming, makeId);
     const p = DataIO.mergePresets(presets, r.presets);
     // Newest first, as the sidebar shows them; the order of chats with no date is kept.
     const when = (c) => Number(c.createdAt) || Number(c.id) || 0;
@@ -56,14 +61,15 @@
     presets.splice(0, presets.length, ...p.list);
     if (m.added || m.copies) saveConvs();
     if (p.added) savePresets();
+    if (window.Projects) window.Projects.refresh();
     renderConvList();
     if (typeof currentConv === "function" && currentConv()) renderConversation();
     refresh();
-    say(DataIO.summarize({ added: m.added, same: m.same, copies: m.copies, presets: p.added, skipped: r.skipped }));
+    say(DataIO.summarize({ added: m.added, same: m.same, copies: m.copies, presets: p.added, projects: pj.added, skipped: r.skipped }));
   }
 
   byId("dataExport").addEventListener("click", async () => {
-    const res = await api.storage.exportAll(DataIO.buildExport(conversations, presets, "", Date.now()));
+    const res = await api.storage.exportAll(DataIO.buildExport(conversations, presets, "", Date.now(), settings.projects));
     if (res && res.saved) say("Saved " + res.path);
     else if (res && res.error) say("Could not save: " + res.error);
   });

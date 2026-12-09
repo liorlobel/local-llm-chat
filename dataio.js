@@ -13,7 +13,8 @@
   const isObj = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
 
   // The text of an export: every chat and every saved prompt preset.
-  function buildExport(conversations, presets, version, when) {
+  // `projects` (name and prompt of each project; chats name theirs by projectId) is optional.
+  function buildExport(conversations, presets, version, when, projects) {
     return JSON.stringify({
       format: FORMAT,
       version: 1,
@@ -21,6 +22,7 @@
       exportedAt: new Date(when || Date.now()).toISOString(),
       conversations: Array.isArray(conversations) ? conversations : [],
       presets: Array.isArray(presets) ? presets : [],
+      projects: Array.isArray(projects) ? projects : [],
     });
   }
 
@@ -32,10 +34,12 @@
     catch (e) { return { ok: false, error: "This is not a JSON file." }; }
     let list = null;
     let presets = [];
+    let projects = [];
     if (Array.isArray(data)) list = data;
     else if (isObj(data) && Array.isArray(data.conversations)) {
       list = data.conversations;
       if (Array.isArray(data.presets)) presets = data.presets;
+      if (Array.isArray(data.projects)) projects = data.projects;
     } else if (isObj(data) && Array.isArray(data.messages)) list = [data];
     if (!list) return { ok: false, error: "No chats were found in this file." };
     if (list.length > MAX_CHATS) return { ok: false, error: "The file holds too many chats." };
@@ -49,7 +53,9 @@
     }
     const good = presets.filter((p) => isObj(p) && typeof p.name === "string" && typeof p.text === "string");
     if (!conversations.length && !good.length) return { ok: false, error: "No chats were found in this file." };
-    return { ok: true, conversations, presets: good, skipped };
+    const goodProjects = projects.filter((p) => isObj(p) && typeof p.id === "string" && p.id && typeof p.name === "string" && p.name.trim())
+      .map((p) => ({ id: p.id, name: p.name.trim().slice(0, 60), system: typeof p.system === "string" ? p.system : "" }));
+    return { ok: true, conversations, presets: good, projects: goodProjects, skipped };
   }
 
   // A chat as text, with its id as text, so that 5 and "5" do not look like a change.
@@ -98,6 +104,38 @@
     return { list: out, added };
   }
 
+  // Adds the projects of an import: one with the name of an existing project (in any case) is
+  // that project, the others are added. `map` says which id each incoming project now has, for
+  // the chats that name it (see remapProjects). Nothing that exists is changed.
+  function mergeProjects(existing, incoming, makeId) {
+    const list = Array.isArray(existing) ? existing.slice() : [];
+    const map = {};
+    let added = 0;
+    for (const p of Array.isArray(incoming) ? incoming : []) {
+      const same = list.find((x) => x.name.toLowerCase() === p.name.toLowerCase());
+      if (same) { map[p.id] = same.id; continue; }
+      const free = !list.some((x) => x.id === p.id);
+      const id = free ? p.id : makeId();
+      list.push({ id, name: p.name, system: p.system || "" });
+      map[p.id] = id;
+      added++;
+    }
+    return { list, map, added };
+  }
+
+  // The chats of an import, with their projectId changed to the id the project has here; a chat
+  // that names a project the file does not carry is put in no project.
+  function remapProjects(conversations, map, known) {
+    return conversations.map((c) => {
+      if (!isObj(c) || typeof c.projectId !== "string") return c;
+      const to = Object.prototype.hasOwnProperty.call(map, c.projectId) ? map[c.projectId] : (known && known.includes(c.projectId) ? c.projectId : null);
+      if (to === c.projectId) return c;
+      const copy = Object.assign({}, c);
+      if (to) copy.projectId = to; else delete copy.projectId;
+      return copy;
+    });
+  }
+
   // One line for the toast after an import.
   function summarize(r) {
     const parts = [];
@@ -105,11 +143,12 @@
     if (r.copies) parts.push(r.copies + " kept as a copy (changed since)");
     if (r.same) parts.push(r.same + " already there");
     if (r.presets) parts.push(r.presets + (r.presets === 1 ? " preset" : " presets") + " added");
+    if (r.projects) parts.push(r.projects + (r.projects === 1 ? " project" : " projects") + " added");
     if (r.skipped) parts.push(r.skipped + " skipped");
     return parts.length ? parts.join(", ") : "Nothing to add.";
   }
 
-  const api = { FORMAT, buildExport, parseImport, mergeConversations, mergePresets, summarize };
+  const api = { FORMAT, buildExport, parseImport, mergeConversations, mergePresets, mergeProjects, remapProjects, summarize };
   if (typeof module === "object" && module.exports) module.exports = api;
   else window.DataIO = api;
 })();

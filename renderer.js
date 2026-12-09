@@ -153,6 +153,13 @@ function messageEl(msg, isStreaming) {
     const who = document.createElement("div");
     who.className = "who";
     who.textContent = "Assistant";
+    // COMPARE: the model's name where two answers to one prompt stand together.
+    if (msg.alt) { wrap.classList.add("alt"); who.textContent = "Assistant (" + (msg.model || "another model") + ") - to compare"; }
+    else if (msg.model) {
+      const c = currentConv();
+      const at = c ? c.messages.indexOf(msg) : -1;
+      if (at >= 0 && c.messages.slice(at + 1).some((x) => x.alt && x.role === "assistant")) who.textContent = "Assistant (" + msg.model + ")";
+    }
     const md = document.createElement("div");
     md.className = "md";
     md.innerHTML = renderMarkdown(msg.content || "");
@@ -324,6 +331,8 @@ function renderConvList() {
   let shown = 0;
   for (const conv of conversations) {
     if (!convMatches(conv, q)) continue;
+    // PROJECTS: the list shows one project at a time, except while searching.
+    if (!q && window.Projects && !window.Projects.inView(conv)) continue;
     shown++;
     const item = document.createElement("div");
     item.className = "conv-item" + (conv.id === currentId ? " active" : "");
@@ -424,6 +433,7 @@ function renderConversation() {
   scrollToEnd(true);
   updateScrollBtn();
   if (window.ContextMeter) window.ContextMeter.update();
+  if (window.Projects) window.Projects.paintChatSelect(); // PROJECTS: the top bar shows this chat's project
 }
 
 function copyText(text) {
@@ -443,7 +453,7 @@ function showCopyResult(btn, writing) {
 // FILE-ACCESS: tool results are not shown, so the last message shown may not be the last one.
 function lastShownIndex(conv) {
   let k = conv.messages.length - 1;
-  while (k > 0 && (conv.messages[k].role === "tool" || conv.messages[k].role === "summary")) k--;
+  while (k > 0 && (conv.messages[k].role === "tool" || conv.messages[k].role === "summary" || conv.messages[k].alt)) k--;
   return k;
 }
 
@@ -458,7 +468,7 @@ function attachActions(el, conv, i, m) {
     bar.appendChild(copyBtn);
   }
   // PINNED: a pinned message is still sent word for word after the chat above it is summarized.
-  if (m.content && (m.role === "user" || m.role === "assistant")) {
+  if (m.content && !m.alt && (m.role === "user" || m.role === "assistant")) {
     const pin = document.createElement("button");
     const label = () => (m.pinned ? "Unpin" : "Pin");
     pin.textContent = label();
@@ -477,11 +487,14 @@ function attachActions(el, conv, i, m) {
     eb.textContent = "Edit";
     eb.addEventListener("click", () => startEdit(el, i));
     bar.appendChild(eb);
+  } else if (m.alt) {
+    if (window.Compare) window.Compare.addAltButtons(bar, conv, i);
   } else if (i === lastShownIndex(conv)) {
     const rb = document.createElement("button");
     rb.textContent = "Regenerate";
     rb.addEventListener("click", regenerate);
     bar.appendChild(rb);
+    if (window.Compare) window.Compare.addCompareButton(bar, conv, i);
   }
   el.appendChild(bar);
 }
@@ -504,7 +517,23 @@ function startEdit(el, i) {
   const cancelBtn = document.createElement("button");
   cancelBtn.textContent = "Cancel";
   acts.append(saveBtn, cancelBtn);
-  box.append(ta, acts);
+  // KEEP-FILES: the images and Office files of this message stay with it when it is sent again,
+  // unless the box is unticked.
+  const had = conv.messages[i];
+  const keepImages = Array.isArray(had.images) ? had.images : [];
+  const keepFiles = Array.isArray(had.files) ? had.files : [];
+  let keepBox = null;
+  if (keepImages.length || keepFiles.length) {
+    const lab = document.createElement("label");
+    lab.className = "edit-keep";
+    keepBox = document.createElement("input");
+    keepBox.type = "checkbox";
+    keepBox.checked = true;
+    const what = [keepImages.length ? keepImages.length + (keepImages.length === 1 ? " image" : " images") : "",
+      keepFiles.length ? keepFiles.length + (keepFiles.length === 1 ? " file" : " files") : ""].filter(Boolean).join(" and ");
+    lab.append(keepBox, document.createTextNode(" Keep the " + what + " with this message"));
+    box.append(ta, lab, acts);
+  } else box.append(ta, acts);
   bubble.replaceWith(box);
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -513,11 +542,12 @@ function startEdit(el, i) {
     const v = ta.value.trim();
     if (!v) return;
     if (!server || !model) { toast("Connect a server first"); renderConversation(); return; }
+    const keep = keepBox && !keepBox.checked ? null : { images: keepImages, files: keepFiles };
     conv.messages.length = i;
     delete conv.usage; // CONTEXT: the server's count was of what is gone now
     if (!conv.createdAt) conv.createdAt = Date.now();
     saveConvs();
-    send(v);
+    send(v, keep);
   };
   saveBtn.addEventListener("click", save);
   cancelBtn.addEventListener("click", cancel);
@@ -535,7 +565,9 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   const out = [];
   const keepTools = !!(withTools || (opts && opts.keepToolHistory));
   // PHASE3-PRESETS: a chat's own prompt wins over the global default.
-  let sysText = conv && conv.system && conv.system.trim() ? conv.system.trim() : (settings.system || "").trim();
+  // PROJECTS: then the prompt of the chat's project, then the default one.
+  let sysText = conv && conv.system && conv.system.trim() ? conv.system.trim()
+    : (window.Projects && window.Projects.systemFor(conv)) || (settings.system || "").trim();
   // CONTEXT: the latest summary goes with the system prompt, in place of what is above it.
   const mark = conv ? lastSummary(conv.messages, upTo) : -1;
   if (mark >= 0) sysText = [sysText, SUMMARY_INTRO + "\n" + conv.messages[mark].content].filter(Boolean).join("\n\n");
@@ -555,6 +587,8 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   for (let j = mark + 1; j < upTo; j++) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
+    // COMPARE: another model's answer to the same prompt is shown in the chat, never sent.
+    if (m.alt) continue;
     // FILE-ACCESS: tool calls and their results, in the server's format (or left out).
     if (m.role === "tool" || (Array.isArray(m.toolCalls) && m.toolCalls.length)) {
       const x = window.FileAccess ? window.FileAccess.serializeMessage(conv.messages, j, upTo, keepTools, server && server.backend) : null;
@@ -630,15 +664,19 @@ async function startGeneration(conv, opts) {
   }
   // The chat's own model, unless the connected server does not offer it (another server, or
   // the model was removed): then the one shown in the picker.
-  const useModel = conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model;
+  // COMPARE: opts.compare = { upTo, model } asks another model the prompt that ends at upTo; its
+  // answer is kept next to the first one and is not part of what later requests carry.
+  const cmp = opts && opts.compare ? opts.compare : null;
+  const useModel = cmp && cmp.model ? cmp.model : conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model;
   streamMsg = { role: "assistant", content: "", model: useModel };
+  if (cmp) streamMsg.alt = true;
   conv.messages.push(streamMsg);
   streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   // FILE-ACCESS: the tools are offered when any are on (opts.noTools: not this time;
   // opts.keepToolHistory and opts.finalNote: see buildApiMessages).
   const useTools = !!(window.FileAccess && window.FileAccess.toolsOn(opts));
   const keepToolHistory = !!(opts && opts.keepToolHistory);
-  const apiMessages = buildApiMessages(conv, conv.messages.length - 1, useTools, opts);
+  const apiMessages = buildApiMessages(conv, cmp ? cmp.upTo : conv.messages.length - 1, useTools, opts);
   if (window.ContextMeter) window.ContextMeter.requestSent(streamId, apiMessages);
   updateComposer();
   renderConversation();
@@ -666,7 +704,8 @@ async function startGeneration(conv, opts) {
   }
 }
 
-async function send(textOverride) {
+// keep: images and files an edited message had (startEdit), sent again with its new text.
+async function send(textOverride, keep) {
   if (generating) return;
   const isOverride = typeof textOverride === "string";
   const text = (isOverride ? textOverride : inputEl.value).trim();
@@ -675,13 +714,14 @@ async function send(textOverride) {
   let conv = currentConv();
   if (!conv) {
     conv = { id: Date.now(), title: (text || "Image chat").slice(0, 48), messages: [], model: model, createdAt: Date.now() };
+    if (window.Projects) Object.assign(conv, window.Projects.newChatFields()); // PROJECTS: a new chat joins the project being shown
     conversations.unshift(conv);
     currentId = conv.id;
   }
   if (!conv.createdAt) conv.createdAt = Date.now();
   const pending = isOverride ? [] : takeAttachments();
-  const pendingImages = pending.filter((a) => !a.file);
-  const pendingFiles = pending.filter((a) => a.file);
+  const pendingImages = isOverride ? ((keep && keep.images) || []).slice() : pending.filter((a) => !a.file);
+  const pendingFiles = isOverride ? ((keep && keep.files) || []).slice() : pending.filter((a) => a.file);
   const msg = { role: "user", content: text };
   if (pendingImages.length) msg.images = pendingImages;
   if (pendingFiles.length) msg.files = pendingFiles;
@@ -817,6 +857,7 @@ inputEl.addEventListener("keydown", (e) => {
 // use Esc themselves (editing a message, renaming a chat, the search box) keep the key, and
 // so does a keyboard that is composing text (an IME).
 function closeOverlay() {
+  if (window.closeProjectDialog && window.closeProjectDialog()) return true;
   if (window.ContextMeter && window.ContextMeter.closePanel()) return true;
   const viewers = document.querySelectorAll(".img-overlay");
   if (viewers.length) { viewers[viewers.length - 1].remove(); return true; }

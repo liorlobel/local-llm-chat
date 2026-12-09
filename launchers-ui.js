@@ -168,6 +168,22 @@
   document.addEventListener("click", (e) => { if (!menu.contains(e.target) && e.target !== btn) closeMenu(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
+  // Switching to a launcher for another part of the page (Compare): resolves true once that model
+  // is loaded and connected, false when the user said Cancel, or the load failed.
+  let waiter = null;
+  const settle = (ok) => { if (waiter) { const w = waiter; waiter = null; w(ok); } };
+  async function switchTo(id) {
+    if (waiter) return false;
+    const r = await api.start(id);
+    if (r.already) return true;
+    if (!r.ok) { if (!r.cancelled) setNote(r.error, "bad"); refresh(); return false; }
+    return new Promise((resolve) => { waiter = resolve; });
+  }
+  async function list() {
+    await refresh();
+    return st && st.supported ? st.launchers.map((l) => ({ id: l.id, name: l.name, loaded: !!(st.running && st.running.id === l.id) })) : [];
+  }
+
   api.onState(async (e) => {
     if (busyPhase(e.phase)) {
       setNote("");
@@ -176,9 +192,9 @@
       paintButton();
       return;
     }
-    if (e.phase === "ready") { setNote(""); await resync(e.port); toast(e.message); }
+    if (e.phase === "ready") { setNote(""); await resync(e.port); toast(e.message); settle(true); }
     else if (e.phase === "unloaded") { setNote(""); await resync(e.port); toast(e.message); }
-    else if (e.phase === "failed") { setNote(e.message, "bad"); await resync(e.port); }
+    else if (e.phase === "failed") { setNote(e.message, "bad"); await resync(e.port); settle(false); }
     await refresh();
   });
 
@@ -212,5 +228,6 @@
 
   setInterval(() => { idleCheck(); }, 30000);
   window.idleCheck = idleCheck;
+  window.Launchers = { list, switchTo };
   refresh();
 })();
