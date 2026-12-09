@@ -755,6 +755,16 @@ function setServer(found) {
   if (window.ContextMeter) window.ContextMeter.serverChanged(); // asks for its window again
   updateComposer();
 }
+// The server went away (its model was unloaded from here): nothing is connected until one is loaded.
+function clearServer() {
+  server = null;
+  models = [];
+  fillModelSelect();
+  setStatus("bad", "No server");
+  updateEmptyHint();
+  if (window.ContextMeter) window.ContextMeter.serverChanged();
+  updateComposer();
+}
 $("modelSelect").addEventListener("change", () => {
   model = $("modelSelect").value;
   localStorage.setItem(LS.model, model);

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, dialog } = require("electron");
 const path = require("path");
 const fs = require("fs");
 
@@ -18,6 +18,8 @@ if (alreadyRunning) app.quit();
 const fileAccess = require("./fileaccess-main");
 // Upgrading the app from its GitHub releases (updates.js, Settings > Updates).
 const { createUpdates } = require("./updates");
+// Loading, switching and unloading models from the chat (launchers.js, launchers.json in the data folder).
+const { createLaunchers } = require("./launchers");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -501,6 +503,25 @@ ipcMain.handle("update:get", () => updates.state());
 ipcMain.handle("update:check", () => updates.check());
 ipcMain.handle("update:download", () => updates.download());
 ipcMain.handle("update:install", () => updates.install());
+
+// ---------- loading models ----------
+
+const launchers = createLaunchers({
+  userDataDir: app.getPath("userData"),
+  homeDir: app.getPath("home"),
+  getWindow: () => mainWindow,
+  dialog,
+  shell,
+  send: (state) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("launcher:state", state);
+  },
+  // A reply, or a tool the model is running, would be cut off by unloading its model.
+  isBusy: () => activeStreams.size > 0 || fileAccess.anyRunning(),
+});
+ipcMain.handle("launchers:status", () => launchers.status());
+ipcMain.handle("launchers:start", (_e, id) => launchers.start(String(id || "")));
+ipcMain.handle("launchers:stop", () => launchers.stop());
+ipcMain.handle("launchers:open-file", () => launchers.openFile());
 
 // ---------- app lifecycle ----------
 

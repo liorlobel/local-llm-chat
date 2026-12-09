@@ -22,6 +22,8 @@ dependencies.
 - Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) can be attached the same way: the file
   is copied into the app's own attachments folder and the model reads it by its path with its
   tools (read_docx, read_xlsx, read_pptx), so the folder does not have to be added in Settings
+- Load, switch and unload a local model from the top bar (the **Models** button), by running the
+  launcher scripts you list in `launchers.json` (Windows)
 - Tools (needs a model with tool calling): the model can read and write text files in folders
   you choose, fetch public web pages and run commands, each switched on separately, and asks
   before each action, showing exactly what it will do
@@ -60,6 +62,42 @@ is remembered and tried first on the next start, before the scan.
 A server is recognised by its model list: `GET /api/tags` (Ollama) or `GET /v1/models`
 (OpenAI-compatible). Chat requests go to `/api/chat` or `/v1/chat/completions`. API keys are
 not supported, so services that need one will not work.
+
+## Loading models from the app (Windows)
+
+If you start your model server with a script (for example `start-inkling.ps1`, which runs
+`llama-server`), the app can run it for you. The **Models** button in the top bar lists the
+scripts; pick one to load that model, pick another to switch (the app asks first, because only one
+model fits on the graphics card), or choose **Unload** to free the card. While a model loads the
+status line says so, and the app connects to it when it is ready. If a script refuses, for example
+because too little graphics memory is free, its own message stays in the top bar.
+
+The list is `launchers.json` in the app's data folder (**Settings > Local models > Edit
+launchers.json** opens it). With no file, the app uses `start-qwen4.ps1` and `start-inkling.ps1`
+from `%USERPROFILE%\llm` if they exist, and writes them down so you can edit them:
+
+```json
+{
+  "port": 8080,
+  "launchers": [
+    { "name": "Qwen4-35B-A3B", "script": "C:/Users/me/llm/start-qwen4.ps1", "args": ["-Files", "-Ctx", "147456"] },
+    { "name": "Inkling-2-Mini", "script": "C:/Users/me/llm/start-inkling.ps1", "args": ["-NoPrompt"] }
+  ]
+}
+```
+
+(In JSON a path takes forward slashes, or each backslash doubled.)
+
+Per entry: `name` and `script` (a `.ps1`, `.cmd`, `.bat` or `.exe`; a relative path is taken from the
+file's folder), `args` (a list, or one string), and optionally `id`, `match` (text that tells this
+model's file name from the others in the server's model list; the first word of the name by
+default) and `log` (a file name for the server's log). At the top level: `port` (8080),
+`serverProcess` (`llama-server`) and `logDir`. The scripts run hidden and keep running if the app
+closes; their output goes to `chat-start.log` and the server's own log, in a `logs` folder beside
+the script (or the app's data folder). A load or unload is refused while a reply is being written,
+and the app only ever ends a process that is called `serverProcess` and holds `port`.
+Because a script is run, a page can only ask for an entry by its id; the script and arguments come
+from the file.
 
 ## Prompts and settings
 

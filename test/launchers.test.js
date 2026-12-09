@@ -1,0 +1,287 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const http = require("http");
+const { spawnSync } = require("child_process");
+const { createLaunchers, parseConfig, splitArgs, slug, commandFor, defaultSys } = require("../launchers");
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-launch-"));
+const until = async (fn, ms = 4000) => {
+  const t0 = Date.now();
+  while (!fn()) {
+    if (Date.now() - t0 > ms) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
+// ---------- the settings file ----------
+
+test("slug is the first word of a name, in lower case", () => {
+  assert.strictEqual(slug("Qwen4-35B-A3B"), "qwen4");
+  assert.strictEqual(slug("Inkling-2-Mini"), "inkling");
+  assert.strictEqual(slug("  --  "), "--");
+});
+
+test("splitArgs splits on spaces and keeps quoted text together", () => {
+  assert.deepStrictEqual(splitArgs('-Files -Ctx 147456'), ["-Files", "-Ctx", "147456"]);
+  assert.deepStrictEqual(splitArgs('-Name "two words" x'), ["-Name", "two words", "x"]);
+  assert.deepStrictEqual(splitArgs(""), []);
+});
+
+test("parseConfig fills in the defaults and resolves relative scripts against the file's folder", () => {
+  const base = path.resolve("C:\\base");
+  const c = parseConfig(JSON.stringify({ launchers: [
+    { name: "Inkling-2-Mini", script: "start-inkling.ps1", args: ["-NoPrompt"] },
+    { name: "Qwen4-35B-A3B", script: "C:\\x\\start-qwen4.ps1", args: "-Files -Ctx 1", match: "QWEN4-", log: "C:\\evil\\q.log" },
+  ] }), base);
+  assert.strictEqual(c.error, "");
+  assert.strictEqual(c.port, 8080);
+  assert.strictEqual(c.serverProcess, "llama-server");
+  assert.deepStrictEqual(c.launchers.map((l) => l.id), ["inkling", "qwen4"]);
+  assert.strictEqual(c.launchers[0].script, path.resolve(base, "start-inkling.ps1"));
+  assert.strictEqual(c.launchers[0].match, "inkling");
+  assert.strictEqual(c.launchers[0].log, "inkling-server.log");
+  assert.deepStrictEqual(c.launchers[1].args, ["-Files", "-Ctx", "1"]);
+  assert.strictEqual(c.launchers[1].match, "qwen4-");            // lower-cased, for a case-blind comparison
+  assert.strictEqual(c.launchers[1].log, "q.log");               // only a file name: the folder is not the page's to choose
+});
+
+test("a log name is only a file name, cut at either kind of separator, and never . or ..", () => {
+  const log = (v) => parseConfig(JSON.stringify({ launchers: [{ name: "M", script: "m.ps1", log: v }] }), "C:\\base").launchers[0].log;
+  assert.strictEqual(log("C:\\evil\\q.log"), "q.log");
+  assert.strictEqual(log("../../etc/q.log"), "q.log");
+  assert.strictEqual(log(".."), "m-server.log");
+  assert.strictEqual(log("dir\\"), "m-server.log");
+  assert.strictEqual(log("  "), "m-server.log");
+});
+
+test("parseConfig keeps ids unique and names what it left out", () => {
+  const c = parseConfig(JSON.stringify({ port: 99999, launchers: [
+    { name: "Inkling A", script: "a.ps1" }, { name: "Inkling B", script: "b.ps1" }, { name: "", script: "c.ps1" }, { name: "No script" }, 5,
+  ] }), "C:\\base");
+  assert.deepStrictEqual(c.launchers.map((l) => l.id), ["inkling", "inkling-2"]);
+  assert.strictEqual(c.port, 8080);
+  assert.strictEqual(c.warnings.length, 4);
+  assert.match(c.warnings.join("|"), /port must be/);
+});
+
+test("parseConfig reports bad JSON instead of throwing", () => {
+  assert.match(parseConfig("{nope", "C:\\base").error, /not valid JSON/);
+  assert.match(parseConfig("[1]", "C:\\base").error, /must hold an object/);
+});
+
+test("commandFor: PowerShell for .ps1, cmd for .cmd, the file itself otherwise", () => {
+  const a = commandFor("C:\\x\\s.ps1", ["-A", "b c"]);
+  assert.match(a.file, /(pwsh|powershell)\.exe$/i);
+  assert.deepStrictEqual(a.args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-File"]);
+  assert.deepStrictEqual(a.args.slice(3), ["C:\\x\\s.ps1", "-A", "b c"]);
+  const b = commandFor("C:\\x\\s.cmd", ["1"]);
+  assert.deepStrictEqual(b.args, ["/d", "/c", "call", "C:\\x\\s.cmd", "1"]);
+  assert.deepStrictEqual(commandFor("C:\\x\\s.exe", ["1"]), { file: "C:\\x\\s.exe", args: ["1"] });
+});
+
+// ---------- the manager, with a fake system ----------
+
+function setup(opts = {}) {
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  const llm = path.join(home, "llm");
+  fs.mkdirSync(llm, { recursive: true });
+  if (!opts.noScripts) for (const f of ["start-qwen4.ps1", "start-inkling.ps1"]) fs.writeFileSync(path.join(llm, f), "# fake\n");
+  const events = [];
+  const answers = { confirm: opts.confirm !== false, busy: false };
+  const asked = [];
+  const s = {
+    supported: true, server: opts.server || null, spawned: [], killed: [], exitEarly: opts.exitEarly || false, loadPolls: opts.loadPolls === undefined ? 2 : opts.loadPolls,
+    now: () => Date.now(), sleep: () => new Promise((r) => setTimeout(r, 1)),
+    async listenerPid() { return s.server ? s.server.pid : 0; },
+    async imageName(pid) { return s.server && s.server.pid === pid ? s.server.image : ""; },
+    async kill(pid, tree) { s.killed.push({ pid, tree }); if (s.server && s.server.pid === pid) s.server = null; },
+    async health() { if (!s.server) return "down"; if (s.server.loading > 0) { s.server.loading--; return "loading"; } return "ready"; },
+    async models() { return s.server ? s.server.models : null; },
+    spawnLauncher(o) {
+      const h = { pid: 900 + s.spawned.length, exited: false, code: null };
+      s.spawned.push(o);
+      if (s.exitEarly) {
+        fs.writeFileSync(o.outPath, "Not started: only 1234 MiB VRAM free, this profile needs ~15550 MiB.\n  Close GPU-heavy apps.\n");
+        fs.writeFileSync(o.errPath, "");
+        h.exited = true; h.code = 1;
+      } else {
+        const model = /inkling/i.test(o.script) ? "Inkling-2-Mini-UD-Q3_K_XL.gguf" : "Qwen4-35B-A3B-UD-Q3_K_XL.gguf";
+        s.server = { pid: 5000 + s.spawned.length, image: "llama-server.exe", models: [model], loading: s.loadPolls };
+      }
+      return h;
+    },
+  };
+  const L = createLaunchers({
+    userDataDir: path.join(dir, "data"), homeDir: home, sys: s, pollMs: 1, stopWaitMs: 200,
+    getWindow: () => null, send: (e) => events.push(e), isBusy: () => answers.busy,
+    dialog: { showMessageBox: async (_w, o) => { asked.push(o); return { response: answers.confirm ? 0 : 1 }; } },
+    shell: { openPath: async () => "" },
+  });
+  return { dir, home, llm, L, s, events, answers, asked };
+}
+
+test("with no launchers.json the usual scripts are found and written down; with none there, nothing is offered", async () => {
+  const a = setup();
+  const st = await a.L.status();
+  assert.deepStrictEqual(st.launchers.map((l) => l.id), ["qwen4", "inkling"]);
+  const written = JSON.parse(fs.readFileSync(a.L.configFile, "utf8"));
+  assert.deepStrictEqual(written.launchers.map((l) => l.name), ["Qwen4-35B-A3B", "Inkling-2-Mini"]);
+  assert.deepStrictEqual(written.launchers[1].args, ["-NoPrompt"]);
+  const b = setup({ noScripts: true });
+  assert.deepStrictEqual((await b.L.status()).launchers, []);
+  assert.strictEqual(fs.existsSync(b.L.configFile), false);
+});
+
+test("status says what is loaded, by the server's own model list", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Inkling-2-Mini-UD-Q3_K_XL.gguf"], loading: 0 } });
+  const st = await a.L.status();
+  assert.strictEqual(st.running.id, "inkling");
+  assert.strictEqual(st.running.name, "Inkling-2-Mini");
+  assert.strictEqual(st.running.ours, true);
+});
+
+test("load from nothing: starting, loading, ready; the launcher gets its arguments and its log", async () => {
+  const a = setup();
+  const r = await a.L.start("inkling");
+  assert.deepStrictEqual(r, { ok: true });
+  await until(() => a.events.some((e) => e.phase === "ready"));
+  assert.deepStrictEqual(a.events.map((e) => e.phase), ["starting", "starting", "loading", "ready"]);
+  assert.strictEqual(a.asked.length, 0, "nothing was loaded, so nothing to confirm");
+  const sp = a.s.spawned[0];
+  assert.strictEqual(sp.script, path.join(a.llm, "start-inkling.ps1"));
+  assert.deepStrictEqual(sp.args, ["-NoPrompt"]);
+  assert.strictEqual(sp.env.LLAMA_ARG_LOG_FILE, path.join(a.dir, "data", "logs", "inkling-server.log"));   // no logs folder beside the script: the app's own
+  assert.strictEqual((await a.L.status()).running.id, "inkling");
+  assert.strictEqual((await a.L.status()).phase, "idle");
+});
+
+test("load while another model runs: asks, unloads the first, then starts the second", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Qwen4-35B-A3B-UD-Q3_K_XL.gguf"], loading: 0 } });
+  assert.deepStrictEqual(await a.L.start("inkling"), { ok: true });
+  assert.strictEqual(a.asked.length, 1);
+  assert.match(a.asked[0].message, /Unload Qwen4-35B-A3B and load Inkling-2-Mini/);
+  await until(() => a.events.some((e) => e.phase === "ready"));
+  assert.deepStrictEqual(a.s.killed, [{ pid: 77, tree: false }]);
+  assert.strictEqual(a.events[0].phase, "stopping");
+  assert.strictEqual((await a.L.status()).running.id, "inkling");
+});
+
+test("saying Cancel leaves the loaded model alone", async () => {
+  const a = setup({ confirm: false, server: { pid: 77, image: "llama-server.exe", models: ["Qwen4-35B-A3B-UD-Q3_K_XL.gguf"], loading: 0 } });
+  const r = await a.L.start("inkling");
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.cancelled, true);
+  assert.deepStrictEqual(a.s.killed, []);
+  assert.strictEqual(a.events.length, 0);
+});
+
+test("the model that is loaded is not loaded again", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Inkling-2-Mini-UD-Q3_K_XL.gguf"], loading: 0 } });
+  assert.deepStrictEqual(await a.L.start("inkling"), { ok: true, already: true });
+  assert.strictEqual(a.s.spawned.length, 0);
+});
+
+test("a program that is not llama-server on the port is never touched", async () => {
+  const a = setup({ server: { pid: 88, image: "chrome.exe", models: [], loading: 0 } });
+  const r = await a.L.start("inkling");
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /Port 8080 is used by chrome\.exe/);
+  assert.deepStrictEqual(a.s.killed, []);
+  assert.strictEqual((await a.L.stop()).ok, false);
+});
+
+test("nothing is loaded or unloaded while a reply is being written", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Qwen4-35B-A3B-UD-Q3_K_XL.gguf"], loading: 0 } });
+  a.answers.busy = true;
+  assert.match((await a.L.start("inkling")).error, /reply is still being written/);
+  assert.match((await a.L.stop()).error, /reply is still being written/);
+  assert.deepStrictEqual(a.s.killed, []);
+});
+
+test("an id that is not in the file, and a script that is gone, are refused with the reason", async () => {
+  const a = setup();
+  assert.match((await a.L.start("nope")).error, /not in launchers\.json/);
+  fs.unlinkSync(path.join(a.llm, "start-inkling.ps1"));
+  assert.match((await a.L.start("inkling")).error, /launcher for Inkling-2-Mini was not found/);
+});
+
+test("a launcher that refuses shows its own message", async () => {
+  const a = setup({ exitEarly: true });
+  await a.L.start("inkling");
+  await until(() => a.events.some((e) => e.phase === "failed"));
+  const f = a.events.find((e) => e.phase === "failed");
+  assert.match(f.message, /Not started: only 1234 MiB VRAM free/);
+  assert.strictEqual((await a.L.status()).phase, "idle", "and the next try is allowed");
+});
+
+test("a second load while one is under way is refused", async () => {
+  const a = setup({ loadPolls: 50 });
+  assert.strictEqual((await a.L.start("inkling")).ok, true);
+  const r = await a.L.start("qwen4");
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /already being loaded/);
+  await until(() => a.events.some((e) => e.phase === "ready"));
+});
+
+test("unload: asks, ends the server, says so", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Inkling-2-Mini-UD-Q3_K_XL.gguf"], loading: 0 } });
+  assert.deepStrictEqual(await a.L.stop(), { ok: true });
+  assert.match(a.asked[0].message, /Unload Inkling-2-Mini\?/);
+  await until(() => a.events.some((e) => e.phase === "unloaded"));
+  assert.deepStrictEqual(a.s.killed, [{ pid: 77, tree: false }]);
+  assert.strictEqual((await a.L.status()).running, null);
+});
+
+test("openFile writes a first launchers.json and opens it", async () => {
+  const a = setup({ noScripts: true });
+  const r = await a.L.openFile();
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(JSON.parse(fs.readFileSync(a.L.configFile, "utf8")).launchers.length, 1);
+});
+
+// ---------- the real thing, on Windows, with a fake server (never port 8080) ----------
+
+test("real processes: a .cmd launcher starts a server, the app sees it, unloads it", { skip: process.platform !== "win32" }, async () => {
+  const dir = tmp();
+  const port = 18200 + Math.floor(Math.random() * 500);
+  const server = path.join(dir, "fake-server.js");
+  fs.writeFileSync(server, `const t0 = Date.now();
+require("http").createServer((q, r) => {
+  const ok = Date.now() - t0 > 1500;
+  if (q.url === "/health") { r.writeHead(ok ? 200 : 503); r.end("{}"); }
+  else if (q.url === "/v1/models") { r.writeHead(200, { "content-type": "application/json" }); r.end(JSON.stringify({ data: [{ id: "Inkling-2-Mini-test.gguf" }] })); }
+  else { r.writeHead(404); r.end(); }
+}).listen(${port}, "127.0.0.1");
+`);
+  const script = path.join(dir, "start fake model.cmd");               // a space in the path, as on a real machine
+  fs.writeFileSync(script, `@echo off\r\necho started with %* \r\n"${process.execPath}" "${server}"\r\n`);
+  fs.writeFileSync(path.join(dir, "launchers.json"), JSON.stringify({ port, serverProcess: "node", logDir: path.join(dir, "logs"),
+    launchers: [{ name: "Inkling-2-Mini", script, args: ["-NoPrompt"] }] }));
+  const events = [];
+  const L = createLaunchers({
+    userDataDir: dir, homeDir: dir, configFile: path.join(dir, "launchers.json"), getWindow: () => null, send: (e) => events.push(e),
+    isBusy: () => false, dialog: { showMessageBox: async () => ({ response: 0 }) }, shell: { openPath: async () => "" }, pollMs: 200,
+  });
+  try {
+    assert.strictEqual((await L.status()).running, null);
+    assert.deepStrictEqual(await L.start("inkling"), { ok: true });
+    await until(() => events.some((e) => e.phase === "ready" || e.phase === "failed"), 30000);
+    assert.strictEqual(events[events.length - 1].phase, "ready", JSON.stringify(events));
+    const st = await L.status();
+    assert.strictEqual(st.running.id, "inkling");
+    assert.strictEqual(st.running.ours, true);
+    assert.match(fs.readFileSync(path.join(dir, "logs", "chat-start.log"), "utf8"), /started with -NoPrompt/);
+    assert.deepStrictEqual(await L.stop(), { ok: true });
+    await until(() => events.some((e) => e.phase === "unloaded"), 30000);
+    assert.strictEqual(await defaultSys.listenerPid(port), 0, "the port is free again");
+  } finally {
+    const pid = await defaultSys.listenerPid(port);
+    if (pid) spawnSync("taskkill.exe", ["/PID", String(pid), "/F", "/T"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
