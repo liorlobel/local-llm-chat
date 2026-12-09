@@ -108,6 +108,19 @@ test("describeCall", () => {
   assert.equal(fa.describeCall("rm_rf", { path: "/" }), "rm_rf");
 });
 
+test("describeCall: Excel and PowerPoint files", () => {
+  assert.equal(fa.describeCall("read_xlsx", { path: "a.xlsx" }), "Read a.xlsx");
+  assert.equal(fa.describeCall("read_xlsx", { file_path: "a.xlsx", sheet_name: "Data", cell_range: "A1:C9" }), "Read a.xlsx, sheet Data, A1:C9");
+  assert.equal(fa.describeCall("read_pptx", { path: "a.pptx", slide_number: 3 }), "Read a.pptx, slide 3");
+  assert.equal(fa.describeCall("read_pptx", { path: "a.pptx", start_line: 20 }), "Read a.pptx, lines 20-...");
+  assert.equal(fa.describeCall("write_xlsx", { path: "C:\\data\\t.xlsx", content: "a,b" }), "Write C:\\data\\t.xlsx");
+  assert.equal(fa.describeCall("write_pptx", { filename: "d.pptx" }), "Write d.pptx");
+  assert.equal(fa.kindOf("read_xlsx"), "read");
+  assert.equal(fa.kindOf("read_pptx"), "read");
+  assert.equal(fa.kindOf("write_xlsx"), "write");
+  assert.equal(fa.kindOf("write_pptx"), "write");
+});
+
 test("isLoopbackUrl", () => {
   for (const u of ["http://127.0.0.1:8080", "http://localhost:11434", "http://LOCALHOST", "http://[::1]:8080", "http://127.1.2.3", "http://app.localhost:3000"]) {
     assert.ok(fa.isLoopbackUrl(u), u);

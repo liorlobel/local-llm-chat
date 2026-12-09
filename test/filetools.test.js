@@ -399,8 +399,8 @@ test("runTool never throws: bad names, bad arguments and missing folders come ba
 
 // ---------- helpers ----------
 
-test("the five tools are described in the OpenAI function format", () => {
-  assert.deepEqual(ft.TOOL_NAMES, ["list_directory", "find_files", "search_text", "read_file", "read_docx"]);
+test("the read tools are described in the OpenAI function format", () => {
+  assert.deepEqual(ft.TOOL_NAMES, ["list_directory", "find_files", "search_text", "read_file", "read_docx", "read_xlsx", "read_pptx"]);
   for (const t of ft.TOOL_DEFS) {
     assert.equal(t.type, "function");
     assert.equal(t.function.parameters.type, "object");

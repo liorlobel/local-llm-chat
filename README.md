@@ -177,6 +177,10 @@ list order, for reading and for writing alike; a new file goes into the first fo
 | `read_docx`      | Gives the text of a Word `.docx` document with line numbers: paragraphs, headings as `#` lines, tables as tab-separated rows, and footnotes and headers when there are any; images and other objects are left out |
 | `write_file`     | Creates a text file (and any missing folders on the way), or replaces a whole file when the model says so |
 | `edit_file`      | Replaces an exact piece of text in a file, once or everywhere                     |
+| `read_xlsx`      | Gives an Excel workbook (`.xlsx`) as text: its sheets, one tab-separated row per line, with row numbers; a sheet or a range of cells can be asked for |
+| `read_pptx`      | Gives a PowerPoint presentation (`.pptx`) as text: every slide's title, bullets, tables and speaker notes, with line numbers |
+| `write_xlsx`     | Makes an Excel workbook from text (rows as CSV or tab-separated, sheets under `## Name` lines), or replaces one when the model says so |
+| `write_pptx`     | Makes a PowerPoint presentation from text (`## Title` per slide, bullets, tables, notes), or replaces one when the model says so |
 | `write_docx`     | Creates a `.docx` document from text: lines become paragraphs, `#`, `##` and `###` become Heading 1–3, `- ` makes a bullet and `1. ` a numbered item. Formatting, images and tables cannot be written; the document is read back before it is saved, and an old version is backed up when one is replaced |
 
 Writing is careful with your files:
@@ -200,10 +204,41 @@ Writing is careful with your files:
 - Text files only. A file with a NUL byte anywhere in it counts as binary and is refused
   whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, images
   and programs, files whose bytes do not fit their own encoding, and names Windows reserves for
-  devices (`CON`, `PRN.txt`, `COM1.log`, ...). Office files are the exception: `read_docx` reads
-  the text of a `.docx` and `write_docx` writes one (older formats such as `.doc` have to be
-  saved as `.docx` first). A file that is text at the start, such as a log with NUL bytes
-  further on, can still be read, but not changed.
+  devices (`CON`, `PRN.txt`, `COM1.log`, ...). Office files are the exception, through their own
+  tools: `read_docx` and `write_docx` for Word `.docx` files, and `read_xlsx`, `read_pptx`,
+  `write_xlsx` and `write_pptx` for Excel and PowerPoint (older formats such as `.doc`, `.xls` and
+  `.ppt` have to be saved in the newer format first). A file that is text at the start, such as a
+  log with NUL bytes further on, can still be read, but not changed.
+
+#### Excel and PowerPoint files
+
+`read_xlsx`, `read_pptx`, `write_xlsx` and `write_pptx` work on `.xlsx` and `.pptx` files (the
+Office 2007 and newer formats) without Office installed. They follow the same rules as the
+other file tools: only the folders you chose, an approval card for each call, writing only in
+folders marked **Can write**, a backup before a file is replaced, and a write that is checked
+again just before it happens.
+
+- **Reading** gives text, not the file's look. A workbook comes as its sheets, one line per row
+  (tab-separated, starting with the row number); dates are shown as dates and a formula as its
+  last saved result (the model can ask for the formulas too). A long sheet comes in parts, and
+  the reply says which range to ask for next. A presentation comes as its slides in order:
+  title, bullets, tables and speaker notes; pictures and charts show only as `[Picture]` and
+  `[Chart]`. Hidden sheets and slides are listed and marked. Password-protected files and the
+  older `.xls` and `.ppt` formats are refused with a message saying how to save them as
+  `.xlsx` or `.pptx`.
+- **Writing makes a new file from text.** It does not edit the file in place: replacing an
+  existing workbook or presentation (the model has to say so) builds a new one from the text,
+  so formatting, charts, pictures, macros and the saved results of formulas in the old file are
+  lost. The card says so, and the old file is kept in the `backups` folder. Formulas written by
+  the model are calculated when the file is opened in Excel. A formula that could reach outside
+  the workbook (a web address, an external file, a program) is refused.
+- Everything is checked before it is saved: the new file is read back with the same reader the
+  read tools use, and a file that cannot be read back is not written. Files made by these tools
+  open in Excel and PowerPoint without a repair prompt (checked against the real programs while
+  they were written); the code that reads and writes them is plain Node, with no libraries.
+- Limits: a file over 200 MB is not read; a presentation of up to 500 slides and a workbook of
+  up to 100 sheets and 1,000,000 cells are written; too much text for one slide is refused
+  (the model is asked to split it).
 
 ### Web pages
 
@@ -357,6 +392,8 @@ of bug that syntax checks and unit tests cannot see.
 | `fileaccess-main.js` | Tools in the main process: settings, folder picker, checks and runs, worker, backups |
 | `filetools.js`, `filetools-worker.js` | The file-reading tools and their folder checks; the worker that runs a file or web tool |
 | `writetools.js` | `write_file` and `edit_file`: writable folders, backups, encodings, the stale-card check |
+| `officetools.js`, `officewrite.js` | `read_xlsx` and `read_pptx`; `write_xlsx` and `write_pptx` (they use the write checks of `writetools.js`) |
+| `xlsx.js`, `pptx.js` | Reading and writing Excel and PowerPoint files as text; `zip.js` and `xml.js` are their ZIP and XML code |
 | `webtools.js` | `fetch_url`: public addresses only, redirects, HTML to text |
 | `shelltools.js` | `run_command`: the shell, time limits, stopping the process tree, output limits |
 | `fileaccess.js`, `fileaccess.css` | Tools in the page: approval cards, tool steps, the Tools section in Settings |
