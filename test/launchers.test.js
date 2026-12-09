@@ -49,6 +49,15 @@ test("parseConfig fills in the defaults and resolves relative scripts against th
   assert.strictEqual(c.launchers[1].log, "q.log");               // only a file name: the folder is not the page's to choose
 });
 
+test("a log name is only a file name, cut at either kind of separator, and never . or ..", () => {
+  const log = (v) => parseConfig(JSON.stringify({ launchers: [{ name: "M", script: "m.ps1", log: v }] }), "C:\\base").launchers[0].log;
+  assert.strictEqual(log("C:\\evil\\q.log"), "q.log");
+  assert.strictEqual(log("../../etc/q.log"), "q.log");
+  assert.strictEqual(log(".."), "m-server.log");
+  assert.strictEqual(log("dir\\"), "m-server.log");
+  assert.strictEqual(log("  "), "m-server.log");
+});
+
 test("parseConfig keeps ids unique and names what it left out", () => {
   const c = parseConfig(JSON.stringify({ port: 99999, launchers: [
     { name: "Inkling A", script: "a.ps1" }, { name: "Inkling B", script: "b.ps1" }, { name: "", script: "c.ps1" }, { name: "No script" }, 5,

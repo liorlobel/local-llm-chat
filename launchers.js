@@ -76,12 +76,14 @@ function parseConfig(text, baseDir) {
     let args = [];
     if (Array.isArray(e.args)) args = e.args.map(String);
     else if (typeof e.args === "string") args = splitArgs(e.args);
+    // Only a file name: the folder is the app's to choose. Cut at either separator, whatever system parses it.
+    const logName = typeof e.log === "string" ? e.log.trim().split(/[\\/]/).pop() : "";
     cfg.launchers.push({
       id, name,
       script: path.isAbsolute(script) ? script : path.resolve(baseDir, script),
       args,
       match: (typeof e.match === "string" && e.match.trim() ? e.match.trim() : slug(name)).toLowerCase(),
-      log: typeof e.log === "string" && e.log.trim() ? path.basename(e.log.trim()) : slug(name) + "-server.log",
+      log: logName && logName !== "." && logName !== ".." ? logName : slug(name) + "-server.log",
     });
   });
   return cfg;
