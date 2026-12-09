@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("api", {
   detect: (preferredUrl) => ipcRenderer.invoke("app:detect", preferredUrl || ""),
@@ -26,6 +26,10 @@ contextBridge.exposeInMainWorld("api", {
   // attachments folder and answers with its path, which the model then reads with read_docx
   // (and the xlsx/pptx readers when they arrive).
   importFile: (req) => ipcRenderer.invoke("tools:import-file", req),
+  // The full path of a dropped or pasted file. File.path is gone from Electron's File, so
+  // this is how the page learns where a file came from; it returns "" for a file with no
+  // path (some pasted items), which the import refuses with a clear error.
+  pathForFile: (file) => webUtils.getPathForFile(file),
   onNotice: (cb) => ipcRenderer.on("chat-notice", (_e, d) => cb(d)),
   // Upgrading the app (updates.js): its state, and check, download, restart.
   getUpdate: () => ipcRenderer.invoke("update:get"),

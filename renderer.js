@@ -1249,7 +1249,13 @@ const OFFICE_MAX_BYTES = 200 * 1024 * 1024;
 async function importOfficeFile(f) {
   if (f.size > OFFICE_MAX_BYTES) throw new Error((f.name || "file") + " is over 200 MB");
   const name = f.name || "attachment";
-  const res = window.api && window.api.importFile ? await window.api.importFile({ path: f.path || "", name }) : null;
+  // File.path is gone from Electron's File: the full path comes from webUtils through the
+  // preload. A file with no path at all (some pasted items) cannot be copied.
+  let path = "";
+  try { path = (window.api && window.api.pathForFile) ? String(window.api.pathForFile(f) || "") : ""; } catch (e) { path = ""; }
+  if (!path && f.path) path = String(f.path); // older Electron, where File.path still exists
+  if (!path) throw new Error("The path of " + name + " is not known; save it to a folder first, then attach it");
+  const res = window.api && window.api.importFile ? await window.api.importFile({ path, name }) : null;
   if (!res || !res.ok) throw new Error((res && res.text) || "The file could not be attached");
   return { file: res.path, name: res.name || name, size: f.size };
 }
