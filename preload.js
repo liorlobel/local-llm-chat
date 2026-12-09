@@ -37,4 +37,14 @@ contextBridge.exposeInMainWorld("api", {
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
   installUpdate: () => ipcRenderer.invoke("update:install"),
   onUpdate: (cb) => ipcRenderer.on("update:state", (_e, d) => cb(d)),
+  // Loading models from the chat (launchers.js): what is loaded and what can be, and the
+  // progress of a load or unload. Only a launcher's id goes to the main process; the script
+  // it runs comes from launchers.json.
+  launchers: {
+    status: () => ipcRenderer.invoke("launchers:status"),
+    start: (id) => ipcRenderer.invoke("launchers:start", id),
+    stop: () => ipcRenderer.invoke("launchers:stop"),
+    openFile: () => ipcRenderer.invoke("launchers:open-file"),
+    onState: (cb) => ipcRenderer.on("launcher:state", (_e, d) => cb(d)),
+  },
 });
