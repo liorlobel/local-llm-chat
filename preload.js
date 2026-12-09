@@ -3,12 +3,12 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("api", {
   detect: (preferredUrl) => ipcRenderer.invoke("app:detect", preferredUrl || ""),
   probe: (url) => ipcRenderer.invoke("app:probe", url || ""),
+  // CONTEXT: the window, in tokens, the server gives a model (0 when it does not say).
+  contextWindow: (q) => ipcRenderer.invoke("app:context", q),
   startChat: (payload) => ipcRenderer.invoke("chat:start", payload),
   stopChat: (id) => ipcRenderer.invoke("chat:stop", id),
   onToken: (cb) => ipcRenderer.on("chat-token", (_e, d) => cb(d)),
   onDone: (cb) => ipcRenderer.on("chat-done", (_e, d) => cb(d)),
-  // AUTO-COMPRESS: the older part of a long chat was replaced by a summary.
-  onCompressed: (cb) => ipcRenderer.on("chat-compressed", (_e, d) => cb(d)),
   onError: (cb) => ipcRenderer.on("chat-error", (_e, d) => cb(d)),
   exportChat: (payload) => ipcRenderer.invoke("export:chat", payload),
   onUI: (cb) => ipcRenderer.on("ui:event", (e, d) => cb(d)),

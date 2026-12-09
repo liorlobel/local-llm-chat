@@ -268,7 +268,7 @@ test("a reply stopped while it streams its tool calls hands none to the page", a
   const r = await turn(url, "openai", {
     stopAfter: async () => { await waitFor(() => server.bodies.length > 0); await sleep(200); },
   });
-  assert.deepEqual(r.done, [{ id: r.id }]);
+  assert.deepEqual(r.done, [{ id: r.id, incomplete: "stopped" }]); // no toolCalls
   assert.deepEqual(r.errors, []);
 });
 

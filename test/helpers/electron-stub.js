@@ -162,17 +162,14 @@ function loadMain(opts) {
   Module._load = function (request, ...rest) {
     return request === "electron" ? electron : realLoad.call(this, request, ...rest);
   };
-  let mainExports = null;
   try {
-    mainExports = require(path.join(__dirname, "..", "..", "main.js"));
+    require(path.join(__dirname, "..", "..", "main.js"));
   } finally {
     Module._load = realLoad;
   }
 
   return {
     sent,
-    // What main.js exports for the tests (AUTO-COMPRESS: historyTokens, compressionSplit).
-    compress: mainExports || {},
     paths,
     saveDialog,
     openDialog,

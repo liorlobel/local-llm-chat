@@ -1,6 +1,6 @@
 {
     "name": "local-llm-chat",
-    "version": "1.2.3",
+    "version": "1.2.4",
     "main": "main.js",
     "scripts": {
         "start": "electron .",
@@ -36,6 +36,7 @@
             "updates.js",
             "updates-ui.js",
             "fileaccess.js",
+            "contextmeter.js",
             "fileaccess.css",
             "fileaccess-main.js",
             "filetools.js",
