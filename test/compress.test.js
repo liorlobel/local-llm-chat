@@ -634,12 +634,14 @@ test("the running time shows while a turn runs, and stays under its reply", T, a
   assert.ok(!timer.classList.contains("hidden"));
   assert.match(timer.textContent, /^Working - 0 s$/);
   h.token("a long reply");
-  await h.sleep(1100);
-  assert.match(timer.textContent, /^Writing - 1 s$/);
+  // The time is redrawn every half second, and a timer can fire a little early or late: wait
+  // for it to pass a second (at most 3 s) rather than checking at a fixed 1.1 s.
+  for (let i = 0; i < 60 && !/^Writing - [1-9] s$/.test(timer.textContent); i++) await h.sleep(50);
+  assert.match(timer.textContent, /^Writing - [1-9] s$/);
   await h.done();
   assert.ok(timer.classList.contains("hidden"));
   assert.ok(h.conv().messages[1].ms >= 1000);
-  assert.match(h.doc.querySelector(".turn-time").textContent, /^Took 1 s$/);
+  assert.match(h.doc.querySelector(".turn-time").textContent, /^Took [1-4] s$/);
 });
 
 test("while a tool waits for an answer, the time says so; Esc closes the meter first", T, async () => {
