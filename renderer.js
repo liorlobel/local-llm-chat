@@ -1212,7 +1212,12 @@ async function addFiles(fileList) {
   const ok = [];
   for (const f of files) {
     if (!f || !f.type || f.type.indexOf("image/") !== 0 || f.type === "image/svg+xml") {
-      toast("Only image files can be attached");
+      // A .docx is not an attachment: the model reads it by its path with read_docx.
+      if (f && /\.docx$/i.test(f.name || "")) {
+        toast("Word documents are not attached: tell the model the file's path and it reads it with read_docx (add the folder in Settings > Files first)");
+      } else {
+        toast("Only image files can be attached");
+      }
       continue;
     }
     if (f.size > 20 * 1024 * 1024) { toast((f.name || "image") + " is over 20 MB"); continue; }
