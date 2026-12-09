@@ -492,3 +492,13 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .fa-drop { margin-left: 8px; border: 1px solid var(--border); background: none; color: var(--text-muted); border-radius: 6px; font-size: 11px; padding: 1px 7px; cursor: pointer; }
 .fa-drop:hover { color: var(--text); border-color: var(--accent); }
 .fa-out.fa-dropped pre { opacity: 0.45; text-decoration: line-through; }
+
+/* Reasoning, speed, model settings */
+.reasoning { margin: 4px 0 8px; border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; color: var(--text-muted); font-size: 13px; }
+.reasoning > summary { cursor: pointer; user-select: none; }
+.reasoning-text { white-space: pre-wrap; margin-top: 6px; max-height: 320px; overflow: auto; }
+.speed-meter { opacity: 0.8; }
+.speed-warn { margin-top: 4px; padding: 6px 10px; border-radius: 8px; border: 1px solid #b7791f; background: rgba(183, 121, 31, 0.12); font-size: 12.5px; }
+.smp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 6px 0; }
+.smp-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.smp-hint { color: var(--text-muted); font-size: 11.5px; }

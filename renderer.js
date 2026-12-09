@@ -156,7 +156,10 @@ function messageEl(msg, isStreaming) {
     const md = document.createElement("div");
     md.className = "md";
     md.innerHTML = renderMarkdown(msg.content || "");
-    wrap.append(who, md);
+    wrap.append(who);
+    // REASONING: what a thinking model worked out before answering, folded away once it answers.
+    if (msg.reasoning) wrap.appendChild(reasoningEl(msg, !!isStreaming && !msg.content));
+    wrap.append(md);
     if (msg.error) {
       const err = document.createElement("div");
       err.className = "errbox";
@@ -174,6 +177,22 @@ function messageEl(msg, isStreaming) {
       meter.title = "Prefill: the prompt the server processed before answering (" + p.toLocaleString("en-US") +
         " tokens).\nDecoding: what the model wrote (" + c.toLocaleString("en-US") + " tokens).";
       wrap.appendChild(meter);
+    }
+    // SPEED: how fast the server prefilled and decoded this reply, and a warning when decoding
+    // fell far below what the chat's earlier replies had (speed.js).
+    if (msg.speed && window.Speed && window.Speed.describe(msg.speed)) {
+      const sp = document.createElement("div");
+      sp.className = "token-meter speed-meter";
+      sp.textContent = window.Speed.describe(msg.speed);
+      wrap.appendChild(sp);
+      const conv = currentConv();
+      const slow = conv ? window.Speed.slowdown(conv.messages, msg) : null;
+      if (slow) {
+        const warn = document.createElement("div");
+        warn.className = "speed-warn";
+        warn.textContent = slow.text;
+        wrap.appendChild(warn);
+      }
     }
     // FILE-ACCESS: the tools this reply called, with their results.
     if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) {
@@ -236,6 +255,21 @@ function updateEmptyHint() {
   else hint.textContent = "Connected to " + server.baseUrl + ". Type a message below to start.";
 }
 
+// REASONING: the "Thinking" block of a reply. open: shown unfolded (while the model is still
+// thinking and has not started to answer).
+function reasoningEl(msg, open) {
+  const det = document.createElement("details");
+  det.className = "reasoning";
+  det.open = !!open;
+  const sum = document.createElement("summary");
+  sum.textContent = "Thinking";
+  const body = document.createElement("div");
+  body.className = "reasoning-text";
+  body.textContent = msg.reasoning || "";
+  det.append(sum, body);
+  return det;
+}
+
 function scheduleStreamRender() {
   if (renderQueued) return;
   renderQueued = true;
@@ -247,6 +281,13 @@ function scheduleStreamRender() {
     const md = el && el.querySelector(".md");
     if (!md) return;
     const near = isNearBottom();
+    if (streamMsg.reasoning) {
+      let det = el.querySelector(".reasoning");
+      if (!det) { det = reasoningEl(streamMsg, !streamMsg.content); md.parentNode.insertBefore(det, md); }
+      det.querySelector(".reasoning-text").textContent = streamMsg.reasoning;
+      // The answer has begun: fold the thinking away, once.
+      if (streamMsg.content && det.open && !det.classList.contains("folded")) { det.open = false; det.classList.add("folded"); }
+    }
     md.innerHTML = renderMarkdown(streamMsg.content);
     if (near) scrollToEnd(true);
   });
@@ -587,7 +628,10 @@ async function startGeneration(conv, opts) {
     renderConversation();
     if (!(await compressing)) { finishStream(); return; }
   }
-  streamMsg = { role: "assistant", content: "" };
+  // The chat's own model, unless the connected server does not offer it (another server, or
+  // the model was removed): then the one shown in the picker.
+  const useModel = conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model;
+  streamMsg = { role: "assistant", content: "", model: useModel };
   conv.messages.push(streamMsg);
   streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   // FILE-ACCESS: the tools are offered when any are on (opts.noTools: not this time;
@@ -604,11 +648,13 @@ async function startGeneration(conv, opts) {
       id: streamId,
       baseUrl: server.baseUrl,
       backend: server.backend,
-      // The chat's own model, unless the connected server does not offer it (another
-      // server, or the model was removed): then the one shown in the picker.
-      model: conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model,
+      model: useModel,
       messages: apiMessages,
       temperature: Number(settings.temperature),
+      // SAMPLING: this model's own top-p, top-k, min-p, presence penalty and thinking choice
+      // (nothing is sent for a setting left empty).
+      sampling: window.Sampling ? window.Sampling.forModel(useModel).sampling : undefined,
+      thinking: window.Sampling ? window.Sampling.forModel(useModel).thinking : undefined,
       // PHASE3-CTX: 0 means "use the server's default context window".
       contextLength: Number(settings.contextLength) || 0,
       useTools,
@@ -668,7 +714,7 @@ function finishStream() {
   const ms = window.ContextMeter ? window.ContextMeter.turnMs() : 0;
   generating = false;
   const conv = currentConv();
-  if (conv && streamMsg && !streamMsg.content && !streamMsg.error) {
+  if (conv && streamMsg && !streamMsg.content && !streamMsg.error && !streamMsg.reasoning) {
     conv.messages = conv.messages.filter((m) => m !== streamMsg);
   }
   // CONTEXT: the running time goes under the turn's last reply.
@@ -690,7 +736,8 @@ const summaryEvent = (type, d) => !!(window.ContextMeter && window.ContextMeter.
 window.api.onToken((d) => {
   if (summaryEvent("token", d)) return;
   if (!generating || d.id !== streamId || !streamMsg) return;
-  streamMsg.content += d.text;
+  if (d.kind === "reasoning") streamMsg.reasoning = (streamMsg.reasoning || "") + d.text;
+  else streamMsg.content += d.text;
   scheduleStreamRender();
 });
 window.api.onError((d) => {
@@ -730,6 +777,10 @@ window.api.onDone((d) => {
   // TOKENS: the server's counts for this reply (undefined when it did not say).
   if (d.usage && streamMsg) {
     streamMsg.tokens = { prompt: Number(d.usage.prompt) || 0, completion: Number(d.usage.completion) || 0 };
+  }
+  // SPEED: the server's figures for this reply, with the model that made it.
+  if (d.speed && streamMsg && typeof d.speed === "object") {
+    streamMsg.speed = Object.assign({}, d.speed, { model: streamMsg.model || model });
   }
   // FILE-ACCESS: a reply that calls tools does not end the turn, unless the user pressed Stop
   // on it: the reply can end in the main process before Stop gets there, and then its calls
@@ -849,6 +900,7 @@ function openSettings() {
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
   if (window.refreshData) window.refreshData();       // Settings > Your chats (data-ui.js)
+  if (window.refreshSampling) window.refreshSampling(); // Settings > this model's sampling (sampling-ui.js)
 }
 // The dialog's fields are stored when it closes, and before "Restart and update" in it.
 function storeSettings() {

@@ -288,7 +288,8 @@
   // renderer.js hands every stream event here first; true when it belongs to the summary.
   function streamEvent(type, d) {
     if (!job || !d || d.id !== job.id) return false;
-    if (type === "token") job.text += d.text;
+    // A thinking model's reasoning (kind "reasoning") is not part of the summary.
+    if (type === "token") { if (d.kind !== "reasoning") job.text += d.text; }
     else if (type === "error") finishJob(job, { error: d.error });
     else finishJob(job, { text: job.text.trim(), incomplete: d.incomplete });
     return true;
