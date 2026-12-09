@@ -1,7 +1,7 @@
 "use strict";
 // Runs one tool in a worker thread, so that the main process can stop it with
 // worker.terminate() when it runs too long or the user presses Stop (fileaccess-main.js):
-// the read tools (filetools.js), the write tools (writetools.js) and fetch_url (webtools.js).
+// the read tools (filetools.js), the write tools (writetools.js) fetch_url (webtools.js) and the Zotero library tools (librarytools.js).
 // workerData.opts.mode is "check" for the approval card's look ahead, or "run".
 //
 // The worker posts one message, the result, with one exception: a write tool that is about
@@ -21,6 +21,7 @@ async function run({ name, args, opts }) {
     return require("./writetools").runWriteTool(name, args, Object.assign({}, o, { onCommit }));
   }
   // Only the time limit is passed on: allowPrivate and lookup exist for the tests alone.
+  if (require("./librarytools").LIBRARY_TOOL_NAMES.includes(name)) return require("./librarytools").runLibraryTool(name, args, { dir: o.libraryDir });
   if (name === "fetch_url") return require("./webtools").fetchUrl(args, { timeoutMs: o.timeoutMs });
   const ft = require("./filetools");
   return o.mode === "check" ? ft.checkTool(name, args, o) : ft.runTool(name, args, o);

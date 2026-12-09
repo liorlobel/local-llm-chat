@@ -19,3 +19,6 @@
 .lm-text { padding: 6px 10px; font-size: 12px; color: var(--text-muted); }
 .lm-text.bad { color: var(--danger); }
 .lm-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+
+.idle-row { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 6px 0; }
+.idle-row input { width: 64px; }

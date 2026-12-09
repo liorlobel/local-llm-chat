@@ -479,3 +479,60 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .summary-head button:hover { color: var(--text); border-color: var(--accent); }
 .summary-body { margin-top: 8px; padding: 6px 12px; border-left: 3px solid var(--border); color: var(--text-muted); font-size: 13px; line-height: 1.55; overflow-wrap: break-word; }
 .turn-time { margin-top: 4px; font-size: 11px; color: var(--text-muted); }
+
+/* Settings > Your chats (data-ui.js) */
+.data-list { margin-top: 10px; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.data-row { display: flex; align-items: center; gap: 10px; }
+.data-what { flex: 1; font-size: 12.5px; color: var(--text-muted); }
+.data-list button { border: 1px solid var(--border); background: none; color: var(--text-muted); border-radius: 6px; font-size: 12px; padding: 3px 10px; cursor: pointer; align-self: flex-start; }
+.data-list button:hover { color: var(--text); border-color: var(--accent); }
+
+/* Pinned messages and dropped tool output */
+.msg.pinned { border-left: 3px solid var(--accent); padding-left: 10px; }
+.fa-drop { margin-left: 8px; border: 1px solid var(--border); background: none; color: var(--text-muted); border-radius: 6px; font-size: 11px; padding: 1px 7px; cursor: pointer; }
+.fa-drop:hover { color: var(--text); border-color: var(--accent); }
+.fa-out.fa-dropped pre { opacity: 0.45; text-decoration: line-through; }
+
+/* Reasoning, speed, model settings */
+.reasoning { margin: 4px 0 8px; border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; color: var(--text-muted); font-size: 13px; }
+.reasoning > summary { cursor: pointer; user-select: none; }
+.reasoning-text { white-space: pre-wrap; margin-top: 6px; max-height: 320px; overflow: auto; }
+.speed-meter { opacity: 0.8; }
+.speed-warn { margin-top: 4px; padding: 6px 10px; border-radius: 8px; border: 1px solid #b7791f; background: rgba(183, 121, 31, 0.12); font-size: 12.5px; }
+.smp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 6px 0; }
+.smp-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.smp-hint { color: var(--text-muted); font-size: 11.5px; }
+
+.edit-keep { display: flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--text-muted); margin-top: 6px; }
+
+/* Projects */
+#projectBar { display: flex; gap: 6px; padding: 0 10px 8px; }
+#projectBar select { flex: 1; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 5px 6px; font-size: 12.5px; }
+#projectBar button { font-size: 12px; padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; white-space: nowrap; }
+#projectBar button:hover { background: var(--bg-hover); }
+#chatProject { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 3px 6px; font-size: 12px; max-width: 170px; }
+#projectOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 50; }
+#projectCard { width: 440px; max-width: 92vw; max-height: 86vh; overflow-y: auto; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+#projectCard h2 { margin: 0 0 14px; font-size: 17px; }
+#projectCard label { display: block; font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px; }
+#projectCard input[type="text"], #projectCard textarea, #projectCard select { width: 100%; box-sizing: border-box; margin-top: 6px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13.5px; font-family: inherit; resize: vertical; }
+
+/* Math and diagrams */
+.math-block { margin: 10px 0; padding: 4px 0; overflow-x: auto; overflow-y: hidden; text-align: center; }
+.md math { font-size: 1.08em; }
+.diagram .diagram-svg { padding: 12px; overflow-x: auto; text-align: center; background: var(--code-bg); }
+.diagram .diagram-src { display: none; }
+.diagram-svg-el { max-width: 100%; height: auto; }
+.dg-node { fill: var(--bg-elevated); stroke: var(--text-muted, #888); stroke-width: 1.4; }
+.dg-text { fill: var(--text); font: 13px system-ui, sans-serif; }
+.dg-edge { stroke: var(--text-muted, #888); stroke-width: 1.4; }
+.dg-edge.dashed { stroke-dasharray: 5 4; }
+.dg-edge.thick { stroke-width: 2.8; }
+.dg-head { fill: var(--text-muted, #888); }
+.dg-label { fill: var(--text); font: 12px system-ui, sans-serif; }
+.dg-labelbg { fill: var(--code-bg); }
+
+/* Compare */
+.msg.alt { border-left: 3px dashed var(--border); padding-left: 10px; }
+.cmp-menu { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; padding: 6px; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 8px; }
+.cmp-menu button { text-align: left; }

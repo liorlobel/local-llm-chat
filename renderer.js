@@ -7,8 +7,26 @@ const $ = (id) => document.getElementById(id);
 
 /* ---------------- state ---------------- */
 const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1", theme: "llmchat.theme", model: "llmchat.model" };
+// Where the chats are kept: files in the app's data folder (store.js, reached through
+// api.storage) with daily backups, not localStorage, which has a fixed size and no copies.
+// disk is null where there is no api.storage (a plain page, the tests) or the folder cannot
+// be used; the chats are then kept in localStorage as before. The first start after the
+// upgrade finds no file and moves the chats from localStorage over; what is left there is not
+// removed, so an older version of the app still finds its chats.
+const disk = (() => {
+  try {
+    const d = window.api.storage ? window.api.storage.load() : null;
+    return d && !d.error ? d : null;
+  } catch (e) { return null; }
+})();
 let conversations = [];
-try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
+let migrating = false;
+if (disk && disk.conversations !== null) {
+  try { const l = JSON.parse(disk.conversations); if (Array.isArray(l)) conversations = l; } catch (e) {}
+} else {
+  try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
+  migrating = !!disk && conversations.length > 0;
+}
 let currentId = null;
 let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, autoSummary: true };
 let storedSettings = {};
@@ -31,10 +49,34 @@ let renderQueued = false;
 let searchQuery = "";
 let renamingId = null;
 
+let saveTimer = null;
+function writeConvs() {
+  saveTimer = null;
+  if (!disk) {
+    try { localStorage.setItem(LS.convs, JSON.stringify(conversations)); }
+    catch (e) { toast("Storage is full - remove some attached images or old chats"); }
+    return;
+  }
+  window.api.storage.save("conversations", JSON.stringify(conversations)).then(
+    (r) => { if (!r || !r.ok) toast("Could not save the chats: " + ((r && r.error) || "no answer")); },
+    () => toast("Could not save the chats")
+  );
+}
+// Changes made close together (a reply being written, a rename) are written once, within 0.4 s.
 const saveConvs = () => {
-  try { localStorage.setItem(LS.convs, JSON.stringify(conversations)); }
-  catch (e) { toast("Storage is full - remove some attached images or old chats"); }
+  if (!disk) { writeConvs(); return; }
+  if (saveTimer === null) saveTimer = setTimeout(writeConvs, 400);
 };
+// The window is closing or reloading: what has not been written yet is written now, and waited for.
+function flushConvs() {
+  if (saveTimer === null || !disk) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try { window.api.storage.saveSync("conversations", JSON.stringify(conversations)); } catch (e) { /* nothing more to do */ }
+}
+if (typeof window.addEventListener === "function") window.addEventListener("beforeunload", flushConvs);
+if (migrating) writeConvs();
+if (disk && disk.notice) setTimeout(() => toast(disk.notice), 800);
 const saveSettings = () => localStorage.setItem(LS.settings, JSON.stringify(settings));
 // Written at once, not first when Settings is closed (see above). Full storage must not stop
 // the app from starting.
@@ -82,7 +124,7 @@ function scrollToEnd(force) { if (force || isNearBottom()) messagesEl.scrollTop 
 
 function messageEl(msg, isStreaming) {
   const wrap = document.createElement("div");
-  wrap.className = "msg " + msg.role + (isStreaming ? " streaming" : "");
+  wrap.className = "msg " + msg.role + (isStreaming ? " streaming" : "") + (msg.pinned ? " pinned" : "");
   if (msg.role === "user") {
     const bubble = document.createElement("div");
     bubble.className = "bubble";
@@ -111,10 +153,20 @@ function messageEl(msg, isStreaming) {
     const who = document.createElement("div");
     who.className = "who";
     who.textContent = "Assistant";
+    // COMPARE: the model's name where two answers to one prompt stand together.
+    if (msg.alt) { wrap.classList.add("alt"); who.textContent = "Assistant (" + (msg.model || "another model") + ") - to compare"; }
+    else if (msg.model) {
+      const c = currentConv();
+      const at = c ? c.messages.indexOf(msg) : -1;
+      if (at >= 0 && c.messages.slice(at + 1).some((x) => x.alt && x.role === "assistant")) who.textContent = "Assistant (" + msg.model + ")";
+    }
     const md = document.createElement("div");
     md.className = "md";
     md.innerHTML = renderMarkdown(msg.content || "");
-    wrap.append(who, md);
+    wrap.append(who);
+    // REASONING: what a thinking model worked out before answering, folded away once it answers.
+    if (msg.reasoning) wrap.appendChild(reasoningEl(msg, !!isStreaming && !msg.content));
+    wrap.append(md);
     if (msg.error) {
       const err = document.createElement("div");
       err.className = "errbox";
@@ -132,6 +184,22 @@ function messageEl(msg, isStreaming) {
       meter.title = "Prefill: the prompt the server processed before answering (" + p.toLocaleString("en-US") +
         " tokens).\nDecoding: what the model wrote (" + c.toLocaleString("en-US") + " tokens).";
       wrap.appendChild(meter);
+    }
+    // SPEED: how fast the server prefilled and decoded this reply, and a warning when decoding
+    // fell far below what the chat's earlier replies had (speed.js).
+    if (msg.speed && window.Speed && window.Speed.describe(msg.speed)) {
+      const sp = document.createElement("div");
+      sp.className = "token-meter speed-meter";
+      sp.textContent = window.Speed.describe(msg.speed);
+      wrap.appendChild(sp);
+      const conv = currentConv();
+      const slow = conv ? window.Speed.slowdown(conv.messages, msg) : null;
+      if (slow) {
+        const warn = document.createElement("div");
+        warn.className = "speed-warn";
+        warn.textContent = slow.text;
+        wrap.appendChild(warn);
+      }
     }
     // FILE-ACCESS: the tools this reply called, with their results.
     if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) {
@@ -194,6 +262,21 @@ function updateEmptyHint() {
   else hint.textContent = "Connected to " + server.baseUrl + ". Type a message below to start.";
 }
 
+// REASONING: the "Thinking" block of a reply. open: shown unfolded (while the model is still
+// thinking and has not started to answer).
+function reasoningEl(msg, open) {
+  const det = document.createElement("details");
+  det.className = "reasoning";
+  det.open = !!open;
+  const sum = document.createElement("summary");
+  sum.textContent = "Thinking";
+  const body = document.createElement("div");
+  body.className = "reasoning-text";
+  body.textContent = msg.reasoning || "";
+  det.append(sum, body);
+  return det;
+}
+
 function scheduleStreamRender() {
   if (renderQueued) return;
   renderQueued = true;
@@ -205,6 +288,13 @@ function scheduleStreamRender() {
     const md = el && el.querySelector(".md");
     if (!md) return;
     const near = isNearBottom();
+    if (streamMsg.reasoning) {
+      let det = el.querySelector(".reasoning");
+      if (!det) { det = reasoningEl(streamMsg, !streamMsg.content); md.parentNode.insertBefore(det, md); }
+      det.querySelector(".reasoning-text").textContent = streamMsg.reasoning;
+      // The answer has begun: fold the thinking away, once.
+      if (streamMsg.content && det.open && !det.classList.contains("folded")) { det.open = false; det.classList.add("folded"); }
+    }
     md.innerHTML = renderMarkdown(streamMsg.content);
     if (near) scrollToEnd(true);
   });
@@ -241,6 +331,8 @@ function renderConvList() {
   let shown = 0;
   for (const conv of conversations) {
     if (!convMatches(conv, q)) continue;
+    // PROJECTS: the list shows one project at a time, except while searching.
+    if (!q && window.Projects && !window.Projects.inView(conv)) continue;
     shown++;
     const item = document.createElement("div");
     item.className = "conv-item" + (conv.id === currentId ? " active" : "");
@@ -341,6 +433,7 @@ function renderConversation() {
   scrollToEnd(true);
   updateScrollBtn();
   if (window.ContextMeter) window.ContextMeter.update();
+  if (window.Projects) window.Projects.paintChatSelect(); // PROJECTS: the top bar shows this chat's project
 }
 
 function copyText(text) {
@@ -360,7 +453,7 @@ function showCopyResult(btn, writing) {
 // FILE-ACCESS: tool results are not shown, so the last message shown may not be the last one.
 function lastShownIndex(conv) {
   let k = conv.messages.length - 1;
-  while (k > 0 && (conv.messages[k].role === "tool" || conv.messages[k].role === "summary")) k--;
+  while (k > 0 && (conv.messages[k].role === "tool" || conv.messages[k].role === "summary" || conv.messages[k].alt)) k--;
   return k;
 }
 
@@ -374,16 +467,34 @@ function attachActions(el, conv, i, m) {
     copyBtn.addEventListener("click", () => showCopyResult(copyBtn, copyText(m.content || "")));
     bar.appendChild(copyBtn);
   }
+  // PINNED: a pinned message is still sent word for word after the chat above it is summarized.
+  if (m.content && !m.alt && (m.role === "user" || m.role === "assistant")) {
+    const pin = document.createElement("button");
+    const label = () => (m.pinned ? "Unpin" : "Pin");
+    pin.textContent = label();
+    pin.title = "A pinned message is still sent to the model as it is, after the older messages are summarized";
+    pin.addEventListener("click", () => {
+      if (m.pinned) delete m.pinned; else m.pinned = true;
+      pin.textContent = label();
+      el.classList.toggle("pinned", !!m.pinned);
+      saveConvs();
+      if (window.ContextMeter) window.ContextMeter.update();
+    });
+    bar.appendChild(pin);
+  }
   if (m.role === "user") {
     const eb = document.createElement("button");
     eb.textContent = "Edit";
     eb.addEventListener("click", () => startEdit(el, i));
     bar.appendChild(eb);
+  } else if (m.alt) {
+    if (window.Compare) window.Compare.addAltButtons(bar, conv, i);
   } else if (i === lastShownIndex(conv)) {
     const rb = document.createElement("button");
     rb.textContent = "Regenerate";
     rb.addEventListener("click", regenerate);
     bar.appendChild(rb);
+    if (window.Compare) window.Compare.addCompareButton(bar, conv, i);
   }
   el.appendChild(bar);
 }
@@ -406,7 +517,23 @@ function startEdit(el, i) {
   const cancelBtn = document.createElement("button");
   cancelBtn.textContent = "Cancel";
   acts.append(saveBtn, cancelBtn);
-  box.append(ta, acts);
+  // KEEP-FILES: the images and Office files of this message stay with it when it is sent again,
+  // unless the box is unticked.
+  const had = conv.messages[i];
+  const keepImages = Array.isArray(had.images) ? had.images : [];
+  const keepFiles = Array.isArray(had.files) ? had.files : [];
+  let keepBox = null;
+  if (keepImages.length || keepFiles.length) {
+    const lab = document.createElement("label");
+    lab.className = "edit-keep";
+    keepBox = document.createElement("input");
+    keepBox.type = "checkbox";
+    keepBox.checked = true;
+    const what = [keepImages.length ? keepImages.length + (keepImages.length === 1 ? " image" : " images") : "",
+      keepFiles.length ? keepFiles.length + (keepFiles.length === 1 ? " file" : " files") : ""].filter(Boolean).join(" and ");
+    lab.append(keepBox, document.createTextNode(" Keep the " + what + " with this message"));
+    box.append(ta, lab, acts);
+  } else box.append(ta, acts);
   bubble.replaceWith(box);
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -415,11 +542,12 @@ function startEdit(el, i) {
     const v = ta.value.trim();
     if (!v) return;
     if (!server || !model) { toast("Connect a server first"); renderConversation(); return; }
+    const keep = keepBox && !keepBox.checked ? null : { images: keepImages, files: keepFiles };
     conv.messages.length = i;
     delete conv.usage; // CONTEXT: the server's count was of what is gone now
     if (!conv.createdAt) conv.createdAt = Date.now();
     saveConvs();
-    send(v);
+    send(v, keep);
   };
   saveBtn.addEventListener("click", save);
   cancelBtn.addEventListener("click", cancel);
@@ -437,7 +565,9 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   const out = [];
   const keepTools = !!(withTools || (opts && opts.keepToolHistory));
   // PHASE3-PRESETS: a chat's own prompt wins over the global default.
-  let sysText = conv && conv.system && conv.system.trim() ? conv.system.trim() : (settings.system || "").trim();
+  // PROJECTS: then the prompt of the chat's project, then the default one.
+  let sysText = conv && conv.system && conv.system.trim() ? conv.system.trim()
+    : (window.Projects && window.Projects.systemFor(conv)) || (settings.system || "").trim();
   // CONTEXT: the latest summary goes with the system prompt, in place of what is above it.
   const mark = conv ? lastSummary(conv.messages, upTo) : -1;
   if (mark >= 0) sysText = [sysText, SUMMARY_INTRO + "\n" + conv.messages[mark].content].filter(Boolean).join("\n\n");
@@ -445,9 +575,20 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   // stays last: the main process takes it off again by finding it there.
   if (withTools && window.FileAccess) sysText = [sysText, window.FileAccess.systemNote()].filter(Boolean).join("\n\n");
   if (sysText) out.push({ role: "system", content: sysText });
+  // PINNED: what the user pinned above the summary is sent as it was written (text only).
+  const pinned = [];
+  for (let j = 0; j < mark; j++) {
+    const p = conv.messages[j];
+    if (p.pinned === true && (p.role === "user" || p.role === "assistant") && p.content) pinned.push({ role: p.role, content: p.content });
+  }
+  // Some servers need the first message after the system prompt to be the user's.
+  if (pinned.length && pinned[0].role === "assistant") pinned.unshift({ role: "user", content: "(Earlier in this conversation, kept word for word:)" });
+  out.push(...pinned);
   for (let j = mark + 1; j < upTo; j++) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
+    // COMPARE: another model's answer to the same prompt is shown in the chat, never sent.
+    if (m.alt) continue;
     // FILE-ACCESS: tool calls and their results, in the server's format (or left out).
     if (m.role === "tool" || (Array.isArray(m.toolCalls) && m.toolCalls.length)) {
       const x = window.FileAccess ? window.FileAccess.serializeMessage(conv.messages, j, upTo, keepTools, server && server.backend) : null;
@@ -521,14 +662,21 @@ async function startGeneration(conv, opts) {
     renderConversation();
     if (!(await compressing)) { finishStream(); return; }
   }
-  streamMsg = { role: "assistant", content: "" };
+  // The chat's own model, unless the connected server does not offer it (another server, or
+  // the model was removed): then the one shown in the picker.
+  // COMPARE: opts.compare = { upTo, model } asks another model the prompt that ends at upTo; its
+  // answer is kept next to the first one and is not part of what later requests carry.
+  const cmp = opts && opts.compare ? opts.compare : null;
+  const useModel = cmp && cmp.model ? cmp.model : conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model;
+  streamMsg = { role: "assistant", content: "", model: useModel };
+  if (cmp) streamMsg.alt = true;
   conv.messages.push(streamMsg);
   streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   // FILE-ACCESS: the tools are offered when any are on (opts.noTools: not this time;
   // opts.keepToolHistory and opts.finalNote: see buildApiMessages).
   const useTools = !!(window.FileAccess && window.FileAccess.toolsOn(opts));
   const keepToolHistory = !!(opts && opts.keepToolHistory);
-  const apiMessages = buildApiMessages(conv, conv.messages.length - 1, useTools, opts);
+  const apiMessages = buildApiMessages(conv, cmp ? cmp.upTo : conv.messages.length - 1, useTools, opts);
   if (window.ContextMeter) window.ContextMeter.requestSent(streamId, apiMessages);
   updateComposer();
   renderConversation();
@@ -538,11 +686,13 @@ async function startGeneration(conv, opts) {
       id: streamId,
       baseUrl: server.baseUrl,
       backend: server.backend,
-      // The chat's own model, unless the connected server does not offer it (another
-      // server, or the model was removed): then the one shown in the picker.
-      model: conv.model && models.indexOf(conv.model) !== -1 ? conv.model : model,
+      model: useModel,
       messages: apiMessages,
       temperature: Number(settings.temperature),
+      // SAMPLING: this model's own top-p, top-k, min-p, presence penalty and thinking choice
+      // (nothing is sent for a setting left empty).
+      sampling: window.Sampling ? window.Sampling.forModel(useModel).sampling : undefined,
+      thinking: window.Sampling ? window.Sampling.forModel(useModel).thinking : undefined,
       // PHASE3-CTX: 0 means "use the server's default context window".
       contextLength: Number(settings.contextLength) || 0,
       useTools,
@@ -554,7 +704,8 @@ async function startGeneration(conv, opts) {
   }
 }
 
-async function send(textOverride) {
+// keep: images and files an edited message had (startEdit), sent again with its new text.
+async function send(textOverride, keep) {
   if (generating) return;
   const isOverride = typeof textOverride === "string";
   const text = (isOverride ? textOverride : inputEl.value).trim();
@@ -563,17 +714,19 @@ async function send(textOverride) {
   let conv = currentConv();
   if (!conv) {
     conv = { id: Date.now(), title: (text || "Image chat").slice(0, 48), messages: [], model: model, createdAt: Date.now() };
+    if (window.Projects) Object.assign(conv, window.Projects.newChatFields()); // PROJECTS: a new chat joins the project being shown
     conversations.unshift(conv);
     currentId = conv.id;
   }
   if (!conv.createdAt) conv.createdAt = Date.now();
   const pending = isOverride ? [] : takeAttachments();
-  const pendingImages = pending.filter((a) => !a.file);
-  const pendingFiles = pending.filter((a) => a.file);
+  const pendingImages = isOverride ? ((keep && keep.images) || []).slice() : pending.filter((a) => !a.file);
+  const pendingFiles = isOverride ? ((keep && keep.files) || []).slice() : pending.filter((a) => a.file);
   const msg = { role: "user", content: text };
   if (pendingImages.length) msg.images = pendingImages;
   if (pendingFiles.length) msg.files = pendingFiles;
   conv.messages.push(msg);
+  window.chatActivityAt = Date.now(); // for the idle unload (launchers-ui.js)
   saveConvs();
   if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); }
   renderConvList();
@@ -602,7 +755,7 @@ function finishStream() {
   const ms = window.ContextMeter ? window.ContextMeter.turnMs() : 0;
   generating = false;
   const conv = currentConv();
-  if (conv && streamMsg && !streamMsg.content && !streamMsg.error) {
+  if (conv && streamMsg && !streamMsg.content && !streamMsg.error && !streamMsg.reasoning) {
     conv.messages = conv.messages.filter((m) => m !== streamMsg);
   }
   // CONTEXT: the running time goes under the turn's last reply.
@@ -613,6 +766,7 @@ function finishStream() {
   }
   streamMsg = null;
   streamId = null;
+  window.chatActivityAt = Date.now(); // for the idle unload (launchers-ui.js)
   updateComposer();
   saveConvs();
   renderConvList();
@@ -624,7 +778,8 @@ const summaryEvent = (type, d) => !!(window.ContextMeter && window.ContextMeter.
 window.api.onToken((d) => {
   if (summaryEvent("token", d)) return;
   if (!generating || d.id !== streamId || !streamMsg) return;
-  streamMsg.content += d.text;
+  if (d.kind === "reasoning") streamMsg.reasoning = (streamMsg.reasoning || "") + d.text;
+  else streamMsg.content += d.text;
   scheduleStreamRender();
 });
 window.api.onError((d) => {
@@ -665,6 +820,10 @@ window.api.onDone((d) => {
   if (d.usage && streamMsg) {
     streamMsg.tokens = { prompt: Number(d.usage.prompt) || 0, completion: Number(d.usage.completion) || 0 };
   }
+  // SPEED: the server's figures for this reply, with the model that made it.
+  if (d.speed && streamMsg && typeof d.speed === "object") {
+    streamMsg.speed = Object.assign({}, d.speed, { model: streamMsg.model || model });
+  }
   // FILE-ACCESS: a reply that calls tools does not end the turn, unless the user pressed Stop
   // on it: the reply can end in the main process before Stop gets there, and then its calls
   // come anyway. They are not run; the turn ends as if Stop had cut the reply.
@@ -698,6 +857,7 @@ inputEl.addEventListener("keydown", (e) => {
 // use Esc themselves (editing a message, renaming a chat, the search box) keep the key, and
 // so does a keyboard that is composing text (an IME).
 function closeOverlay() {
+  if (window.closeProjectDialog && window.closeProjectDialog()) return true;
   if (window.ContextMeter && window.ContextMeter.closePanel()) return true;
   const viewers = document.querySelectorAll(".img-overlay");
   if (viewers.length) { viewers[viewers.length - 1].remove(); return true; }
@@ -782,6 +942,8 @@ function openSettings() {
   $("setCompress").checked = settings.autoSummary !== false;
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
+  if (window.refreshData) window.refreshData();       // Settings > Your chats (data-ui.js)
+  if (window.refreshSampling) window.refreshSampling(); // Settings > this model's sampling (sampling-ui.js)
 }
 // The dialog's fields are stored when it closes, and before "Restart and update" in it.
 function storeSettings() {
@@ -1396,10 +1558,14 @@ function notifyDone() {
 const PRESET_LS = "llmchat.presets.v1";
 let presets = [];
 try {
-  const pr = JSON.parse(localStorage.getItem(PRESET_LS));
+  const pr = JSON.parse(disk && disk.presets !== null ? disk.presets : localStorage.getItem(PRESET_LS));
   if (Array.isArray(pr)) presets = pr.filter((x) => x && typeof x.name === "string" && typeof x.text === "string");
 } catch (e) {}
-const savePresets = () => localStorage.setItem(PRESET_LS, JSON.stringify(presets));
+const savePresets = () => {
+  if (disk) window.api.storage.save("presets", JSON.stringify(presets));
+  else localStorage.setItem(PRESET_LS, JSON.stringify(presets));
+};
+if (disk && disk.presets === null && presets.length) savePresets();
 
 let promptModal = null;
 

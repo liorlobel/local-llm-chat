@@ -20,6 +20,9 @@ const fileAccess = require("./fileaccess-main");
 const { createUpdates } = require("./updates");
 // Loading, switching and unloading models from the chat (launchers.js, launchers.json in the data folder).
 const { createLaunchers } = require("./launchers");
+// The chats as files in the data folder, with backups (store.js).
+const { createStore } = require("./store");
+const sampling = require("./sampling");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -258,6 +261,11 @@ function toolsForTurn(id, baseUrl, model, send) {
 
 async function streamChat(payload) {
   const { id, baseUrl, backend, model, messages, temperature, contextLength, useTools, keepToolHistory, noTruncate } = payload;
+  // SAMPLING: the settings the user set for this model (only those are sent) and the thinking choice.
+  const samp = sampling.cleanSampling(payload.sampling);
+  const think = sampling.thinkingOf(payload.thinking);
+  const hasExtras = Object.keys(samp).length > 0 || think !== undefined;
+  let useExtras = true;
   const controller = new AbortController();
   activeStreams.set(id, controller);
 
@@ -281,6 +289,10 @@ async function streamChat(payload) {
   let usage = null;
   let askUsage = backend !== "ollama";
   let finishReason = ""; // why the server says the reply ended ("stop", "length", ...)
+  // SPEED: what the server measured for this reply, or the clock as a fallback.
+  let speed = null;
+  let firstAt = 0;
+  const sawPiece = () => { if (!firstAt) firstAt = Date.now(); };
   try {
     // Inside the try, so that the turn still ends with chat-done or chat-error.
     if (useTools) tools = toolsForTurn(id, baseUrl, model, send);
@@ -297,6 +309,7 @@ async function streamChat(payload) {
         url = baseUrl + "/api/chat";
         // PHASE3-CTX: num_ctx widens the context window when the user asked for it.
         const ollamaOpts = { temperature };
+        if (useExtras) Object.assign(ollamaOpts, samp);
         const ctx = Number(contextLength) || 0;
         if (ctx > 0) ollamaOpts.num_ctx = ctx;
         // FILE-ACCESS: Ollama's default window is 4,096 tokens on most GPUs, and a single file
@@ -312,6 +325,7 @@ async function streamChat(payload) {
           }));
         }
         body = { model, messages: msgs, stream: true, options: ollamaOpts };
+        if (useExtras && think !== undefined) body.think = think;
         // CONTEXT: Ollama drops the start of a prompt longer than the window without a word.
         // For a summary it is told not to, so that the page can send it in smaller parts.
         if (noTruncate) Object.assign(body, { truncate: false, shift: false });
@@ -319,6 +333,10 @@ async function streamChat(payload) {
         url = baseUrl + "/v1/chat/completions";
         body = { model, messages: msgs, stream: true, temperature };
         if (askUsage) body.stream_options = { include_usage: true };
+        if (useExtras) {
+          Object.assign(body, samp);
+          if (think !== undefined) body.chat_template_kwargs = { enable_thinking: think };
+        }
       }
       if (withTools) body.tools = withTools;
       return fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
@@ -329,6 +347,14 @@ async function streamChat(payload) {
     if ((res.status === 400 || res.status === 422) && askUsage &&
         /stream_options|include_usage/.test(await res.clone().text().catch(() => ""))) {
       askUsage = false;
+      res = await request(tools);
+    }
+    // SAMPLING: a server that does not know one of the extra settings gets the request without them.
+    if ((res.status === 400 || res.status === 422) && hasExtras && useExtras &&
+        /top_k|top_p|min_p|presence_penalty|think|chat_template|unrecogni[sz]ed|unknown (field|param|arg)|extra inputs|additional properties/i
+          .test(await res.clone().text().catch(() => ""))) {
+      useExtras = false;
+      send("chat-notice", { id, text: "The server did not accept the sampling or thinking settings, so this reply was made without them." });
       res = await request(tools);
     }
     if (!res.ok) {
@@ -361,7 +387,10 @@ async function streamChat(payload) {
         try { obj = JSON.parse(line); } catch (e) { return false; }
         if (obj.error) throw new Error(String(obj.error));
         const piece = obj.message && obj.message.content;
-        if (piece) send("chat-token", { id, text: piece });
+        // REASONING: Ollama sends what a thinking model works out in message.thinking.
+        const thought = obj.message && obj.message.thinking;
+        if (thought) { sawPiece(); send("chat-token", { id, text: thought, kind: "reasoning" }); }
+        if (piece) { sawPiece(); send("chat-token", { id, text: piece }); }
         // FILE-ACCESS: Ollama sends each tool call whole.
         if (tools && obj.message && Array.isArray(obj.message.tool_calls)) {
           fileAccess.addOllamaCalls(toolCalls, obj.message.tool_calls);
@@ -370,6 +399,7 @@ async function streamChat(payload) {
           const p = positive(obj.prompt_eval_count);
           const c = positive(obj.eval_count);
           if (p || c) usage = { prompt: p || 0, completion: c || 0 };
+          speed = sampling.speedFromOllama(obj) || speed;
           finishReason = String(obj.done_reason || "stop");
         }
         return !!obj.done;
@@ -394,8 +424,15 @@ async function streamChat(payload) {
       }
       const choice = obj.choices && obj.choices[0];
       if (choice && choice.finish_reason) finishReason = String(choice.finish_reason);
+      // SPEED: llama-server puts its own timings in the last chunk.
+      if (obj.timings) speed = sampling.speedFromTimings(obj.timings) || speed;
+      // REASONING: llama-server and DeepSeek send it as reasoning_content, vLLM and others as reasoning.
+      const delta = choice && choice.delta;
+      const thought = delta && (typeof delta.reasoning_content === "string" && delta.reasoning_content
+        ? delta.reasoning_content : typeof delta.reasoning === "string" ? delta.reasoning : "");
+      if (thought) { sawPiece(); send("chat-token", { id, text: thought, kind: "reasoning" }); }
       const piece = choice && choice.delta && choice.delta.content;
-      if (piece) send("chat-token", { id, text: piece });
+      if (piece) { sawPiece(); send("chat-token", { id, text: piece }); }
       // FILE-ACCESS: tool calls arrive in pieces (delta.tool_calls); a few servers send them
       // whole in a final message instead.
       const deltaCalls = choice && choice.delta && choice.delta.tool_calls;
@@ -439,6 +476,9 @@ async function streamChat(payload) {
       const done = { id };
       if (calls.length) done.toolCalls = calls;
       if (usage) done.usage = usage;
+      // SPEED: the server's figures, or tokens over the time from the first piece to the end.
+      const figures = speed || (usage && firstAt ? sampling.speedFromClock(usage.completion, firstAt, Date.now()) : null);
+      if (figures && !aborted) done.speed = figures;
       // CONTEXT: a reply that did not end by itself is marked; a summary like that is not used.
       const incomplete = finishReason === "length" ? "length" : aborted ? "stopped" : finished || finishReason ? "" : "closed";
       if (incomplete) done.incomplete = incomplete;
@@ -520,8 +560,55 @@ const launchers = createLaunchers({
 });
 ipcMain.handle("launchers:status", () => launchers.status());
 ipcMain.handle("launchers:start", (_e, id) => launchers.start(String(id || "")));
-ipcMain.handle("launchers:stop", () => launchers.stop());
+ipcMain.handle("launchers:stop", (_e, opts) => launchers.stop({ auto: !!(opts && opts.auto === true) }));
 ipcMain.handle("launchers:open-file", () => launchers.openFile());
+
+// ---------- where the chats are kept ----------
+
+// Files in the data folder, with daily backups (store.js). The page reads them once at start,
+// then sends them back after each change.
+const store = createStore({ dir: app.getPath("userData") });
+const MAX_IMPORT_BYTES = 500 * 1024 * 1024;
+ipcMain.on("storage:load", (e) => { e.returnValue = store.load(); });
+ipcMain.handle("storage:save", (_e, key, text) => store.save(String(key), text));
+// Used when the window is closing, where an answer has to be waited for.
+ipcMain.on("storage:save-sync", (e, key, text) => { e.returnValue = store.save(String(key), text); });
+ipcMain.handle("storage:backups", () => store.listBackups());
+ipcMain.handle("storage:read-backup", (_e, name) => store.readBackup(name));
+ipcMain.handle("storage:open-folder", () => shell.openPath(store.backupDir).then((err) => ({ ok: !err, error: err || "" })));
+ipcMain.handle("storage:export-all", async (event, text) => {
+  try {
+    const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+    const d = new Date();
+    const day = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    const res = await dialog.showSaveDialog(win, {
+      title: "Export all chats",
+      defaultPath: path.join(app.getPath("documents"), "local-llm-chat-all-" + day + ".json"),
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (res.canceled || !res.filePath) return { saved: false };
+    fs.writeFileSync(res.filePath, String(text || ""), "utf8");
+    return { saved: true, path: res.filePath };
+  } catch (err) {
+    return { saved: false, error: String((err && err.message) || err) };
+  }
+});
+ipcMain.handle("storage:pick-import", async (event) => {
+  try {
+    const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+    const res = await dialog.showOpenDialog(win, {
+      title: "Import chats",
+      properties: ["openFile"],
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (res.canceled || !res.filePaths.length) return { picked: false };
+    const file = res.filePaths[0];
+    if (fs.statSync(file).size > MAX_IMPORT_BYTES) return { picked: true, ok: false, error: "The file is over 500 MB." };
+    return { picked: true, ok: true, name: path.basename(file), text: fs.readFileSync(file, "utf8") };
+  } catch (err) {
+    return { picked: true, ok: false, error: String((err && err.message) || err) };
+  }
+});
 
 // ---------- app lifecycle ----------
 

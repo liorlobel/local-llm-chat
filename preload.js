@@ -37,13 +37,36 @@ contextBridge.exposeInMainWorld("api", {
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
   installUpdate: () => ipcRenderer.invoke("update:install"),
   onUpdate: (cb) => ipcRenderer.on("update:state", (_e, d) => cb(d)),
+  // Settings > Your chats, the files the tools replaced (copies made before each change) and
+  // the Office files attached to messages. The page names a copy by the id the list gave it.
+  fileBackups: {
+    list: () => ipcRenderer.invoke("tools:backups"),
+    restore: (id) => ipcRenderer.invoke("tools:restore-backup", id),
+    show: (id) => ipcRenderer.invoke("tools:show-backup", id),
+  },
+  attachments: {
+    list: () => ipcRenderer.invoke("tools:attachments"),
+    remove: (names) => ipcRenderer.invoke("tools:delete-attachments", names),
+  },
+  // Where the chats are kept (store.js): read once at start, written after each change, plus
+  // export, import and the backups list for Settings > Your data.
+  storage: {
+    load: () => ipcRenderer.sendSync("storage:load"),
+    save: (key, text) => ipcRenderer.invoke("storage:save", key, text),
+    saveSync: (key, text) => ipcRenderer.sendSync("storage:save-sync", key, text),
+    backups: () => ipcRenderer.invoke("storage:backups"),
+    readBackup: (name) => ipcRenderer.invoke("storage:read-backup", name),
+    openFolder: () => ipcRenderer.invoke("storage:open-folder"),
+    exportAll: (text) => ipcRenderer.invoke("storage:export-all", text),
+    pickImport: () => ipcRenderer.invoke("storage:pick-import"),
+  },
   // Loading models from the chat (launchers.js): what is loaded and what can be, and the
   // progress of a load or unload. Only a launcher's id goes to the main process; the script
   // it runs comes from launchers.json.
   launchers: {
     status: () => ipcRenderer.invoke("launchers:status"),
     start: (id) => ipcRenderer.invoke("launchers:start", id),
-    stop: () => ipcRenderer.invoke("launchers:stop"),
+    stop: (opts) => ipcRenderer.invoke("launchers:stop", opts),
     openFile: () => ipcRenderer.invoke("launchers:open-file"),
     onState: (cb) => ipcRenderer.on("launcher:state", (_e, d) => cb(d)),
   },

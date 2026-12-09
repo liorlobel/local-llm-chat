@@ -2,7 +2,7 @@
 // The "Models" button in the top bar: load, switch and unload the local model by running the
 // launcher scripts listed in launchers.json (launchers.js does the work in the main process; this
 // only shows it). Settings > Local models opens that file.
-/* global setServer, clearServer, setStatus, toast, server, generating */
+/* global setServer, clearServer, setStatus, toast, server, generating, settings, saveSettings */
 (function () {
   const api = window.api && window.api.launchers;
   const bar = document.getElementById("topbar");
@@ -21,6 +21,37 @@
   bar.append(note, btn, menu);
 
   let st = null;                       // the last status from the main process
+  const startedAt = Date.now();        // idle time counts from here until the first chat
+  let checking = false;                // an idle check is under way
+
+  // The model that was unloaded last (by hand or for being idle): the menu offers it first,
+  // when nothing is loaded, so that it comes back with one click after a game.
+  const remember = (was) => {
+    if (!was || !was.id) return;
+    settings.lastUnloaded = { id: was.id, name: was.name || was.id };
+    saveSettings();
+  };
+  const idleMinutes = () => { const n = Number(settings.idleUnloadMin); return Number.isFinite(n) && n > 0 ? Math.min(n, 1440) : 0; };
+
+  // Unloads the loaded model when nothing was chatted for the minutes set in Settings. Only a
+  // model this app can load again (it is one of the launchers), never while a reply is being
+  // written, and only when no load or unload is under way. `now` is for the tests.
+  async function idleCheck(now) {
+    const mins = idleMinutes();
+    if (!mins || checking || (typeof generating !== "undefined" && generating)) return false;
+    const last = Math.max(startedAt, Number(window.chatActivityAt) || 0);
+    if ((now === undefined ? Date.now() : now) - last < mins * 60000) return false;
+    checking = true;
+    try {
+      const s = await refresh();
+      if (!s || !s.supported || s.phase !== "idle" || !s.running || !s.running.ours || !s.running.id) return false;
+      const was = { id: s.running.id, name: s.running.name };
+      const r = await api.stop({ auto: true });
+      if (!r || !r.ok || r.already) return false;
+      remember(was);
+      return true;
+    } finally { checking = false; }
+  }
 
   const busyPhase = (p) => p === "stopping" || p === "starting" || p === "loading";
   const portOf = (url) => { try { return Number(new URL(url).port) || 80; } catch (e) { return 0; } };
@@ -78,12 +109,18 @@
     const writing = typeof generating !== "undefined" && generating;
     const run = st.running;
     if (st.error) { const p = document.createElement("div"); p.className = "lm-text bad"; p.textContent = st.error; menu.appendChild(p); }
+    const back = settings.lastUnloaded;
+    if (!run && back && st.launchers.some((l) => l.id === back.id)) {
+      menu.appendChild(row("Load " + back.name + " again", "unloaded earlier", () => pick(back.id), writing, "on"));
+    }
     for (const l of st.launchers) {
       const loaded = !!run && run.id === l.id;
       menu.appendChild(row(l.name, loaded ? "loaded" : (run ? "switch" : "load"), () => pick(l.id), loaded || writing, loaded ? "on" : ""));
     }
     if (run && run.ours) {
-      menu.appendChild(row("Unload " + (run.name || "the loaded model"), "", unload, writing));
+      const free = row("Free the GPU: unload " + (run.name || "the loaded model"), "", unload, writing);
+      free.title = "Takes the model off the graphics card, for a game for example. It comes back from this menu with one click.";
+      menu.appendChild(free);
     } else if (run) {
       const p = document.createElement("div");
       p.className = "lm-text";
@@ -114,7 +151,9 @@
   async function unload() {
     closeMenu();
     setNote("");
+    const was = st && st.running ? { id: st.running.id, name: st.running.name } : null;
     const r = await api.stop();
+    if (r.ok && !r.already) remember(was);
     if (!r.ok && !r.cancelled) setNote(r.error, "bad");
     refresh();
   }
@@ -129,6 +168,22 @@
   document.addEventListener("click", (e) => { if (!menu.contains(e.target) && e.target !== btn) closeMenu(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
 
+  // Switching to a launcher for another part of the page (Compare): resolves true once that model
+  // is loaded and connected, false when the user said Cancel, or the load failed.
+  let waiter = null;
+  const settle = (ok) => { if (waiter) { const w = waiter; waiter = null; w(ok); } };
+  async function switchTo(id) {
+    if (waiter) return false;
+    const r = await api.start(id);
+    if (r.already) return true;
+    if (!r.ok) { if (!r.cancelled) setNote(r.error, "bad"); refresh(); return false; }
+    return new Promise((resolve) => { waiter = resolve; });
+  }
+  async function list() {
+    await refresh();
+    return st && st.supported ? st.launchers.map((l) => ({ id: l.id, name: l.name, loaded: !!(st.running && st.running.id === l.id) })) : [];
+  }
+
   api.onState(async (e) => {
     if (busyPhase(e.phase)) {
       setNote("");
@@ -137,9 +192,9 @@
       paintButton();
       return;
     }
-    if (e.phase === "ready") { setNote(""); await resync(e.port); toast(e.message); }
+    if (e.phase === "ready") { setNote(""); await resync(e.port); toast(e.message); settle(true); }
     else if (e.phase === "unloaded") { setNote(""); await resync(e.port); toast(e.message); }
-    else if (e.phase === "failed") { setNote(e.message, "bad"); await resync(e.port); }
+    else if (e.phase === "failed") { setNote(e.message, "bad"); await resync(e.port); settle(false); }
     await refresh();
   });
 
@@ -152,8 +207,18 @@
     sec.innerHTML =
       '<div class="upd-title">Local models</div>' +
       '<p class="upd-text">The Models button in the top bar loads, switches and unloads a model by running the launcher scripts listed in launchers.json.</p>' +
+      '<label class="idle-row">Unload the model after <input type="number" id="idleMin" min="0" max="1440" step="5" /> minutes without chatting (0 = never)</label>' +
+      '<p class="upd-text">Frees the graphics card by itself, for a game for example. Only a model this app can load again is unloaded, and never while a reply is being written. Chatting with the same server from another program does not count as activity here.</p>' +
       '<div class="btnrow"><button type="button" id="launchEdit">Edit launchers.json</button></div>';
     card.insertBefore(sec, doneRow);
+    const idleBox = sec.querySelector("#idleMin");
+    idleBox.value = String(idleMinutes());
+    idleBox.addEventListener("change", () => {
+      const n = parseInt(idleBox.value, 10);
+      settings.idleUnloadMin = Number.isFinite(n) && n > 0 ? Math.min(n, 1440) : 0;
+      idleBox.value = String(settings.idleUnloadMin);
+      saveSettings();
+    });
     sec.querySelector("#launchEdit").addEventListener("click", async () => {
       const r = await api.openFile();
       if (r && !r.ok) toast(r.error);
@@ -161,5 +226,8 @@
     });
   }
 
+  setInterval(() => { idleCheck(); }, 30000);
+  window.idleCheck = idleCheck;
+  window.Launchers = { list, switchTo };
   refresh();
 })();

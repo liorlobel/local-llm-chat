@@ -16,6 +16,7 @@ dependencies.
   messages can be summarized for the model (by hand, or by itself when the window is nearly full)
 - A desktop notification when a reply finishes while the window is not focused
 - Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
+- Formulas (`$x^2$`, `$$...$$`, `\(...\)`, `\[...\]`) drawn as math, and Mermaid flowcharts drawn as pictures
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
 - Image attachments: Attach button, Ctrl+V or drag-drop (needs a vision model such as llava or qwen2-vl)
@@ -24,6 +25,12 @@ dependencies.
   tools (read_docx, read_xlsx, read_pptx), so the folder does not have to be added in Settings
 - Load, switch and unload a local model from the top bar (the **Models** button), by running the
   launcher scripts you list in `launchers.json` (Windows)
+- Projects: group chats under a name and a shared system prompt; the list shows one project at a time
+- Compare: ask the same prompt to another model (loading it first if needed) and keep the better answer
+- Reasoning ("thinking") shown in a fold of its own; top-p, top-k, min-p, presence penalty and a thinking switch per model
+- Tokens per second under each reply, and a warning when a model has become much slower than usual (the GPU memory spilled over)
+- Your chats are saved as files with daily backups; **Export all**, **Import** and **Backups** are in Settings
+- Pin a message to keep it word for word when older ones are summarized, or drop one from what the model sees
 - Tools (needs a model with tool calling): the model can read and write text files in folders
   you choose, fetch public web pages and run commands, each switched on separately, and asks
   before each action, showing exactly what it will do
@@ -112,6 +119,44 @@ on and Context length at `0`, Ollama is asked for 16,384 tokens instead (its def
 for what the tools return), also for the last answer of a long tool turn; the app says so once
 per model. Servers that speak the OpenAI API are not sent the setting; the context meter uses it
 when they do not say how big their window is.
+
+### Model settings, reasoning and speed
+
+**Settings > Model settings** sets top-p, top-k, min-p and presence penalty for each model
+separately, and a thinking switch for models that support it. A value left empty is not sent, so
+the server's own default stays in force; a server that refuses one of them gets the request again
+without them, with a notice. Reasoning the model streams (`reasoning_content`, `reasoning`, or
+Ollama's `thinking`) is shown in a fold above the answer and left out of the context count.
+
+Under each reply the line shows tokens per second for prompt and answer. When a model's answer
+speed falls below 0.4 times its recent median (typically because the card's memory ran over and
+the model is spilling into system RAM), the line turns amber with a hint.
+
+## Projects
+
+A project is a name and a system prompt shared by its chats. **Projects...** in the sidebar adds,
+renames and deletes them; the picker above the list shows **All chats**, one project, or the chats
+with **No project**, and a new chat joins the project being shown. The project box in the top bar
+moves the current chat. The prompt order is: the chat's own prompt, then its project's, then the
+global one. Deleting a project keeps its chats. Searching looks through every project.
+
+## Compare
+
+**Compare** under the last reply asks the same prompt, without tools, to another model: the
+other models the server offers, and the launchers in `launchers.json` that are not loaded (the
+app loads that model first, one after the other, since one card holds one model). The second
+answer stays in the chat marked with its model and is not sent with later messages. **Keep this
+one** makes it the answer and removes the first; **Discard** removes it.
+
+## Math and diagrams
+
+Formulas between `$...$` (no space inside, no digit right after the closing dollar, so prices are
+left alone), `\(...\)`, `$$...$$` and `\[...\]` are drawn with the browser's MathML. It covers
+fractions, roots, sub- and superscripts, Greek letters, sums, integrals, limits, accents,
+`\left...\right`, `\text`, matrices and cases. A formula it does not understand stays as typed.
+A fenced block marked `mermaid` is drawn as a picture when it is a `graph` or `flowchart`
+(shapes `[ ] ( ) { } (( ))`, arrows `-->`, `---`, `-.->`, `==>`, labels, chains); any other
+Mermaid diagram stays a code block. **Copy** on a diagram copies its source.
 
 ## Token counts
 
@@ -375,8 +420,11 @@ installing an update cannot close a second one.
 
 ## Where things are stored
 
-Conversations, settings and prompt presets live in the app's own profile (Electron's `userData` directory,
-in the window's `localStorage`); the window size and position are in `window-state.json`
+Conversations and prompt presets are files in the app's own profile (Electron's `userData`
+directory): `chats/conversations.json` and `chats/presets.json`, with daily copies (14 kept) and a
+copy before any save that would shrink the history a lot (5 kept) in `chat-backups`. Settings, the
+theme and projects live in the window's `localStorage`; chats from versions before 1.4.0 are moved
+to files the first time the new version starts. The window size and position are in `window-state.json`
 next to it, and the tool settings (what is on, asking, the folders and which may be written)
 in `file-access.json`; copies of files the model replaced or changed are in its `backups`
 folder for 30 days. An exported chat is written to the file you pick in the save dialog, which opens
@@ -447,17 +495,15 @@ styles, plus inline styles inside the artifacts preview.
 
 ## Limitations
 
-- Chat history is kept in `localStorage`, which has a fixed size limit. Single chats can be
-  exported; there is no import and no backup of the whole history.
-- Markdown support is a practical subset: no math or images.
-- Editing a message that has images drops the images from the resent message.
+- Markdown support is a practical subset: no images. Math covers common LaTeX only, and only
+  simple flowcharts are drawn from Mermaid.
 - Attached images are resized to fit 1024 px before they are stored.
 - The HTML preview in the artifacts panel is static: styles and data: images render, scripts do not run.
 - The done-notification is best-effort: Windows notification settings can suppress toasts.
 - The tools read and write text files only, and work only through a model that supports
   tool calling; small models may call them clumsily or not at all.
-- Attached Office files are copied into the app's attachments folder and stay there; the
-  attachments folder is not cleaned up automatically.
+- Attached Office files are copied into the app's attachments folder; **Clean up attachments...**
+  in Settings removes the ones no chat refers to.
 
 ## License
 

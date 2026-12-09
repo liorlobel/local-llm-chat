@@ -237,6 +237,33 @@ test("unload: asks, ends the server, says so", async () => {
   assert.strictEqual((await a.L.status()).running, null);
 });
 
+test("an automatic unload (idle) asks nothing, but is refused while a reply is being written or for a program that is not llama-server", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Inkling-2-Mini-UD-Q3_K_XL.gguf"], loading: 0 } });
+  a.answers.busy = true;
+  assert.match((await a.L.stop({ auto: true })).error, /reply is still being written/);
+  assert.deepStrictEqual(a.s.killed, []);
+  a.answers.busy = false;
+  assert.deepStrictEqual(await a.L.stop({ auto: true }), { ok: true });
+  assert.deepStrictEqual(a.asked, [], "no question for an automatic unload");
+  await until(() => a.events.some((e) => e.phase === "unloaded"));
+  assert.match(a.events.find((e) => e.phase === "unloaded").message, /was unloaded because nobody was chatting/);
+  assert.deepStrictEqual(a.s.killed, [{ pid: 77, tree: false }]);
+
+  const other = setup({ server: { pid: 88, image: "python.exe", models: ["x"], loading: 0 } });
+  assert.match((await other.L.stop({ auto: true })).error, /not llama-server\. It was not touched/);
+  assert.deepStrictEqual(other.s.killed, []);
+  const none = setup();
+  assert.deepStrictEqual(await none.L.stop({ auto: true }), { ok: true, already: true });
+});
+
+test("a manual unload still asks, also when called with no options", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Qwen4-35B-A3B-UD-Q3_K_XL.gguf"], loading: 0 } });
+  a.answers.confirm = false;
+  assert.deepStrictEqual(await a.L.stop({ auto: false }), { ok: false, cancelled: true });
+  assert.strictEqual(a.asked.length, 1);
+  assert.deepStrictEqual(a.s.killed, []);
+});
+
 test("openFile writes a first launchers.json and opens it", async () => {
   const a = setup({ noScripts: true });
   const r = await a.L.openFile();

@@ -21,7 +21,7 @@
 //  - Helpers for streamChat in main.js: the tool definitions for a request, collecting the
 //    tool calls a reply makes, and recognising a model or server without tool support.
 
-const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell: appShell } = require("electron");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -32,6 +32,7 @@ const { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES } = require("./writetools");
 
 // Loaded when first needed: most sessions never fetch or run a command.
 const web = () => require("./webtools");
+const library = () => require("./librarytools");
 const shell = () => require("./shelltools");
 
 const TIMEOUT_MS = 30000;        // a file tool still running then is stopped (find and search stop themselves at 20 s)
@@ -45,6 +46,7 @@ const STOP_ALL_MS = 5000;        // stopAll() waits at most this long for the ru
 const FOLDER_WAIT_MS = 2000;     // a chosen folder that has not answered by then (an offline share) is passed over
 const COMMIT_LIMIT_MS = 120000;  // a write that has started changing the disk is waited for this long at most
 const EXIT_WAIT_MS = 2000;       // a write ended before that is answered once its thread has exited, or after this
+const LIBRARY_TIMEOUT_MS = 120000; // a library search that has not answered by then is stopped
 const TIMED_OUT = "Timed out";   // the summary of a check or run ended at its time limit (runRead looks for it)
 
 // The paragraph the page adds to the system prompt while tools are on starts with this line
@@ -56,6 +58,7 @@ function kindOf(name) {
   if (ft.TOOL_NAMES.includes(name)) return "read";
   if (WRITE_TOOL_NAMES.includes(name)) return "write";
   if (name === "fetch_url") return "web";
+  if (library().LIBRARY_TOOL_NAMES.includes(name)) return "library";
   if (name === "run_command") return "shell";
   return null;
 }
@@ -66,11 +69,11 @@ const configPath = () => path.join(app.getPath("userData"), "file-access.json");
 const backupDir = () => path.join(app.getPath("userData"), "backups");
 
 function load() {
-  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true };
+  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true, library: false };
   let raw = null;
   try { raw = JSON.parse(fs.readFileSync(configPath(), "utf8")); } catch (e) { /* first run, or unreadable */ }
   if (raw && typeof raw === "object") {
-    for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
+    for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
       if (typeof raw[k] === "boolean") c[k] = raw[k];
     }
     if (Array.isArray(raw.roots)) {
@@ -90,7 +93,7 @@ function save(c) {
   const tmp = file + ".tmp";
   const keep = {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots: c.roots, writable: c.writable.filter((r) => c.roots.includes(r)),
-    askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
+    askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell, library: c.library,
   };
   fs.writeFileSync(tmp, JSON.stringify(keep, null, 2));
   fs.renameSync(tmp, file);
@@ -116,6 +119,8 @@ async function publicState(c) {
   return {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots, askWrite: c.askWrite,
     web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
+    // The Zotero library: on or off, and where it was found (null: nowhere, so it cannot be turned on).
+    library: c.library, libraryDir: library().findLibrary(),
     // For the system prompt and Settings: the shell, where commands start, and where the
     // copies of changed files go.
     shellName: shellName(), shellCwd: opts ? opts.defaultCwd : "", backupDir: backupDir(),
@@ -158,7 +163,7 @@ ipcMain.handle("tools:get", async () => publicState(load()));
 ipcMain.handle("tools:set", async (_e, patch) => {
   const c = load();
   const p = patch && typeof patch === "object" ? patch : {};
-  for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell"]) {
+  for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
     if (typeof p[k] === "boolean") c[k] = p[k];
   }
   // One folder at a time, and only a folder already in the list (chosen with the picker).
@@ -648,6 +653,7 @@ function offMessage(kind, c) {
       if (!c.enabled || !c.roots.length) return "file access is turned off in Settings.";
       return c.writable.length ? null : "no folder is writable. The user can allow writing in a folder in Settings.";
     case "web": return c.web ? null : "fetching web pages is turned off in Settings.";
+    case "library": return !c.library ? "the Zotero library is turned off in Settings." : library().findLibrary() ? null : "no Zotero library was found on this computer.";
     case "shell": return c.shell ? null : "running commands is turned off in Settings.";
     default: return "there is no such tool.";
   }
@@ -710,6 +716,10 @@ async function checkCall(req) {
     if (kind === "read" && res.ok === true) res.expect = readTarget(res.card);
     return cleanCheck(res);
   }
+  if (kind === "library") {
+    // Nothing to look ahead at: the tools only read the user's own library, which Settings turned on.
+    return cleanCheck({ ok: true, text: "", summary: "", card: { tool: name } });
+  }
   if (kind === "web") {
     // The address and start read the way the run reads them (webtools.js fetchArgs), so the
     // card shows what runs, and a missing address or a bad start gets the run's own error.
@@ -765,6 +775,10 @@ async function runCall(req) {
   }
   if (kind === "web") {
     return cleanResult(await runInWorker(runId, name, args, { timeoutMs: WEB_TIMEOUT_MS }, WEB_TIMEOUT_MS + 10000));
+  }
+  if (kind === "library") {
+    // Copying a big database the first time (and after Zotero changes it) takes a while.
+    return cleanResult(await runInWorker(runId, name, args, { libraryDir: library().findLibrary() }, LIBRARY_TIMEOUT_MS));
   }
   return cleanResult(await runShell(runId, args, c, expect));
 }
@@ -833,6 +847,103 @@ ipcMain.handle("tools:import-file", async (_e, req) => {
   return { ok: true, path: target, name };
 });
 
+// ---------- Settings > Your chats: the files the tools replaced, and the attachments folder ----------
+
+const confirmBox = async (event, box) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  return win ? dialog.showMessageBox(win, box) : dialog.showMessageBox(box);
+};
+const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB");
+
+// The copies made before a file was replaced or edited, newest first. The page gets an id (the
+// copy's path), a name and a time; it can only ask for an id that is in this list.
+ipcMain.handle("tools:backups", async () => {
+  const rows = await require("./writetools").listBackups(backupDir(), 100);
+  return rows.map((r) => ({ id: r.backup, original: r.original, name: path.basename(r.original), t: r.t, size: r.size }));
+});
+
+ipcMain.handle("tools:restore-backup", async (event, id) => {
+  if (anyRunning()) return { ok: false, text: "A tool is running. Try again when it has finished." };
+  const wt = require("./writetools");
+  const row = (await wt.listBackups(backupDir(), 100000)).find((r) => r.backup === String(id));
+  if (!row) return { ok: false, text: "That backup is not in the list any more." };
+  const answer = await confirmBox(event, {
+    type: "question",
+    buttons: ["Restore", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: "Restore a file",
+    message: "Put back " + path.basename(row.original) + "?",
+    detail: "This replaces\n" + row.original + "\nwith the copy saved on " + new Date(row.t).toLocaleString() + " (" + fmtBytes(row.size) +
+      "). The version there now is saved as another backup first, so this can be undone the same way.",
+  });
+  if (answer.response !== 0) return { ok: false, cancelled: true };
+  try {
+    const r = await wt.restoreBackup(backupDir(), row.backup);
+    return { ok: true, restored: r.restored, previous: r.previous };
+  } catch (e) {
+    return { ok: false, text: String((e && e.message) || e) };
+  }
+});
+
+ipcMain.handle("tools:show-backup", async (_e, id) => {
+  const row = (await require("./writetools").listBackups(backupDir(), 100000)).find((r) => r.backup === String(id));
+  if (!row) return { ok: false };
+  appShell.showItemInFolder(row.backup);
+  return { ok: true };
+});
+
+// The Office files that were attached to messages (they stay in the attachments folder).
+ipcMain.handle("tools:attachments", async () => {
+  const dir = attachmentsDir();
+  let names = [];
+  try { names = await fs.promises.readdir(dir); } catch (e) { return []; }
+  const out = [];
+  for (const name of names) {
+    if (name.endsWith(".tmp")) continue;
+    try {
+      const st = await fs.promises.stat(path.join(dir, name));
+      if (st.isFile()) out.push({ name, size: st.size, t: st.mtimeMs });
+    } catch (e) { /* gone meanwhile */ }
+  }
+  return out;
+});
+
+// Deletes attachments the page says no chat uses. Only plain names of files that are in the
+// folder are taken, and the user is asked first, with the count and the size.
+ipcMain.handle("tools:delete-attachments", async (event, names) => {
+  if (!Array.isArray(names) || !names.length) return { ok: true, deleted: 0, freed: 0 };
+  const dir = attachmentsDir();
+  const found = [];
+  for (const name of names.slice(0, 5000)) {
+    if (typeof name !== "string" || name !== path.basename(name) || name === "." || name === "..") continue;
+    try {
+      const st = await fs.promises.stat(path.join(dir, name));
+      if (st.isFile()) found.push({ name, size: st.size });
+    } catch (e) { /* not there */ }
+  }
+  if (!found.length) return { ok: true, deleted: 0, freed: 0 };
+  const total = found.reduce((s, f) => s + f.size, 0);
+  const answer = await confirmBox(event, {
+    type: "warning",
+    buttons: ["Delete", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: "Delete attachments",
+    message: "Delete " + found.length + (found.length === 1 ? " attached file" : " attached files") + " (" + fmtBytes(total) + ")?",
+    detail: "These files are not used by any chat. They cannot be brought back from the recycle bin.",
+  });
+  if (answer.response !== 0) return { ok: false, cancelled: true };
+  let deleted = 0;
+  let freed = 0;
+  for (const f of found) {
+    try { await fs.promises.unlink(path.join(dir, f.name)); deleted++; freed += f.size; } catch (e) { /* in use: left */ }
+  }
+  return { ok: true, deleted, freed };
+});
+
 // Old day folders of backups go, once per session, before the first write.
 let pruned = false;
 function pruneBackups() {
@@ -861,6 +972,7 @@ function defsFor(c) {
   if (c.enabled && c.roots.length) defs.push(...ft.TOOL_DEFS);
   if (c.enabled && c.roots.length && c.writable.length) defs.push(...WRITE_TOOL_DEFS);
   if (c.web) defs.push(...web().WEB_TOOL_DEFS);
+  if (c.library && library().findLibrary()) defs.push(...library().LIBRARY_TOOL_DEFS);
   if (c.shell) defs.push(...shell().SHELL_TOOL_DEFS);
   return defs;
 }

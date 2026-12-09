@@ -131,6 +131,8 @@ class Element {
     return n;
   }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  // As in a browser: this node, or one of its descendants.
+  contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
   replaceWith(n) {
     const p = this.parentNode;
     if (!p) return;

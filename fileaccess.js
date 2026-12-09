@@ -2,7 +2,7 @@
 /* FILE-ACCESS */
 /* global currentConv, streamMsg:writable, streamId:writable, server, startGeneration, finishStream,
    renderConversation, saveConvs, openSettings, toast, toastTimer:writable, shortHost, scrollToEnd,
-   conversations */
+   conversations, generating */
 // The model's tools, page side: reading files in folders chosen in Settings, writing files in
 // the folders marked "Can write", fetching web pages and running commands. The main process
 // keeps the settings (only its native folder picker can add a folder), checks each call and
@@ -22,6 +22,8 @@
   const MAX_ROUNDS = 20;     // replies with tool calls in one turn; then one more without tools
   const MAX_CALLS = 8;       // calls run from one reply; any more are answered as skipped
   const KEEP_CHARS = 24000;  // a tool result as kept in the chat; a longer one loses its middle (cutMiddle)
+  // What the model gets in place of a result the user dropped from the context (a step's "Drop from context").
+  const DROPPED_NOTE = "[The user removed this output from the conversation to save space. Call the tool again if it is needed.]";
   const TAIL_CHARS = 2000;   // what a result cut for length keeps of its end, where the tools put their notes
   const NEAR_CHARS = 1000;   // a cut moves to a line break this close to it
   const ARGS_CHARS = 20000;  // the arguments shown on an approval card
@@ -34,9 +36,10 @@
     write_file: "write", edit_file: "write", write_docx: "write", write_xlsx: "write", write_pptx: "write",
     fetch_url: "web",
     run_command: "shell",
+    search_library: "library", read_library_paper: "library", list_library_collections: "library",
   };
   const TOOL_NAMES = Object.keys(KIND);
-  const KINDS = ["read", "write", "web", "shell"];
+  const KINDS = ["read", "write", "web", "shell", "library"];
   const kindOf = (name) => (Object.prototype.hasOwnProperty.call(KIND, name) ? KIND[name] : null);
 
   // The system-prompt paragraph starts with this; fileaccess-main.js removes the paragraph
@@ -218,6 +221,19 @@
         d = "Fetch " + (pick(a, KEYS.url) || "?") + (s && s !== "0" ? " from character " + s : "");
         break;
       }
+      case "search_library": {
+        const col = pick(a, ["collection"]);
+        d = "Search the library for \"" + (pick(a, KEYS.query) || "?") + "\"" + (col ? " in " + col : "");
+        break;
+      }
+      case "read_library_paper": {
+        const qn = pick(a, ["question"]);
+        d = "Read library paper " + (pick(a, ["item", "key", "doi", "title"]) || "?") + (qn ? " for \"" + qn + "\"" : "");
+        break;
+      }
+      case "list_library_collections":
+        d = "List the library's collections";
+        break;
       case "run_command": {
         const cwd = pick(a, KEYS.cwd);
         d = "Run " + (oneLine(pick(a, KEYS.command), 300) || "?") + (cwd ? " (in " + cwd + ")" : "");
@@ -302,7 +318,8 @@
       if (!withTools) return null;
       const owner = ownerOf(messages, j);
       if (!owner || !owner.toolCalls.some((c) => c.id === m.toolCallId)) return null;
-      const content = String(m.content || "");
+      // A result the user dropped from the context goes as a short note; the chat keeps the output.
+      const content = m.dropped === true ? DROPPED_NOTE : String(m.content || "");
       return backend === "ollama"
         ? { role: "tool", content, tool_name: m.name }
         : { role: "tool", tool_call_id: m.toolCallId, content };
@@ -377,6 +394,8 @@
       case "write": return c.askWrite !== false && !a.write;
       case "web": return c.askWeb !== false && !(host && Object.prototype.hasOwnProperty.call(a.web, host) && a.web[host] === true);
       case "shell": return c.askShell !== false;
+      // The user's Zotero library: turning it on in Settings is the permission; no card per call.
+      case "library": return false;
       default: return true;
     }
   }
@@ -406,7 +425,7 @@
 
   const OFF = {
     enabled: false, auto: false, ask: true, roots: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true,
-    shellName: "", shellCwd: "", backupDir: "",
+    library: false, libraryDir: "", shellName: "", shellCwd: "", backupDir: "",
   };
   let cfg = Object.assign({}, OFF);
   // The turn whose tool calls are being handled:
@@ -432,6 +451,8 @@
         askWeb: state.askWeb !== false,
         shell: state.shell === true,
         askShell: state.askShell !== false,
+        library: state.library === true,
+        libraryDir: str(state.libraryDir),
         shellName: str(state.shellName),
         shellCwd: str(state.shellCwd),
         backupDir: str(state.backupDir),
@@ -453,6 +474,7 @@
       case "write": return files && cfg.roots.some((r) => r.writable);
       case "web": return cfg.web;
       case "shell": return cfg.shell;
+      case "library": return cfg.library && !!cfg.libraryDir;
       default: return false;
     }
   }
@@ -479,6 +501,7 @@
         "\"- \" bullets, \"1. \" numbered items; it cannot write formatting, images or tables.");
     }
     if (kindOn("web")) lines.push("Web: fetch_url reads a public web page or text file from its address.");
+    if (kindOn("library")) lines.push("Library: search_library, read_library_paper and list_library_collections search the user's own Zotero library (papers they collected, with the text of their PDFs). Search it first for what the user already has on a topic.");
     if (kindOn("shell")) {
       lines.push("Commands: run_command runs a " + (cfg.shellName || "shell") + " command on the user's computer" +
         (cfg.shellCwd ? ", in " + cfg.shellCwd + " unless you give another folder" : "") + "." +
@@ -832,17 +855,24 @@
       box.appendChild(grid);
     }
 
-    if ((name === "write_file" || name === "write_xlsx" || name === "write_pptx") && typeof c.preview === "string") {
+    // A file write_file replaces shows what changes in it (a diff); a new file, and the other
+    // write tools, show the new text.
+    const hasDiff = name === "write_file" && Array.isArray(c.diff);
+    if ((name === "write_file" || name === "write_xlsx" || name === "write_pptx") && typeof c.preview === "string" && !hasDiff) {
       box.appendChild(el("div", "fa-cap", "The new text" + (c.previewCut ? ", first part" : "") + ":"));
       box.appendChild(el("pre", "fa-pre", visible(c.preview) +
         (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
+    }
+    if (hasDiff && !c.diff.length) {
+      box.appendChild(el("div", "fa-cap", "The new text is the same as the file: nothing changes."));
     }
     if (name === "write_docx" && typeof c.preview === "string") {
       box.appendChild(el("div", "fa-cap", "The text of the document" + (c.previewCut ? ", first part" : "") + ":"));
       box.appendChild(el("pre", "fa-pre", visible(c.preview) +
         (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
     }
-    if (name === "edit_file" && Array.isArray(c.diff)) {
+    if ((name === "edit_file" || hasDiff) && Array.isArray(c.diff) && c.diff.length) {
+      if (hasDiff) box.appendChild(el("div", "fa-cap", "What changes in the file:"));
       const pre = el("pre", "fa-pre fa-diff");
       for (const d of c.diff) {
         const t = d && (d.t === "-" || d.t === "+") ? d.t : " ";
@@ -851,6 +881,7 @@
           n.padStart(5) + " " + t + " " + visible(d && typeof d.text === "string" ? d.text : "") + "\n");
         pre.appendChild(line);
       }
+      if (hasDiff && Number(c.diffCut) > 0) pre.appendChild(el("span", "fa-ctx", "[... " + Number(c.diffCut).toLocaleString("en-US") + " more lines]\n"));
       box.appendChild(pre);
     }
     if (name === "run_command" && typeof c.command === "string") {
@@ -952,10 +983,27 @@
       desc.title = desc.textContent;
       line.append(el("span", "fa-dot"), desc);
       const note = res ? res.summary : now ? (now.state === "ask" ? "waiting for you" : "running...") : live ? "" : "Interrupted";
-      if (note) line.appendChild(el("span", "fa-sum", note));
+      const said = note || "";
+      const sum = el("span", "fa-sum", said + (res && res.dropped ? (said ? " - " : "") + "dropped from context" : ""));
+      if (sum.textContent) line.appendChild(sum);
+      // A large result can be taken out of what the model is sent from now on (the chat keeps it).
+      if (res && res.content && res.ok) {
+        const drop = el("button", "fa-drop", res.dropped ? "Use again" : "Drop from context");
+        drop.type = "button";
+        drop.title = res.dropped
+          ? "Send the model this output again"
+          : "Send the model a short note instead of this output from now on. The output stays here; this saves context.";
+        drop.addEventListener("click", () => {
+          if (typeof generating !== "undefined" && generating) { toast("Wait for the reply to finish"); return; }
+          if (res.dropped) delete res.dropped; else res.dropped = true;
+          saveConvs();
+          renderConversation();
+        });
+        line.appendChild(drop);
+      }
       step.appendChild(line);
       if (res && res.content) {
-        const det = el("details", "fa-out");
+        const det = el("details", "fa-out" + (res.dropped ? " fa-dropped" : ""));
         det.append(el("summary", "", "Result"), el("pre", "", res.content));
         step.appendChild(det);
       }
@@ -1033,6 +1081,10 @@
       "from this chat, including from your files, to the site.</p>" +
       "</div>" +
       '<div class="fa-group">' +
+      '<label class="fa-check"><input type="checkbox" id="faLibrary" /> <b>Zotero library</b>: let the model search and read the papers in it</label>' +
+      '<p class="fa-hint" id="faLibraryHint"></p>' +
+      "</div>" +
+      '<div class="fa-group">' +
       '<label class="fa-check"><input type="checkbox" id="faShell" /> <b>Commands</b>: let the model run <span id="faShellName">shell</span> commands</label>' +
       '<label class="fa-check fa-sub"><input type="checkbox" id="faAskShell" /> Ask me before each command</label>' +
       '<p class="fa-hint" id="faShellHint"></p>' +
@@ -1045,6 +1097,7 @@
     on("faAskWrite", (b) => update({ askWrite: b.checked }));
     on("faWeb", (b) => update({ web: b.checked }));
     on("faAskWeb", (b) => update({ askWeb: b.checked }));
+    on("faLibrary", (b) => update({ library: b.checked }));
     on("faShell", (b) => (b.checked ? confirmShell({ shell: true }, b) : update({ shell: false })));
     on("faAskShell", (b) => (b.checked ? update({ askShell: true }) : confirmShell({ askShell: false }, b)));
     section.querySelector("#faAdd").addEventListener("click", addFolder);
@@ -1063,6 +1116,12 @@
     q("faWeb").checked = cfg.web;
     q("faAskWeb").checked = cfg.askWeb;
     q("faShell").checked = cfg.shell;
+    q("faLibrary").checked = cfg.library;
+    q("faLibrary").disabled = !cfg.libraryDir;
+    q("faLibraryHint").textContent = cfg.libraryDir
+      ? "Reads your Zotero library in " + cfg.libraryDir + " (read-only, no network): titles, authors, abstracts and the text Zotero extracted from your PDFs. " +
+        "What it finds goes to the model, with no card to allow each search."
+      : "No Zotero library was found (the app looks in your Zotero folder, or the one named by ZOTERO_DIR).";
     q("faAskShell").checked = cfg.askShell;
     q("faAskWeb").disabled = !cfg.web;
     q("faAskShell").disabled = !cfg.shell;
@@ -1111,6 +1170,7 @@
       can.push("read files in:\n" + cfg.roots.map((r) => "    " + r.path + (r.writable ? " (can write)" : "")).join("\n"));
     }
     if (kindOn("web")) can.push("fetch web pages" + (cfg.askWeb ? "" : " without asking"));
+    if (kindOn("library")) can.push("search your Zotero library");
     if (kindOn("shell")) can.push("run commands" + (cfg.askShell ? "" : " WITHOUT asking"));
     b.classList.toggle("active", can.length > 0);
     b.classList.toggle("danger", cfg.auto || (kindOn("shell") && !cfg.askShell));
@@ -1156,7 +1216,7 @@
     if (!phase) return null;
     for (const now of phase.live.values()) {
       if (now.state === "ask") return { text: "Waiting for your answer", since: now.askedAt };
-      const text = now.kind === "shell" ? "Running a command" : now.kind === "web" ? "Reading a web page" : "Working with files";
+      const text = now.kind === "shell" ? "Running a command" : now.kind === "web" ? "Reading a web page" : now.kind === "library" ? "Searching your library" : "Working with files";
       return { text, since: now.since };
     }
     return { text: "Using tools" };

@@ -18,6 +18,10 @@
   const NUL = "\u0000";
   const MAX_DEPTH = 12; // nesting limit for lists and block quotes
 
+  // Formulas (mathml.js) and diagrams (diagram.js) are optional: without them the source stays text.
+  const lib = (name, file) => root[name] || (typeof module === "object" && module.exports ? require(file) : null);
+  const unescapeHtml = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+
   function escapeHtml(s) {
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
@@ -53,6 +57,22 @@
       }
       return hold("<code>" + body + "</code>");
     });
+
+    // Formulas: $$...$$ and \[...\] (as a display), $...$ and \(...\). The text is already
+    // escaped, so what the formula holds is unescaped for the parser, which escapes it again.
+    const T = lib("TexMath", "./mathml.js");
+    if (T && /[$\\]/.test(s)) {
+      const put = (m, body, display) => {
+        const html = T.texToMathML(unescapeHtml(body), display);
+        return html ? hold(html) : m;
+      };
+      s = s.replace(/(?<!\\)\$\$([^$\n]{1,500}?)\$\$/g, (m, b) => put(m, b, true));
+      s = s.replace(/\\\[([\s\S]{1,500}?)\\\]/g, (m, b) => put(m, b, true));
+      s = s.replace(/\\\(([\s\S]{1,500}?)\\\)/g, (m, b) => put(m, b, false));
+      // Like pandoc: no space inside the dollars, and no digit right after the closing one, so
+      // "costs $5 and $10" is not a formula.
+      s = s.replace(/(?<![\\$\w])\$(?=[^\s$])((?:[^$\n\\]|\\.){1,300}?)(?<=[^\s\\])\$(?![\d$])/g, (m, b) => put(m, b, false));
+    }
 
     // Then links, so that emphasis markers inside a URL are left alone. The text is
     // already escaped here; a URL that contained a quote or angle bracket is not a link.
@@ -113,7 +133,22 @@
     return true;
   }
 
+  // ```mermaid: a flowchart drawn as a picture, with the source kept (hidden) for Copy. Anything
+  // diagram.js does not draw stays a code block.
+  function diagramBlock(text) {
+    const D = lib("Diagram", "./diagram.js");
+    const svg = D ? D.renderDiagram(text) : null;
+    if (!svg) return null;
+    return '<div class="codeblock diagram"><div class="codebar"><span>diagram</span>' +
+      '<button class="copybtn" type="button">Copy</button></div><div class="diagram-svg">' + svg +
+      '</div><pre class="diagram-src"><code>' + escapeHtml(text) + "</code></pre></div>";
+  }
+
   function codeBlock(lang, text) {
+    if (String(lang).trim().toLowerCase() === "mermaid") {
+      const d = diagramBlock(text);
+      if (d) return d;
+    }
     return '<div class="codeblock"><div class="codebar"><span>' + escapeHtml(lang || "code") +
       '</span><button class="copybtn" type="button">Copy</button></div><pre><code>' +
       escapeHtml(text) + "</code></pre></div>";
@@ -257,6 +292,32 @@
         if (i < lines.length) i++; // the closing fence
         out.push(codeBlock(m[3].trim(), code.join("\n")));
         continue;
+      }
+
+      // $$ ... $$ or \[ ... \] on lines of their own: a formula shown on its own. Without a
+      // closing line (a reply still streaming), or when the text is no formula, it stays text.
+      m = line.match(/^[ \t]*(\$\$|\\\[)(.*)$/);
+      const T = m && lib("TexMath", "./mathml.js");
+      if (T) {
+        const closer = m[1] === "$$" ? "$$" : "\\]";
+        const first = m[2];
+        let body = null;
+        let end = i;
+        const same = first.lastIndexOf(closer);
+        if (same >= 0 && first.slice(same + closer.length).trim() === "") body = first.slice(0, same);
+        else {
+          const acc = [first];
+          for (let k = i + 1; k < lines.length && k < i + 60; k++) {
+            const at = lines[k].indexOf(closer);
+            if (at >= 0) {
+              if (lines[k].slice(at + closer.length).trim() === "") { acc.push(lines[k].slice(0, at)); body = acc.join("\n"); end = k; }
+              break;
+            }
+            acc.push(lines[k]);
+          }
+        }
+        const html = body !== null ? T.texToMathML(body, true) : null;
+        if (html) { flush(); out.push('<div class="math-block">' + html + "</div>"); i = end + 1; continue; }
       }
 
       m = line.match(HEADING);

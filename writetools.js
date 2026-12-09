@@ -58,6 +58,8 @@ const WRITE_LIMITS = {
   replaceFileBytes: 200 << 20, // write_file does not replace (and back up) a larger file
   previewChars: 4000,      // the start of the new text shown on the approval card
   diffLines: 120,          // lines of an edit shown on the card
+  diffFileBytes: 1 << 20,  // write_file shows what changes (a diff) in a file up to this size...
+  diffCells: 4000000,      // ...when the changed middle is at most this many lines by this many
   shownLines: 30,          // lines of an edit shown to the model afterwards
 };
 const HEAD_BYTES = 64 * 1024; // the start of a larger file, for its BOM and line ends
@@ -598,6 +600,82 @@ function stamp(d) {
   };
 }
 
+// ---------- the list of backups, and putting one back ----------
+
+// Each copy is also written as a line to backups.index.jsonl: where the copy is, and which file
+// it is a copy of. The copy's own name has only the file's name, so without the line a copy
+// cannot be put back where it came from. Copies made before the list existed are not in it.
+// The list sits next to the backup folder, not in it: the folder holds day folders only.
+const indexFile = (backupDir) => path.join(path.dirname(backupDir), path.basename(backupDir) + ".index.jsonl");
+const INDEX_TAIL_BYTES = 4 << 20; // only the end of a long list is read
+
+async function recordBackup(backupDir, copy, original) {
+  try {
+    const st = await fsp.stat(copy);
+    const line = JSON.stringify({ t: Date.now(), backup: copy, original, size: st.size }) + "\n";
+    await fsp.appendFile(indexFile(backupDir), line, "utf8");
+  } catch (e) { /* the copy is made; only the way back is lost */ }
+}
+
+// The copies that are still there, newest first: { backup, original, t, size }.
+async function listBackups(backupDir, limit) {
+  let text = "";
+  try {
+    const fh = await fsp.open(indexFile(backupDir), "r");
+    try {
+      const { size } = await fh.stat();
+      const from = Math.max(0, size - INDEX_TAIL_BYTES);
+      const buf = Buffer.alloc(size - from);
+      await fh.read(buf, 0, buf.length, from);
+      text = buf.toString("utf8");
+      if (from > 0) text = text.slice(text.indexOf("\n") + 1); // the first line may be cut
+    } finally { await fh.close(); }
+  } catch (e) { return []; }
+  const rows = [];
+  const seen = new Set();
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0 && rows.length < (limit || 200); i--) {
+    let r;
+    try { r = JSON.parse(lines[i]); } catch (e) { continue; }
+    if (!r || typeof r.backup !== "string" || typeof r.original !== "string" || seen.has(r.backup)) continue;
+    // Only what is inside the backup folder counts, whatever the list says.
+    const rel = path.relative(backupDir, r.backup);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    seen.add(r.backup);
+    try { if (!(await fsp.stat(r.backup)).isFile()) continue; } catch (e) { continue; }
+    rows.push({ backup: r.backup, original: r.original, t: Number(r.t) || 0, size: Number(r.size) || 0 });
+  }
+  return rows;
+}
+
+// Puts a copy back where it came from. The file that is there now is copied first, so that a
+// restore can be undone the same way. The page's request names only a copy from the list.
+async function restoreBackup(backupDir, copy) {
+  const row = (await listBackups(backupDir, 100000)).find((r) => r.backup === copy);
+  if (!row) throw new ToolError("That backup is not in the list any more.");
+  const target = row.original;
+  if (!path.isAbsolute(target)) throw new ToolError("The backup does not say where the file was.");
+  let dirOk = false;
+  try { dirOk = (await fsp.stat(path.dirname(target))).isDirectory(); } catch (e) { /* missing */ }
+  if (!dirOk) throw new ToolError("The folder " + path.dirname(target) + " is not there any more, so the file cannot be put back.");
+  let saved = null;
+  let st = null;
+  try { st = await fsp.lstat(target); } catch (e) { /* the file is gone: restored as a new file */ }
+  if (st) {
+    if (!st.isFile() || st.isSymbolicLink()) throw new ToolError(target + " is not a plain file, so it was not replaced.");
+    saved = await backup(target, backupDir);
+  }
+  const tmp = target + ".restore-" + process.pid + ".tmp";
+  try {
+    await fsp.copyFile(copy, tmp);
+    await fsp.rename(tmp, target);
+  } catch (e) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw new ToolError("The file could not be put back (" + (e.code || e.message) + ").");
+  }
+  return { restored: target, previous: saved };
+}
+
 // Copies the file about to be replaced into the backup folder; returns the copy's path.
 async function backup(file, backupDir) {
   if (!backupDir) return null;
@@ -609,6 +687,7 @@ async function backup(file, backupDir) {
     const dest = path.join(dir, s.time + (n ? "-" + n : "") + "-" + name);
     try {
       await fsp.copyFile(file, dest, fs.constants.COPYFILE_EXCL);
+      await recordBackup(backupDir, dest, file);
       return dest;
     } catch (e) {
       if (!e || e.code !== "EEXIST") {
@@ -895,7 +974,16 @@ async function writeFileTool(args, ctx, opts) {
   if (was) card.oldEncoding = was;
   if (t.folder.missing.length) card.newFolders = true;
   if (warnings.length) card.warnings = warnings;
-  if (opts.mode === "check") return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
+  if (opts.mode === "check") {
+    // A file that is replaced shows what changes in it, not only the new text.
+    if (t.st && t.st.size <= WRITE_LIMITS.diffFileBytes) {
+      try {
+        const dec = decodeExact(await fsp.readFile(t.target));
+        if (dec) Object.assign(card, replaceDiff(dec.text, text));
+      } catch (e) { /* no diff: the card shows the new text */ }
+    }
+    return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
+  }
 
   const { target, saved } = await saveBytes(t, buf, ctx, opts);
   const what = (t.st ? "Replaced " : "Created ") + target + " (" + fmtSize(buf.length) + ", " + plural(lineCount(content), "line") + ", " + enc.label + ").";
@@ -1062,6 +1150,71 @@ function diffLines(text, start, end, put) {
   return out.slice(0, WRITE_LIMITS.diffLines).map((d) => ({ n: d.n, t: d.t, text: ft.cutAt(String(d.text), 2000) }));
 }
 
+// What write_file changes in a file it replaces, for the approval card: the lines that differ,
+// with two lines around each change, in the shape of edit_file's diff ({ n, t, text }: the
+// old line's number for " " and "-", null for "+"). Returns { diff, diffCut } where diffCut is
+// how many lines did not fit, and { diff: [] } when nothing changes.
+function replaceDiff(oldText, newText) {
+  const strip = (l) => (l.endsWith("\r") ? l.slice(0, -1) : l);
+  const a = oldText.split("\n").map(strip);
+  const b = newText.split("\n").map(strip);
+  let s = 0;
+  while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let ea = a.length;
+  let eb = b.length;
+  while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  if (s === a.length && s === b.length) return { diff: [] };
+
+  // The ops between the common start and end: " " keeps a line, "-" drops one, "+" adds one.
+  const ops = [];
+  const n = ea - s;
+  const m = eb - s;
+  if (n * m <= WRITE_LIMITS.diffCells) {
+    // Longest common subsequence of the lines in the middle.
+    const w = m + 1;
+    const L = new Uint32Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        L[i * w + j] = a[s + i] === b[s + j] ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (a[s + i] === b[s + j]) { ops.push([" ", s + i, a[s + i]]); i++; j++; }
+      else if (L[(i + 1) * w + j] >= L[i * w + j + 1]) { ops.push(["-", s + i, a[s + i]]); i++; }
+      else { ops.push(["+", null, b[s + j]]); j++; }
+    }
+    while (i < n) { ops.push(["-", s + i, a[s + i]]); i++; }
+    while (j < m) { ops.push(["+", null, b[s + j]]); j++; }
+  } else {
+    // Too many lines to line up: the middle is shown as removed and added.
+    for (let i = 0; i < n; i++) ops.push(["-", s + i, a[s + i]]);
+    for (let j = 0; j < m; j++) ops.push(["+", null, b[s + j]]);
+  }
+  const all = [];
+  for (let k = Math.max(0, s - 2); k < s; k++) all.push([" ", k, a[k]]);
+  all.push(...ops);
+  for (let k = ea; k < Math.min(a.length, ea + 2); k++) all.push([" ", k, a[k]]);
+
+  // Keep the changes and two lines around each; "..." stands for a stretch left out.
+  const near = new Array(all.length).fill(false);
+  all.forEach((o, k) => {
+    if (o[0] === " ") return;
+    for (let x = Math.max(0, k - 2); x <= Math.min(all.length - 1, k + 2); x++) near[x] = true;
+  });
+  const out = [];
+  let gap = false;
+  all.forEach((o, k) => {
+    if (!near[k]) { gap = true; return; }
+    if (gap && out.length) out.push({ n: null, t: " ", text: "..." });
+    gap = false;
+    out.push({ n: o[1] === null ? null : o[1] + 1, t: o[0], text: ft.cutAt(String(o[2]), 2000) });
+  });
+  const cut = Math.max(0, out.length - WRITE_LIMITS.diffLines);
+  return { diff: out.slice(0, WRITE_LIMITS.diffLines), diffCut: cut };
+}
+
 // ---------- write_docx ----------
 
 const DOCX_WRITE_LIMITS = {
@@ -1183,4 +1336,4 @@ async function runWriteTool(name, args, opts) {
 // What officewrite.js builds on: the path checks, the card's comparison state and the writing.
 const INTERNALS = { resolveForWrite, checkTarget, saveBytes, expectOf, pick, textValue, KEYS, WRITE_LIMITS };
 
-module.exports = { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES, WRITE_LIMITS, runWriteTool, encode, encodingOf, eolOf };
+module.exports = { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES, WRITE_LIMITS, runWriteTool, encode, encodingOf, eolOf, listBackups, restoreBackup, replaceDiff };
