@@ -99,6 +99,10 @@ stand in, **Show summary** shows what the model gets, and **Undo** (on the lates
 the messages themselves again. Editing or regenerating a message above the line also drops the
 summary. Stop cancels a summary being written.
 
+If the server refuses a request as longer than its window, the older messages are summarized
+and the request is made again. With automatic summaries off, or when the current turn alone is
+too long, the error says what to do instead.
+
 ## Tools: files, web pages and commands
 
 With a model that supports tool calling, the model can work on your computer. There are three
