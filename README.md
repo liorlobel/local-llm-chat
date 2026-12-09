@@ -174,12 +174,14 @@ list order, for reading and for writing alike; a new file goes into the first fo
 | `find_files`     | Finds files and folders by name, in all subfolders: a pattern such as `*.csv` or `src/**/*.py`, or a word |
 | `search_text`    | Gives the lines that contain a word, phrase or regular expression, with paths and line numbers |
 | `read_file`      | Gives a text file with line numbers, up to 500 lines or 16,000 characters at a time; longer files come in parts |
+| `read_docx`      | Gives the text of a Word `.docx` document with line numbers: paragraphs, headings as `#` lines, tables as tab-separated rows, and footnotes and headers when there are any; images and other objects are left out |
 | `write_file`     | Creates a text file (and any missing folders on the way), or replaces a whole file when the model says so |
 | `edit_file`      | Replaces an exact piece of text in a file, once or everywhere                     |
 | `read_xlsx`      | Gives an Excel workbook (`.xlsx`) as text: its sheets, one tab-separated row per line, with row numbers; a sheet or a range of cells can be asked for |
 | `read_pptx`      | Gives a PowerPoint presentation (`.pptx`) as text: every slide's title, bullets, tables and speaker notes, with line numbers |
 | `write_xlsx`     | Makes an Excel workbook from text (rows as CSV or tab-separated, sheets under `## Name` lines), or replaces one when the model says so |
 | `write_pptx`     | Makes a PowerPoint presentation from text (`## Title` per slide, bullets, tables, notes), or replaces one when the model says so |
+| `write_docx`     | Creates a `.docx` document from text: lines become paragraphs, `#`, `##` and `###` become Heading 1–3, `- ` makes a bullet and `1. ` a numbered item. Formatting, images and tables cannot be written; the document is read back before it is saved, and an old version is backed up when one is replaced |
 
 Writing is careful with your files:
 
@@ -200,11 +202,13 @@ Writing is careful with your files:
 - Nothing is written through a link or junction at the end of a path, and a short 8.3 name
   (`PROGRA~1`) is checked as the file it opens. A path that ends in `\` or `/` is refused.
 - Text files only. A file with a NUL byte anywhere in it counts as binary and is refused
-  whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, Office
-  files, images and programs, files whose bytes do not fit their own encoding, and names
-  Windows reserves for devices (`CON`, `PRN.txt`, `COM1.log`, ...). A file that is text at
-  the start, such as a log with NUL bytes further on, can still be read, but not changed.
-  Excel and PowerPoint files have their own tools (below).
+  whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, images
+  and programs, files whose bytes do not fit their own encoding, and names Windows reserves for
+  devices (`CON`, `PRN.txt`, `COM1.log`, ...). Office files are the exception, through their own
+  tools: `read_docx` and `write_docx` for Word `.docx` files, and `read_xlsx`, `read_pptx`,
+  `write_xlsx` and `write_pptx` for Excel and PowerPoint (older formats such as `.doc`, `.xls` and
+  `.ppt` have to be saved in the newer format first). A file that is text at the start, such as a
+  log with NUL bytes further on, can still be read, but not changed.
 
 #### Excel and PowerPoint files
 

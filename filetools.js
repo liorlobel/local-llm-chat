@@ -73,7 +73,8 @@ const TOOL_DEFS = [
     ["pattern"]),
   fn("search_text",
     "Search inside text files for a word or phrase, in a folder and all its subfolders (like grep). " +
-      "Returns the matching lines with file paths and line numbers. PDF, Word and other binary files are not searched.",
+      "Returns the matching lines with file paths and line numbers. PDF, Word and other binary files are not searched; " +
+      "use read_docx to look inside a .docx document.",
     {
       query: str("Text to look for."),
       path: str("Folder or file to search. Default: all allowed folders."),
@@ -86,6 +87,16 @@ const TOOL_DEFS = [
     "Read a text file. Returns numbered lines. A long file comes in parts: call again with start_line to continue.",
     {
       path: str("File to read: a full path, or a path relative to the first allowed folder."),
+      start_line: { type: "integer", description: "First line to return. Default: 1." },
+      end_line: { type: "integer", description: "Last line to return. Default: as many as fit." },
+    },
+    ["path"]),
+  fn("read_docx",
+    "Read the text of a .docx (Word) document: paragraphs, headings (as # lines) and tables (tab-separated rows), " +
+      "plus footnotes and headers when there are any. Images and other objects are not included. " +
+      "Returns numbered lines; a long document comes in parts: call again with start_line to continue.",
+    {
+      path: str("The .docx file to read: a full path, or a path relative to the first allowed folder."),
       start_line: { type: "integer", description: "First line to return. Default: 1." },
       end_line: { type: "integer", description: "Last line to return. Default: as many as fit." },
     },
@@ -1004,6 +1015,78 @@ async function readFile(args, ctx) {
   return ok(head + "\n" + body + "\n" + tail, summary);
 }
 
+// ---------- read_docx ----------
+
+const DOCX_LIMITS = {
+  readBytes: 200 << 20, // a .docx larger than this is not read
+};
+
+async function readDocxTool(args, ctx) {
+  const docx = require("./docx");
+  const target = await resolveInside(arg(args, "path"), ctx);
+  const st = await fsp.stat(target.real);
+  const name = path.basename(target.real);
+  if (st.isDirectory()) throw new ToolError(target.real + " is a folder. Use list_directory to see what is in it.");
+  if (!st.isFile()) throw new ToolError(target.real + " is not a regular file.");
+  if (!/\.docx$/i.test(name)) {
+    const kind = kindOf(name);
+    if (kind === "office") {
+      throw new ToolError(name + " is not a .docx file. read_docx reads .docx (Word 2007 and newer); " +
+        "a .doc or other Office format has to be saved as .docx first, or read with read_file when it is text.");
+    }
+    throw new ToolError(name + " is not a .docx file; read_docx reads .docx documents only.");
+  }
+  if (st.size > DOCX_LIMITS.readBytes) {
+    throw new ToolError(name + " is " + fmtSize(st.size) + ", too large for read_docx (the limit is " + fmtSize(DOCX_LIMITS.readBytes) + ").");
+  }
+  if (isOnlineOnly(st)) {
+    throw new ToolError(name + " is online-only in OneDrive, and reading it would download all of it. " +
+      "The user can make it available offline first (right-click > Always keep on this device).");
+  }
+  let buf;
+  try { buf = await fsp.readFile(target.real); } catch (e) { throw new ToolError("Cannot read " + target.real + " (" + codeOf(e) + ")."); }
+  if (!docx.isDocx(buf)) {
+    throw new ToolError(name + " does not look like a .docx file (its bytes do not start with a ZIP header). " +
+      "It may be an older .doc saved under a .docx name; the user can open it in Word and save it as .docx.");
+  }
+  let r;
+  try { r = docx.readDocx(buf); } catch (e) {
+    if (e instanceof docx.DocxError) throw new ToolError(e.message);
+    throw new ToolError("Reading " + name + " failed: " + String((e && e.message) || e));
+  }
+  const lines = r.text.trim() ? splitLines(r.text) : [];
+  if (!lines.length) {
+    return ok("The document " + target.real + " has no text (only images or other objects, perhaps).", "Read " + name + ": no text");
+  }
+  const start = Math.max(1, intArg(arg(args, "start_line"), "start_line") || 1);
+  const endArg = intArg(arg(args, "end_line"), "end_line");
+  const end = endArg && endArg > 0 ? endArg : 0;
+  if (end && end < start) throw new ToolError("end_line (" + end + ") is before start_line (" + start + ").");
+  if (start > lines.length) {
+    throw new ToolError("start_line " + start + " is past the end: the document has " + plural(lines.length, "line") + ".");
+  }
+  const from = start - 1;
+  const to = end ? Math.min(lines.length, end) : lines.length;
+  let out = [];
+  let chars = 0;
+  let next = null;
+  for (let i = from; i < to; i++) {
+    const text = cutAt(lines[i], LIMITS.lineChars);
+    if (out.length && (out.length >= LIMITS.readLines || chars + text.length > LIMITS.readChars)) { next = i + 1; break; }
+    out.push([i + 1, text]);
+    chars += text.length + 8;
+  }
+  const first = out[0][0];
+  const last = out[out.length - 1][0];
+  const what = plural(r.paragraphs, "paragraph") + (r.tables ? " and " + plural(r.tables, "table") : "");
+  const head = "Document " + target.real + " (" + fmtSize(st.size) + ", " + what + ")";
+  let tail;
+  if (next) tail = "[Lines " + first + "-" + last + " of " + fmtNum(lines.length) + ". More follows: call read_docx with start_line=" + next + ".]";
+  else tail = "[The whole document, " + fmtNum(lines.length) + " lines.]";
+  const summary = "Read " + name + (next ? ", lines " + first + "-" + last : " (whole document)");
+  return ok(head + "\n" + out.map(([n, t]) => n + ": " + t).join("\n") + "\n" + tail, summary);
+}
+
 // Runs one tool. Never throws: a failure is a result with ok:false and a message for the
 // model. opts: { roots: [folder paths], denyDirs: [folders never opened], softMs }.
 async function runTool(name, args, opts) {
@@ -1024,6 +1107,7 @@ async function runToolRaw(name, args, opts) {
       case "find_files": return await findFiles(a, ctx);
       case "search_text": return await searchText(a, ctx);
       case "read_file": return await readFile(a, ctx);
+      case "read_docx": return await readDocxTool(a, ctx);
       default: return fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
     }
   } catch (e) {
@@ -1065,7 +1149,7 @@ async function checkTool(name, args, opts) {
       const inc = arg(a, "include");
       if (inc !== undefined && String(inc).trim()) card.include = includeGlob(inc);
     }
-    if (name === "read_file") {
+    if (name === "read_file" || name === "read_docx") {
       card.start = intArg(arg(a, "start_line"), "start_line") || null;
       card.end = intArg(arg(a, "end_line"), "end_line") || null;
     }

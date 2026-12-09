@@ -84,6 +84,18 @@ const WRITE_TOOL_DEFS = [
       replace_all: { type: "boolean", description: "Replace every occurrence of old_text. Default: false." },
     },
     ["path", "old_text", "new_text"]),
+  fn("write_docx",
+    "Create a .docx (Word) document from text, or replace one, in a folder the user lets you write to. Missing " +
+      "folders on the way are created. Lines become paragraphs; blank lines end a paragraph; lines starting with " +
+      "#, ## or ### become Heading 1-3; \"- \" makes a bullet and \"1. \" a numbered item. Formatting, images and " +
+      "tables cannot be written; to read an existing document, use read_docx.",
+    {
+      path: str("The .docx file to write: a full path, or a path relative to the chosen folders (the first folder " +
+        "where it already exists, otherwise the first writable folder)."),
+      content: str("The text of the document."),
+      overwrite: { type: "boolean", description: "Replace the file if it already exists. Default: false." },
+    },
+    ["path", "content"]),
 ];
 // write_xlsx and write_pptx (officewrite.js, which uses this file's checks and writing).
 WRITE_TOOL_DEFS.push(...officeWrite.defs(fn, str));
@@ -272,7 +284,7 @@ function outsideError(ctx) {
 function kindError(name, kind) {
   const what = { pdf: "a PDF", office: "an Office document", image: "an image", media: "a sound or video file", archive: "an archive" }[kind] ||
     "a binary file";
-  const tool = { xlsx: "write_xlsx", pptx: "write_pptx" }[path.extname(name).slice(1).toLowerCase()];
+  const tool = { docx: "write_docx", xlsx: "write_xlsx", pptx: "write_pptx" }[path.extname(name).slice(1).toLowerCase()];
   return new ToolError(name + " is " + what + ", and write_file and edit_file write text files only." +
     (tool ? " Use " + tool + " to make it." : ""));
 }
@@ -1050,6 +1062,97 @@ function diffLines(text, start, end, put) {
   return out.slice(0, WRITE_LIMITS.diffLines).map((d) => ({ n: d.n, t: d.t, text: ft.cutAt(String(d.text), 2000) }));
 }
 
+// ---------- write_docx ----------
+
+const DOCX_WRITE_LIMITS = {
+  contentChars: 1000000, // the text of one write_docx call
+};
+
+async function writeDocxTool(args, ctx, opts) {
+  const docx = require("./docx");
+  const t = await resolveForWrite(arg(args, "path"), ctx, ["docx"]);
+  if (opts.mode !== "check") checkTarget(opts.expect, t.target);
+  const content = textValue(pick(args, KEYS.content), "content", DOCX_WRITE_LIMITS.contentChars, true);
+  const overwrite = boolArg(pick(args, KEYS.overwrite));
+  if (t.st && !overwrite) {
+    throw new ToolError("The file " + t.target + " already exists (" + fmtSize(t.st.size) + "). To replace all of it, call write_docx " +
+      "again with overwrite: true; to read it first, use read_docx.");
+  }
+  if (t.st && t.st.size > WRITE_LIMITS.replaceFileBytes) {
+    throw new ToolError(t.target + " is " + fmtSize(t.st.size) + ", too large to replace with write_docx.");
+  }
+
+  // The package: built from the text, then read back, so a document the tool cannot read
+  // itself (or that lost text on the way) is refused before anything is written.
+  let buf;
+  try { buf = docx.buildDocx(content); } catch (e) {
+    if (e instanceof docx.DocxError) throw new ToolError(e.message);
+    throw new ToolError("Building the document failed: " + String((e && e.message) || e));
+  }
+  let back;
+  try { back = docx.readDocx(buf); } catch (e) {
+    throw new ToolError("The document built from that text could not be read back (" +
+      String((e && e.message) || e) + "), so nothing was written.");
+  }
+  const lines = back.text ? back.text.split("\n") : [];
+  const paragraphs = lines.filter((l) => l.trim()).length;
+
+  const action = t.st ? "Replace" : "Create";
+  const card = {
+    tool: "write_docx",
+    action,
+    path: t.target,
+    exists: !!t.st,
+    oldSize: t.st ? t.st.size : 0,
+    newSize: buf.length,
+    newLines: paragraphs,
+    encoding: "Office Open XML",
+    preview: ft.cutAt(content, WRITE_LIMITS.previewChars),
+    previewCut: content.length > WRITE_LIMITS.previewChars ? content.length - ft.cutAt(content, WRITE_LIMITS.previewChars).length : 0,
+  };
+  if (t.folder.missing.length) card.newFolders = true;
+  if (opts.mode === "check") return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
+
+  checkExpect(opts.expect, t.st, t.target);
+  const commit = committer(opts, t.target);
+  let target = t.target;
+  let saved = null;
+  if (t.st) {
+    await checkUnchanged(target, t.st);
+    commit();
+    saved = await backupAndReplace(target, buf, t.st, opts.backupDir);
+  } else {
+    let made = [];
+    if (t.folder.missing.length) {
+      commit();
+      made = await makeFolders(t.folder);
+      // The folders exist now: they must be the ones the checks were for.
+      try {
+        const real = await fsp.realpath(path.dirname(target));
+        await checkRealFolder(real, ctx);
+        if (!samePath(path.join(real, t.name), target)) {
+          throw new ToolError("The folder " + path.dirname(target) + " changed while it was being made, so nothing was written.");
+        }
+        await checkWritable(path.join(real, t.name), ctx);
+        target = path.join(real, t.name);
+      } catch (e) {
+        await removeFolders(made);
+        throw e instanceof ToolError ? e : new ToolError("Cannot open the folder " + path.dirname(target) + " (" + ft.codeOf(e) + "). Nothing was written.");
+      }
+    }
+    commit();
+    try {
+      await createFile(target, buf);
+    } catch (e) {
+      await removeFolders(made);
+      throw e;
+    }
+  }
+  const what = (t.st ? "Replaced " : "Created ") + target + " (" + fmtSize(buf.length) + ", " + plural(paragraphs, "paragraph") + ").";
+  const text2 = what + (saved ? "\nThe previous version was saved as " + saved + "." : "");
+  return ok(text2, (t.st ? "Replaced " : "Created ") + path.basename(target) + " (" + fmtSize(buf.length) + ")");
+}
+
 // ---------- entry ----------
 
 // Runs or checks one write tool. Never throws. opts: { roots: the chosen folders, writable:
@@ -1066,6 +1169,7 @@ async function runWriteTool(name, args, opts) {
     if (officeWrite.NAMES.includes(name)) r = await officeWrite.run(name, a, ctx, o, INTERNALS);
     else if (name === "write_file") r = await writeFileTool(a, ctx, o);
     else if (name === "edit_file") r = await editFileTool(a, ctx, o);
+    else if (name === "write_docx") r = await writeDocxTool(a, ctx, o);
     else r = fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
   } catch (e) {
     r = failure(e);

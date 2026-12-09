@@ -65,7 +65,7 @@ function link(target, at) {
 // ---------- the definitions ----------
 
 test("the write tools and their arguments", () => {
-  assert.deepEqual(wt.WRITE_TOOL_NAMES, ["write_file", "edit_file", "write_xlsx", "write_pptx"]);
+  assert.deepEqual(wt.WRITE_TOOL_NAMES, ["write_file", "edit_file", "write_docx", "write_xlsx", "write_pptx"]);
   for (const d of wt.WRITE_TOOL_DEFS) {
     assert.equal(d.type, "function");
     assert.equal(d.function.parameters.type, "object");

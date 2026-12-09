@@ -10,9 +10,13 @@
 // for the result.
 const { parentPort, workerData } = require("worker_threads");
 
+// The write tools (writetools.js): they may post a commit, and write_docx, write_xlsx and write_pptx
+// write a binary package like the text tools do.
+const WRITE_TOOLS = new Set(["write_file", "edit_file", "write_docx", "write_xlsx", "write_pptx"]);
+
 async function run({ name, args, opts }) {
   const o = opts || {};
-  if (name === "write_file" || name === "edit_file" || name === "write_xlsx" || name === "write_pptx") {
+  if (WRITE_TOOLS.has(name)) {
     const onCommit = (target) => parentPort.postMessage({ type: "commit", path: typeof target === "string" ? target : "" });
     return require("./writetools").runWriteTool(name, args, Object.assign({}, o, { onCommit }));
   }
