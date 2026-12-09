@@ -68,12 +68,12 @@
       <label>Temperature: <span id="tempVal">0.7</span>
         <input id="setTemp" type="range" min="0" max="2" step="0.1" value="0.7" />
       </label>
-      <label>Context length (Ollama, 0 = server default)
+      <label>Context length (0 = the server's own; only Ollama is sent it)
         <input id="setCtx" type="number" min="0" max="400000" step="1024" value="0" />
       </label>
       <label class="compress-label">
         <input id="setCompress" type="checkbox" checked />
-        Compress long chats: replace the older part with a summary before it fills the context window
+        Summarize older messages by itself when the context window is 80% full (the chat keeps them)
       </label>
       <div class="btnrow end">
         <button id="settingsDone">Done</button>
@@ -85,6 +85,7 @@
   <script src="highlight.js"></script>
   <script src="renderer.js"></script>
   <script src="fileaccess.js"></script>
+  <script src="contextmeter.js"></script>
   <script src="updates-ui.js"></script>
 </body>
 </html>

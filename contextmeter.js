@@ -1,0 +1,543 @@
+"use strict";
+// CONTEXT: the line under the message box (how long the current turn has been running, and
+// how full the context window is) and compression. Compressing asks the model for a summary
+// of the older part of a chat and puts it into the chat as a marker (role "summary"): requests
+// carry the summary in place of everything above the marker (buildApiMessages in
+// renderer.js), and the chat itself keeps every message. Removing the marker undoes it.
+
+/* global $, currentConv, settings, saveSettings, server, model, generating:writable, streamMsg,
+   buildApiMessages, lastSummary, clock, renderConversation, saveConvs, finishStream,
+   updateComposer, toast */
+(function () {
+  const AUTO_AT = 0.8;       // summarize by itself past this part of the window
+  const MIN_PART = 1000;     // and only a part of at least this many tokens
+  const IMAGE_TOKENS = 800;  // a picture, roughly
+  const ANSWER_ROOM = 4000;  // of the window, left for writing a summary (40% of a small one)
+  const NOTES_ROOM = 1200;   // for the notes carried from one pass of a summary to the next
+  const UNKNOWN_ROOM = 6000; // for a summary request when the window is not known
+  const MAX_PASSES = 40;
+  const MAX_SHRINKS = 2;     // times the parts are cut in two when the server finds one too long
+  const TOO_LONG = /context|too long|too large|exceed|maximum/i;
+  const SUMMARY_SYSTEM = "You summarize conversations accurately and briefly.";
+  const summaryAsk = (words) => "Summarize the conversation below. Your summary will stand in for it when the " +
+    "conversation goes on, so keep what is needed to continue: what the user asked for and why, " +
+    "decisions and conclusions, names, numbers, file paths and settings, what was done and what is " +
+    "still open. Write plain notes in the language of the conversation, at most about " + words + " words. " +
+    "Answer with the summary only.";
+
+  // ---------------- counting ----------------
+
+  // About how many tokens a text is: 4 characters each, 1.5 outside ASCII (Hebrew and other
+  // scripts take more). The server's own count is used where it gave one.
+  function textTokens(text) {
+    const t = String(text || "");
+    let wide = 0;
+    for (let i = 0; i < t.length; i++) if (t.charCodeAt(i) > 126) wide++;
+    return Math.ceil((t.length - wide) / 4 + wide / 1.5);
+  }
+
+  // One message of a request.
+  function messageTokens(m) {
+    let n = 4;
+    if (typeof m.content === "string") n += textTokens(m.content);
+    else if (Array.isArray(m.content)) {
+      for (const p of m.content) n += p && p.type === "image_url" ? IMAGE_TOKENS : textTokens(p && p.text);
+    }
+    if (Array.isArray(m.images)) n += m.images.length * IMAGE_TOKENS;
+    if (Array.isArray(m.tool_calls)) n += textTokens(JSON.stringify(m.tool_calls));
+    return n;
+  }
+  const estimate = (list) => list.reduce((n, m) => n + messageTokens(m), 0);
+
+  // For sizing the passes of a summary, where too low is costly: a digit is about a token,
+  // capitals and signs about half of one. (textTokens, the meter's estimate until the server
+  // counts, is a quarter of the real count for a table of numbers.)
+  function charTokens(c) {
+    if (c > 126) return 1 / 1.5;
+    if (c >= 48 && c <= 57) return 1;                   // digits
+    if ((c >= 97 && c <= 122) || c === 32) return 0.22; // small letters, space
+    if (c === 9 || c === 10 || c === 13) return 0.7;    // tab, line end
+    return c >= 65 && c <= 90 ? 0.5 : 0.6;              // capitals, other signs
+  }
+  function sizeTokens(text) {
+    let n = 0;
+    for (let i = 0; i < text.length; i++) n += charTokens(text.charCodeAt(i));
+    return Math.ceil(n);
+  }
+
+  // The stored messages from..to-1 of a chat.
+  function partTokens(conv, from, to) {
+    let n = 0;
+    for (let j = from; j < to; j++) {
+      const m = conv.messages[j];
+      n += textTokens(m.content);
+      if (Array.isArray(m.images)) n += m.images.length * IMAGE_TOKENS;
+      for (const c of m.toolCalls || []) n += textTokens(c.arguments);
+    }
+    return n;
+  }
+
+  // ---------------- the window ----------------
+
+  const NOTHING = { key: "", tokens: 0, withTools: 0 };
+  let known = NOTHING; // what the server said, and for which server and model
+  let asked = "";      // the key the server was last asked about
+  const keyNow = () => (server && model ? server.baseUrl + "|" + server.backend + "|" + model : "");
+  const toolsOn = () => !!(window.FileAccess && window.FileAccess.toolsOn());
+
+  async function refreshWindow() {
+    const key = keyNow();
+    if (!key) return;
+    asked = key;
+    let said = null;
+    try {
+      said = await window.api.contextWindow({ baseUrl: server.baseUrl, backend: server.backend, model });
+    } catch (e) { /* not known */ }
+    if (key !== keyNow()) return;
+    // Ollama no longer says it once the model is unloaded, so the last answer is kept.
+    const tokens = Number(said && said.tokens) || (known.key === key ? known.tokens : 0);
+    known = { key, tokens, withTools: Number(said && said.withTools) || 0 };
+    draw();
+  }
+
+  // Connect or Auto-detect: the server may be back with another window, so it is asked again.
+  function serverChanged() {
+    known = NOTHING;
+    asked = "";
+  }
+
+  // The window of the model in use, or 0 when it is not known. Ollama is sent the Context
+  // length setting, and with tools on and none set a longer length (main.js); other servers
+  // are sent neither, so what they say comes first.
+  function windowSize() {
+    const said = known.key === keyNow() ? known : NOTHING;
+    const set = Number(settings.contextLength) || 0;
+    if (server && server.backend === "ollama") return set || (toolsOn() && said.withTools) || said.tokens;
+    return said.tokens || set;
+  }
+
+  // ---------------- what the chat uses ----------------
+
+  let sent = null; // { id, est, key } of the reply being generated
+
+  function requestSent(id, apiMessages) {
+    sent = { id, est: estimate(apiMessages), key: keyNow() };
+  }
+
+  // A reply ended. The server's count of its request is kept with the chat, unless it is far
+  // below what was sent (Ollama may leave out what it had cached, or have cut the history).
+  function replyEnded(conv, d) {
+    if (conv && sent && d.id === sent.id && d.usage && d.usage.prompt >= sent.est * 0.6) {
+      conv.usage = { prompt: d.usage.prompt, est: sent.est, key: sent.key };
+    }
+    sent = null;
+    refreshWindow(); // Ollama knows the window once the model is loaded
+  }
+
+  // What the next request would hold: the server's last count plus an estimate of the change
+  // since, or all estimate.
+  function usedTokens(conv) {
+    const est = estimate(buildApiMessages(conv, conv.messages.length, toolsOn()));
+    const u = conv.usage;
+    if (u && u.key === keyNow()) return { tokens: Math.max(0, u.prompt + est - u.est), counted: true };
+    return { tokens: est, counted: false };
+  }
+
+  // ---------------- compressing ----------------
+
+  let job = null;   // the summary request being answered: { id, text, since, part, parts, resolve }
+  let manual = false; // the turn is a compression the user asked for, not a reply
+
+  // Where a summary can end: before a user message, so that no tool call is parted from its
+  // result. The newest `keep` turns stay word for word (fewer if need be, but at least one);
+  // -1 when what is older is less than `min` tokens.
+  function cutPoint(conv, keep, min) {
+    const upTo = conv.messages.length;
+    const from = lastSummary(conv.messages, upTo) + 1;
+    const turns = [];
+    for (let j = from; j < upTo; j++) if (conv.messages[j].role === "user") turns.push(j);
+    for (let k = Math.min(keep, turns.length); k >= 1; k--) {
+      const cut = turns[turns.length - k];
+      if (partTokens(conv, from, cut) >= min) return cut;
+    }
+    return -1;
+  }
+
+  // For "Compress now": all but the newest exchange, or the whole chat when it is nothing but
+  // one exchange and that has its answer.
+  function manualCut(conv) {
+    const cut = cutPoint(conv, 1, 100);
+    if (cut >= 0) return cut;
+    const upTo = conv.messages.length;
+    if (lastSummary(conv.messages, upTo) >= 0 || conv.messages.filter((m) => m.role === "user").length !== 1) return -1;
+    const last = conv.messages[upTo - 1];
+    const answered = last.role === "assistant" && !last.error && String(last.content || "").trim();
+    return answered && partTokens(conv, 0, upTo) >= 100 ? upTo : -1;
+  }
+
+  // An index moved back when it falls between the two halves of a character (an emoji).
+  const wholeAt = (s, i) => {
+    const c = s.charCodeAt(i);
+    return i > 0 && c >= 0xdc00 && c <= 0xdfff ? i - 1 : i;
+  };
+
+  // A text in pieces of about `room` tokens at most, cut at a line end where one is near.
+  function pieces(text, room) {
+    const out = [];
+    let start = 0;
+    while (start < text.length) {
+      let end = start;
+      for (let n = 0; end < text.length && n < room; end++) n += charTokens(text.charCodeAt(end));
+      if (end < text.length) {
+        const nl = text.lastIndexOf("\n", end - 1);
+        end = nl > (start + end) / 2 ? nl + 1 : wholeAt(text, end);
+      }
+      out.push(text.slice(start, end));
+      start = end;
+    }
+    return out;
+  }
+
+  // A part cut in two at the middle of its tokens, at a line end where one is near.
+  function twoHalves(text) {
+    const half = sizeTokens(text) / 2;
+    let mid = 0;
+    for (let n = 0; mid < text.length && n < half; mid++) n += charTokens(text.charCodeAt(mid));
+    const before = text.lastIndexOf("\n", mid);
+    const after = text.indexOf("\n", mid);
+    const near = after < 0 || (before >= 0 && mid - before < after - mid) ? before : after;
+    const cut = near >= 0 && Math.abs(near - mid) < text.length / 8 ? near + 1 : wholeAt(text, mid);
+    return [text.slice(0, cut), "(continued) " + text.slice(cut)];
+  }
+
+  // The blocks of a transcript put together into parts of about `room` tokens at most; a
+  // block longer than that is split.
+  function inParts(blocks, room) {
+    const out = [];
+    let part = "";
+    let n = 0;
+    for (const block of blocks) {
+      for (const [i, piece] of pieces(block, room).entries()) {
+        const text = i ? "(continued) " + piece : piece;
+        const tokens = sizeTokens(text);
+        if (part && n + tokens > room) {
+          out.push(part);
+          part = "";
+          n = 0;
+        }
+        part += (part ? "\n\n" : "") + text;
+        n += tokens + 1;
+      }
+    }
+    if (part) out.push(part);
+    return out;
+  }
+
+  // The part of the chat to summarize, whole, a block of text for each message, after the
+  // summary before it if there is one.
+  function transcript(conv, from, to) {
+    const blocks = [];
+    const before = lastSummary(conv.messages, from);
+    if (before >= 0) blocks.push("Summary of what came before:\n" + conv.messages[before].content);
+    for (let j = from; j < to; j++) {
+      const m = conv.messages[j];
+      if (m.role === "user") {
+        const pictures = Array.isArray(m.images) && m.images.length ? " [attached " + m.images.length + " picture(s)]" : "";
+        blocks.push("User: " + (m.content || "") + pictures);
+      } else if (m.role === "assistant") {
+        if (m.content) blocks.push("Assistant: " + m.content);
+        for (const c of m.toolCalls || []) blocks.push("The assistant called " + c.name + " with " + (c.arguments || ""));
+      } else if (m.role === "tool") {
+        blocks.push("Result of " + m.name + ": " + (m.content || ""));
+      }
+    }
+    return blocks;
+  }
+
+  function finishJob(j, result) {
+    if (job !== j) return;
+    job = null;
+    j.resolve(result);
+  }
+
+  // renderer.js hands every stream event here first; true when it belongs to the summary.
+  function streamEvent(type, d) {
+    if (!job || !d || d.id !== job.id) return false;
+    if (type === "token") job.text += d.text;
+    else if (type === "error") finishJob(job, { error: d.error });
+    else finishJob(job, { text: job.text.trim(), incomplete: d.incomplete });
+    return true;
+  }
+
+  // Stop or Esc while a summary is written.
+  function stop() {
+    if (!job) return false;
+    window.api.stopChat(job.id);
+    finishJob(job, { stopped: true });
+    return true;
+  }
+
+  // Why a reply that did not end by itself is no summary (main.js marks such a reply).
+  const CUT_OFF = {
+    length: "the model ran out of room before the summary was done",
+    closed: "the connection closed before the summary was done",
+    stopped: "it was interrupted",
+  };
+
+  // One request of a summary. Resolves { text, incomplete }, { error } or { stopped }.
+  async function ask(to, content, step) {
+    const id = "sum-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    const done = new Promise((resolve) => { job = Object.assign({ id, text: "", resolve }, step); });
+    const mine = job;
+    update(); // starts the turn's clock when the summary comes before a reply
+    try {
+      await window.api.startChat(Object.assign({
+        id,
+        messages: [
+          { role: "system", content: SUMMARY_SYSTEM },
+          { role: "user", content },
+        ],
+        temperature: Math.min(Number(settings.temperature) || 0, 0.3),
+        useTools: false,
+        keepToolHistory: false,
+        noTruncate: true, // a request that is too long must fail, not lose its start (Ollama)
+      }, to));
+    } catch (e) {
+      finishJob(mine, { error: String((e && e.message) || e) });
+    }
+    return done;
+  }
+
+  // What pass k asks for: a summary of its part, with the notes on the parts before.
+  function passText(parts, k, notes, words) {
+    let text = summaryAsk(words);
+    if (parts.length > 1) {
+      text += "\n\nThe conversation is long, so it comes in " + parts.length + " parts; this is part " + (k + 1) + "." +
+        (notes ? " Your notes on the parts before it are given first: write the notes again so that they cover those parts and this one." : "");
+    }
+    if (notes) text += "\n\n<notes>\n" + notes + "\n</notes>";
+    return text + "\n\n<conversation>\n" + parts[k] + "\n</conversation>";
+  }
+
+  // Summarizes everything above conv.messages[cut] and puts the marker there. Resolves
+  // "done", "stopped" or "failed" (which has been said in a toast).
+  async function summarize(conv, cut) {
+    const from = lastSummary(conv.messages, cut) + 1;
+    const blocks = transcript(conv, from, cut);
+    const source = blocks.join("\n\n");
+    // The request for the summary has to fit in the window too. What does not goes in several
+    // passes, each adding to the notes of the one before, so that nothing is left out.
+    const size = windowSize() || (server.backend === "ollama" ? 8192 : 0);
+    const room = size ? size - Math.min(ANSWER_ROOM, Math.floor(size * 0.4)) : UNKNOWN_ROOM;
+    const words = Math.max(150, Math.min(600, Math.round(room / 8))); // fewer in a small window
+    const parts = sizeTokens(source) <= room ? [source]
+      : inParts(blocks, Math.max(500, room - Math.min(NOTES_ROOM, Math.floor(room * 0.4))));
+    const fail = (why) => {
+      toast("Could not summarize the older messages: " + String(why).slice(0, 160));
+      return "failed";
+    };
+    if (parts.length > MAX_PASSES) return fail("they are far longer than this model's window");
+
+    const to = { baseUrl: server.baseUrl, backend: server.backend, model, contextLength: server.backend === "ollama" ? size : 0 };
+    const since = Date.now();
+    let notes = "";
+    let shrunk = 0;
+    for (let k = 0; k < parts.length; k++) {
+      const r = await ask(to, passText(parts, k, notes, words), { since, part: k + 1, parts: parts.length });
+      if (r.stopped) return "stopped";
+      // Too long after all (the estimate is rough), or no room left to write: smaller parts.
+      const length = sizeTokens(parts[k]);
+      if (shrunk < MAX_SHRINKS && length > 1000 && (r.incomplete === "length" || TOO_LONG.test(r.error || ""))) {
+        shrunk++;
+        const rest = parts.slice(k).flatMap((p) => (sizeTokens(p) > length * 0.6 ? twoHalves(p) : [p]));
+        parts.splice(k, parts.length - k, ...rest);
+        k--;
+        continue;
+      }
+      if (r.error || r.incomplete || !r.text) return fail(r.error || CUT_OFF[r.incomplete] || "the model gave no summary");
+      notes = r.text;
+    }
+    // Against what the marker stands in for, pictures and call arguments included.
+    const before = lastSummary(conv.messages, from);
+    const replaced = partTokens(conv, from, cut) + (before >= 0 ? textTokens(conv.messages[before].content) : 0);
+    if (textTokens(notes) >= replaced * 0.8) {
+      toast("The summary was no shorter than the messages, so it was not used");
+      return "failed";
+    }
+    // Nothing could change the chat meanwhile (generating), so cut is still where it was.
+    conv.messages.splice(cut, 0, { role: "summary", content: notes, at: Date.now() });
+    delete conv.usage;
+    saveConvs();
+    return "done";
+  }
+
+  let gaveUp = false; // an automatic summary failed in this turn
+
+  // Before each request: past most of the window, the older part is summarized first. Null
+  // when there is nothing to do; otherwise a promise of false if the user pressed Stop.
+  function beforeRequest(conv) {
+    // One that failed is not tried again before every step of a tool turn.
+    if (settings.autoSummary === false || gaveUp) return null;
+    const size = windowSize();
+    if (!size || usedTokens(conv).tokens <= size * AUTO_AT) return null;
+    const cut = cutPoint(conv, 2, Math.max(MIN_PART, size * 0.1));
+    if (cut < 0) return null;
+    return summarize(conv, cut).then((r) => {
+      if (r === "done") toast("Older messages were summarized to make room");
+      gaveUp = r === "failed";
+      return r !== "stopped";
+    });
+  }
+
+  async function compressNow() {
+    const conv = currentConv();
+    if (!conv || generating) return;
+    if (!server || !model) { toast("Connect a server first"); return; }
+    const cut = manualCut(conv);
+    if (cut < 0) { toast("Nothing old enough to summarize yet"); return; }
+    generating = true;
+    manual = true;
+    updateComposer();
+    renderConversation();
+    if ((await summarize(conv, cut)) === "done") toast("The older messages are summarized now");
+    finishStream();
+  }
+
+  // ---------------- the line under the message box ----------------
+
+  let since = 0;     // when the turn being run started
+  let ticker = null;
+  let panel = null;
+
+  const el = (tag, id, cls, text) => {
+    const e = document.createElement(tag);
+    if (id) e.id = id;
+    if (cls) e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  };
+
+  const line = el("div", "statusLine");
+  const timer = el("span", "runTimer", "hidden");
+  const meter = el("button", "ctxMeter", "hidden");
+  const bar = el("span", "", "ctx-bar");
+  const fill = el("span", "", "ctx-fill");
+  const label = el("span", "ctxText");
+  meter.type = "button";
+  meter.title = "How much of the context window this chat uses. Click for details and to compress.";
+  bar.appendChild(fill);
+  meter.append(bar, label);
+  line.append(timer, meter);
+  $("composer").parentNode.appendChild(line);
+
+  // How long the turn has run, for the note under its reply; 0 for a compression.
+  const turnMs = () => (since && !manual ? Date.now() - since : 0);
+
+  function drawTimer() {
+    timer.classList.toggle("hidden", !generating);
+    if (!generating) return;
+    const now = Date.now();
+    const step = job
+      ? { text: "Summarizing older messages" + (job.parts > 1 ? " (" + job.part + " of " + job.parts + ")" : ""), since: job.since }
+      : (window.FileAccess && window.FileAccess.activity()) ||
+        { text: streamMsg && streamMsg.content ? "Writing" : "Working" };
+    let text = step.text + " - " + clock(now - (step.since || since));
+    if (step.since && step.since - since >= 1000) text += " (" + clock(now - since) + " in all)";
+    timer.textContent = text;
+  }
+
+  const short = (n) => (n < 1000 ? String(n) : n < 10000 ? (n / 1000).toFixed(1) + "k" : Math.round(n / 1000) + "k");
+  const full = (n) => Math.round(n).toLocaleString("en-US");
+
+  function drawMeter() {
+    const conv = currentConv();
+    const show = !!(server && conv && conv.messages.length);
+    meter.classList.toggle("hidden", !show);
+    if (!show) { closePanel(); return; }
+    const u = usedTokens(conv);
+    const size = windowSize();
+    const pct = size ? Math.round((u.tokens / size) * 100) : 0;
+    label.textContent = "Context " + (u.counted ? "" : "~") + short(u.tokens) +
+      (size ? " / " + short(size) + " (" + pct + "%)" : " tokens");
+    bar.classList.toggle("hidden", !size);
+    fill.style.width = Math.min(100, pct) + "%";
+    meter.classList.toggle("warn", pct >= 70 && pct < 90);
+    meter.classList.toggle("full", pct >= 90);
+    if (panel) drawPanel(conv, u, size, pct);
+  }
+
+  function drawPanel(conv, u, size, pct) {
+    panel.info.textContent = size
+      ? (u.counted ? "" : "About ") + full(u.tokens) + " of " + full(size) + " tokens (" + pct + "%)"
+      : (u.counted ? "" : "About ") + full(u.tokens) + " tokens";
+    const notes = [];
+    notes.push(u.counted ? "As counted by the server, plus what came since." : "An estimate until the server counts a reply.");
+    if (!size) notes.push("The server does not say how big its window is; Context length in Settings sets it.");
+    if (lastSummary(conv.messages, conv.messages.length) >= 0) notes.push("Messages above the summary line go to the model as that summary.");
+    panel.note.textContent = notes.join(" ");
+    const nothing = manualCut(conv) < 0;
+    panel.button.disabled = generating || nothing;
+    panel.button.title = generating ? "Wait for the reply to finish" : nothing ? "Nothing old enough to summarize yet" : "Summarize the older messages; the chat keeps them";
+  }
+
+  function openPanel() {
+    const box = el("div", "ctxPanel");
+    box.info = el("div", "", "ctx-info");
+    box.note = el("div", "", "ctx-note");
+    const row = el("label", "", "ctx-auto");
+    const auto = el("input", "ctxAuto");
+    auto.type = "checkbox";
+    auto.checked = settings.autoSummary !== false;
+    auto.addEventListener("change", () => { settings.autoSummary = auto.checked; saveSettings(); });
+    row.append(auto, el("span", "", "", "Summarize older messages by itself when 80% full"));
+    box.button = el("button", "ctxCompress", "", "Compress now");
+    box.button.type = "button";
+    box.button.addEventListener("click", () => { closePanel(); compressNow(); });
+    box.addEventListener("click", (e) => e.stopPropagation());
+    box.append(box.info, box.note, row, box.button);
+    panel = box;
+    line.appendChild(box);
+    drawMeter();
+    refreshWindow();
+  }
+
+  function closePanel() {
+    if (!panel) return false;
+    panel.remove();
+    panel = null;
+    return true;
+  }
+
+  meter.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!closePanel()) openPanel();
+  });
+  document.addEventListener("click", () => closePanel());
+
+  function draw() {
+    drawTimer();
+    drawMeter();
+  }
+
+  // renderer.js calls this whenever the chat or the turn changes; while a turn runs, a ticker
+  // keeps the time and the count moving.
+  function update() {
+    if (generating) {
+      if (!since) since = Date.now();
+      if (!ticker) ticker = setInterval(draw, 500);
+    } else {
+      since = 0;
+      manual = false;
+      gaveUp = false;
+      if (ticker) { clearInterval(ticker); ticker = null; }
+    }
+    if (keyNow() && keyNow() !== asked) refreshWindow();
+    draw();
+  }
+
+  window.ContextMeter = {
+    update, turnMs, beforeRequest, requestSent, replyEnded, streamEvent, stop, closePanel, compressNow,
+    refreshWindow, serverChanged,
+  };
+  update();
+})();

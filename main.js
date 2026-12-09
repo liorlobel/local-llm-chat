@@ -195,127 +195,44 @@ async function detect(preferredUrl) {
   return null;
 }
 
+// ---------- context window ----------
+
+const positive = (x) => (Number.isFinite(Number(x)) && Number(x) > 0 ? Math.floor(Number(x)) : 0);
+
+// CONTEXT: the window, in tokens, the connected server gives this model, or 0 when it does
+// not say. The page's context meter and its compression use it.
+async function contextWindow(baseUrl, backend, model) {
+  const base = normalizeBaseUrl(baseUrl);
+  if (!base) return 0;
+  const get = async (route) => {
+    try {
+      const res = await fetch(base + route, { signal: AbortSignal.timeout(2000) });
+      return res.ok ? await res.json() : null;
+    } catch (e) {
+      return null;
+    }
+  };
+  const listed = (data, key) => (data && Array.isArray(data[key]) ? data[key] : []);
+  if (backend === "ollama") {
+    // The window of the model as loaded now; unknown until it is loaded.
+    const m = listed(await get("/api/ps"), "models").find((x) => x && (x.name === model || x.model === model));
+    return positive(m && m.context_length);
+  }
+  // llama-server
+  const props = await get("/props");
+  const slot = positive(props && props.default_generation_settings && props.default_generation_settings.n_ctx);
+  if (slot) return slot;
+  // LM Studio's own list: the length the model is loaded with
+  const lm = listed(await get("/api/v0/models"), "data").find((x) => x && x.id === model);
+  if (lm) return positive(lm.loaded_context_length);
+  // vLLM puts it in the model list
+  const v = listed(await get("/v1/models"), "data").find((x) => x && x.id === model);
+  return positive(v && v.max_model_len);
+}
+
 // ---------- streaming chat ----------
 
 const OLLAMA_TOOLS_CTX = 16384;
-
-// ---------- auto-compression of long chats ----------
-
-// When the history grows past this fraction of the context window, the older part is
-// replaced by a summary the model writes of it (summarizeOld). The window is the Context
-// length setting, or 8,192 tokens when it is 0 (the window a server defaults to is not
-// known here, and small chats are never touched).
-const COMPRESS_FRACTION = 0.8;
-const COMPRESS_DEFAULT_CTX = 8192;
-// The last exchanges are never summarized: the model has to see what it is answering.
-const COMPRESS_KEEP_MESSAGES = 6;
-// A summary must be shorter than what it replaces, or compression did nothing.
-const COMPRESS_MIN_RATIO = 0.6;
-// Rough tokens per character, for the threshold only (a real count needs the server).
-const COMPRESS_CHARS_PER_TOKEN = 4;
-
-const COMPRESS_PROMPT = "Write a summary of the conversation so far, to replace its older part in a " +
-  "longer conversation. Keep: what the user asked for and why; decisions and conclusions; file paths, " +
-  "names, numbers and settings that matter; what was already done and what is still open. Write it as a " +
-  "plain note to yourself, in the same language as the conversation. Answer with the summary only.";
-
-// The text of a message, whatever its content is (a plain string, or OpenAI-style parts).
-function messageText(m) {
-  if (!m) return "";
-  if (typeof m.content === "string") return m.content;
-  if (Array.isArray(m.content)) {
-    return m.content.map((p) => (p && typeof p === "object" && typeof p.text === "string" ? p.text : "")).join("\n");
-  }
-  return "";
-}
-
-// About as many tokens as this history holds, characters being a rough stand-in.
-function historyTokens(messages) {
-  let chars = 0;
-  for (const m of messages || []) {
-    chars += messageText(m).length;
-    if (m && Array.isArray(m.images)) chars += m.images.length * 1000; // a picture is worth many tokens
-  }
-  return Math.ceil(chars / COMPRESS_CHARS_PER_TOKEN);
-}
-
-// The messages to ask for a summary, and the index its place starts at: the plain messages
-// from the start, up to messages.length - COMPRESS_KEEP_MESSAGES, without the system
-// prompt and without anything carrying tool calls or results (a summary cannot carry them,
-// and the reply whose calls they belong to is dropped with them). Returns null when there
-// is nothing old enough to summarize.
-function compressionSplit(messages) {
-  const msgs = Array.isArray(messages) ? messages : [];
-  const lastOld = msgs.length - COMPRESS_KEEP_MESSAGES;
-  if (lastOld < 1) return null;
-  const part = [];
-  for (let j = 0; j < lastOld; j++) {
-    const m = msgs[j];
-    if (!m || m.role === "system") continue;
-    if (m.role === "tool" || m.tool_calls || m.tool_call_id) continue;
-    if (!messageText(m).trim()) continue;
-    part.push((m.role === "assistant" ? "Assistant: " : "User: ") + messageText(m).trim());
-  }
-  if (!part.length) return null;
-  return { text: part.join("\n\n"), from: lastOld };
-}
-
-// One non-streaming request to the model; resolves its text, or throws.
-async function askOnce(baseUrl, backend, model, messages, temperature, signal) {
-  const body = backend === "ollama"
-    ? { model, messages, stream: false }
-    : { model, messages, stream: false, temperature };
-  const res = await fetch(backend === "ollama" ? baseUrl + "/api/chat" : baseUrl + "/v1/chat/completions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!res.ok) throw new Error("HTTP " + res.status + ": " + (await res.text().catch(() => "")).slice(0, 200));
-  const data = await res.json().catch(() => null);
-  if (!data) return "";
-  const m = data.message || (data.choices && data.choices[0] && data.choices[0].message);
-  return m && typeof m.content === "string" ? m.content.trim() : "";
-}
-
-// The history of one request, with its older part replaced by a summary of it. Returns the
-// messages to send (or null: nothing to do, or the summary did not help), a note for the
-// chat, and what was replaced, for the chat to keep.
-async function compressIfNeeded(payload, send) {
-  const { id, baseUrl, backend, model, messages, temperature } = payload;
-  const window_ = (Number(payload.contextLength) || 0) > 0 ? Number(payload.contextLength) : COMPRESS_DEFAULT_CTX;
-  const limit = Math.floor(window_ * COMPRESS_FRACTION);
-  if (historyTokens(messages) <= limit) return { messages: null, note: null, replaced: null };
-
-  const split = compressionSplit(messages);
-  if (!split) return { messages: null, note: null, replaced: null };
-  const before = historyTokens(messages);
-  const head = messages.slice(0, split.from).filter((m) => m && m.role === "system");
-  const tail = messages.slice(split.from);
-
-  let summary = "";
-  try {
-    summary = await askOnce(baseUrl, backend, model,
-      head.concat([{ role: "user", content: COMPRESS_PROMPT + "\n\n" + split.text }]),
-      temperature, AbortSignal.timeout(120000));
-  } catch (e) {
-    // Stop, or a failed summary: the request goes as it is (Ollama then drops the oldest
-    // messages itself, as it always has).
-    send("chat-notice", { id, text: "The chat is long and it could not be summarized (" + String((e && e.message) || e).slice(0, 120) + "), so it goes on as it is." });
-    return { messages: null, note: null, replaced: null };
-  }
-  if (!summary || historyTokens([{ role: "user", content: summary }]) >= before * COMPRESS_MIN_RATIO) {
-    return { messages: null, note: null, replaced: null };
-  }
-
-  const note = "[Summary of the earlier part of this chat]\n" + summary;
-  send("chat-notice", { id, text: "This chat got long; its older part was replaced by a summary so the conversation can go on." });
-  return {
-    messages: head.concat([{ role: "user", content: note }], tail),
-    note,
-    replaced: { from: split.from, to: messages.length, text: split.text },
-  };
-}
 
 // FILE-ACCESS: what a turn is told when its model was found earlier not to take tools.
 const NO_TOOLS_AGAIN = "This model or server does not support tool calls, so it answers without files, the web or commands. " +
@@ -338,8 +255,7 @@ function toolsForTurn(id, baseUrl, model, send) {
 }
 
 async function streamChat(payload) {
-  const { id, baseUrl, backend, model, temperature, contextLength, useTools, keepToolHistory } = payload;
-  let messages = payload.messages; // AUTO-COMPRESS may replace the older part with a summary
+  const { id, baseUrl, backend, model, messages, temperature, contextLength, useTools, keepToolHistory, noTruncate } = payload;
   const controller = new AbortController();
   activeStreams.set(id, controller);
 
@@ -357,6 +273,11 @@ async function streamChat(payload) {
   // from what they returned).
   let tools = null;
   const toolCalls = [];
+  // CONTEXT: the tokens the server says the request held, handed to the page with chat-done.
+  // OpenAI-style servers report them only when asked (stream_options).
+  let usage = null;
+  let askUsage = backend !== "ollama";
+  let finishReason = ""; // why the server says the reply ended ("stop", "length", ...)
   try {
     // Inside the try, so that the turn still ends with chat-done or chat-error.
     if (useTools) tools = toolsForTurn(id, baseUrl, model, send);
@@ -388,24 +309,25 @@ async function streamChat(payload) {
           }));
         }
         body = { model, messages: msgs, stream: true, options: ollamaOpts };
+        // CONTEXT: Ollama drops the start of a prompt longer than the window without a word.
+        // For a summary it is told not to, so that the page can send it in smaller parts.
+        if (noTruncate) Object.assign(body, { truncate: false, shift: false });
       } else {
         url = baseUrl + "/v1/chat/completions";
         body = { model, messages: msgs, stream: true, temperature };
+        if (askUsage) body.stream_options = { include_usage: true };
       }
       if (withTools) body.tools = withTools;
       return fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
     };
 
-    // AUTO-COMPRESS: a history past most of the context window goes with its older part
-    // replaced by a summary the model writes of it. Stop ends the wait for the summary.
-    if (payload.compress) {
-      const comp = await compressIfNeeded(payload, send);
-      if (comp.messages) {
-        messages = comp.messages;
-        send("chat-compressed", { id, note: comp.note, replaced: comp.replaced });
-      }
-    }
     let res = await request(tools);
+    // CONTEXT: a server that does not know stream_options gets the request without it.
+    if ((res.status === 400 || res.status === 422) && askUsage &&
+        /stream_options|include_usage/.test(await res.clone().text().catch(() => ""))) {
+      askUsage = false;
+      res = await request(tools);
+    }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       // FILE-ACCESS: a model or server without tool support gets the request again without them.
@@ -441,6 +363,8 @@ async function streamChat(payload) {
         if (tools && obj.message && Array.isArray(obj.message.tool_calls)) {
           fileAccess.addOllamaCalls(toolCalls, obj.message.tool_calls);
         }
+        if (obj.done && positive(obj.prompt_eval_count)) usage = { prompt: positive(obj.prompt_eval_count) };
+        if (obj.done) finishReason = String(obj.done_reason || "stop");
         return !!obj.done;
       }
 
@@ -456,7 +380,9 @@ async function streamChat(payload) {
         const err = obj.error;
         throw new Error(typeof err === "string" ? err : (err && err.message) || JSON.stringify(err));
       }
+      if (obj.usage && positive(obj.usage.prompt_tokens)) usage = { prompt: positive(obj.usage.prompt_tokens) };
       const choice = obj.choices && obj.choices[0];
+      if (choice && choice.finish_reason) finishReason = String(choice.finish_reason);
       const piece = choice && choice.delta && choice.delta.content;
       if (piece) send("chat-token", { id, text: piece });
       // FILE-ACCESS: tool calls arrive in pieces (delta.tool_calls); a few servers send them
@@ -482,7 +408,7 @@ async function streamChat(payload) {
       }
       if (finished) break;
     }
-    if (!finished && buf.trim()) handleLine(buf.trim());
+    if (!finished && buf.trim() && handleLine(buf.trim())) finished = true;
   } catch (err) {
     if (err && err.name === "AbortError") {
       // User pressed Stop - the finally block sends chat-done.
@@ -499,7 +425,13 @@ async function streamChat(payload) {
       // FILE-ACCESS: tool calls go to the page only if the tools were offered and the user
       // did not stop the reply.
       const calls = tools && !aborted ? fileAccess.finishCalls(toolCalls) : [];
-      send("chat-done", calls.length ? { id, toolCalls: calls } : { id });
+      const done = { id };
+      if (calls.length) done.toolCalls = calls;
+      if (usage) done.usage = usage;
+      // CONTEXT: a reply that did not end by itself is marked; a summary like that is not used.
+      const incomplete = finishReason === "length" ? "length" : aborted ? "stopped" : finished || finishReason ? "" : "closed";
+      if (incomplete) done.incomplete = incomplete;
+      send("chat-done", done);
     }
   }
 }
@@ -518,6 +450,15 @@ ipcMain.handle("app:detect", async (_e, preferredUrl) => connected(await detect(
 
 // "Connect": the URL the user typed and nothing else.
 ipcMain.handle("app:probe", async (_e, url) => connected(await probe(url)));
+
+// CONTEXT: the window the server gives a model, for the context meter: `tokens` as it says
+// now (0: it does not), and `withTools`, the length a reply with tools asks Ollama for when
+// Context length is not set (streamChat).
+ipcMain.handle("app:context", async (_e, q) => {
+  const { baseUrl, backend, model } = q || {};
+  const withTools = backend === "ollama" && !fileAccess.knownNoTools(baseUrl, model) ? OLLAMA_TOOLS_CTX : 0;
+  return { tokens: await contextWindow(baseUrl, backend, model), withTools };
+});
 
 ipcMain.handle("chat:start", (_e, payload) => {
   // FILE-ACCESS: once the app has begun to quit (see before-quit), no new request goes to the
@@ -665,7 +606,3 @@ app.on("before-quit", (e) => {
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 })();
-
-// AUTO-COMPRESS: for the tests (test/compress.test.js), which drive streamChat through the
-// electron stub and check the split and the token estimate directly.
-module.exports = { historyTokens, compressionSplit, COMPRESS_FRACTION, COMPRESS_DEFAULT_CTX, COMPRESS_KEEP_MESSAGES };

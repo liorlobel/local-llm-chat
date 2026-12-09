@@ -1,5 +1,6 @@
 "use strict";
-// Loads the page scripts (markdown.js, highlight.js, renderer.js, fileaccess.js) into one vm
+// Loads the page scripts (markdown.js, highlight.js, renderer.js, fileaccess.js,
+// contextmeter.js) into one vm
 // context with a fake DOM (fakedom.js) and a fake window.api, so that the tool loop of a turn
 // (the reply's tool calls, the approval cards, the runs, the next request) can be driven from
 // Node: the test plays the server (token, done) and the main process (checkTool, runTool).
@@ -84,7 +85,7 @@ async function load(opts = {}) {
   const doc = new Document();
   buildPage(doc);
   const storage = new FakeStorage(opts.storage);
-  const log = { startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], notifications: [], errors: [], confirms: [] };
+  const log = { startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [] };
   const cbs = {};
   const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
   const pendingRuns = new Map();
@@ -94,11 +95,16 @@ async function load(opts = {}) {
   const api = {
     detect: async () => clone(server),
     probe: async () => clone(server),
+    // CONTEXT: the window the server reports (opts.window), 0 when it does not say, and what a
+    // reply with tools asks Ollama for (opts.toolsWindow). A test may change both later.
+    contextWindow: async (q) => {
+      log.contextWindow.push(clone(q));
+      return { tokens: opts.window || 0, withTools: opts.toolsWindow || 0 };
+    },
     startChat: async (p) => { log.startChat.push(clone(p)); },
     stopChat: async (id) => { log.stopChat.push(id); },
     onToken: (cb) => { cbs.token = cb; },
     onDone: (cb) => { cbs.done = cb; },
-    onCompressed: (cb) => { cbs.compressed = cb; },
     onError: (cb) => { cbs.error = cb; },
     onUI: (cb) => { cbs.ui = cb; },
     onNotice: (cb) => { cbs.notice = cb; },
@@ -134,7 +140,9 @@ async function load(opts = {}) {
     localStorage: storage,
     navigator: { clipboard: { writeText: async () => {} } },
     console: { log: () => {}, warn: () => {}, error: (...a) => log.errors.push(a.join(" ")) },
-    setTimeout, clearTimeout, setInterval, clearInterval, URL,
+    setTimeout, clearTimeout, clearInterval, URL,
+    // A turn left running at the end of a test must not keep Node alive.
+    setInterval: (fn, ms) => { const t = setInterval(fn, ms); if (t.unref) t.unref(); return t; },
     requestAnimationFrame: (fn) => setImmediate(fn),
     MutationObserver: class { observe() {} disconnect() {} },
     Notification: class {
@@ -150,7 +158,7 @@ async function load(opts = {}) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
-  for (const f of ["markdown.js", "highlight.js", "renderer.js", "fileaccess.js"]) {
+  for (const f of ["markdown.js", "highlight.js", "renderer.js", "fileaccess.js", "contextmeter.js"]) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);
@@ -219,13 +227,6 @@ async function load(opts = {}) {
       const [id, r] = [...pendingRuns.entries()][0];
       pendingRuns.delete(id);
       r(clone(res));
-      await settle();
-    },
-    // AUTO-COMPRESS: the main process tells the page the older part of the chat was
-    // replaced by a summary.
-    compressed: async (d) => {
-      if (!cbs.compressed) throw new Error("the page did not register onCompressed");
-      cbs.compressed(clone(d));
       await settle();
     },
     // The main process answers the check that is waiting (holdChecks), with res or what

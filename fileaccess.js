@@ -593,7 +593,7 @@
       }
     }
 
-    ph.live.set(call.id, { state: "running", kind });
+    ph.live.set(call.id, { state: "running", kind, since: Date.now() });
     renderConversation();
     ph.runId = newId("run");
     let res;
@@ -1077,7 +1077,19 @@
 
   // ---------- start ----------
 
-  window.FileAccess = { toolsOn, systemNote, serializeMessage, renderSteps, continueWithTools, stop, exportLines };
+  // CONTEXT: what the tool steps are doing, for the running time under the message box
+  // (contextmeter.js): { text, since } or null.
+  function activity() {
+    if (!phase) return null;
+    for (const now of phase.live.values()) {
+      if (now.state === "ask") return { text: "Waiting for your answer", since: now.askedAt };
+      const text = now.kind === "shell" ? "Running a command" : now.kind === "web" ? "Reading a web page" : "Working with files";
+      return { text, since: now.since };
+    }
+    return { text: "Using tools" };
+  }
+
+  window.FileAccess = { toolsOn, systemNote, serializeMessage, renderSteps, continueWithTools, stop, exportLines, activity };
 
   // Calls that were running or waiting when the app was last closed, reloaded or crashed never
   // got a result; they get one now, which the chat shows and the model is sent.

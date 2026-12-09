@@ -453,3 +453,27 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .upd-title { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
 .upd-text { font-size: 12.5px; color: var(--text-muted); margin: 0 0 10px; }
 .upd-section .btnrow { margin-bottom: 0; }
+
+/* CONTEXT (contextmeter.js): the running time and the context meter under the message box,
+   the summary line in a chat and the time a turn took. */
+#composer { padding-bottom: 4px; }
+#statusLine { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 824px; margin: 0 auto; padding: 0 22px 8px; min-height: 32px; font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+#ctxMeter { margin-left: auto; display: flex; align-items: center; gap: 7px; border: none; background: none; color: var(--text-muted); font: inherit; cursor: pointer; padding: 3px 6px; border-radius: 6px; }
+#ctxMeter:hover { background: var(--bg-hover); color: var(--text); }
+.ctx-bar { display: inline-block; width: 60px; height: 5px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.ctx-fill { display: block; height: 100%; background: var(--ok); }
+#ctxMeter.warn .ctx-fill { background: var(--wait); }
+#ctxMeter.full .ctx-fill { background: var(--danger); }
+#ctxPanel { position: absolute; right: 22px; bottom: 34px; width: 300px; z-index: 45; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 10px; padding: 12px; box-shadow: 0 6px 20px rgba(0, 0, 0, .35); color: var(--text); font-size: 12px; }
+.ctx-info { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+.ctx-note { color: var(--text-muted); line-height: 1.5; margin-bottom: 8px; }
+.ctx-auto { display: flex; align-items: flex-start; gap: 6px; margin-bottom: 10px; line-height: 1.4; cursor: pointer; }
+#ctxCompress { width: 100%; padding: 7px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12.5px; cursor: pointer; }
+#ctxCompress:hover:not(:disabled) { border-color: var(--accent); }
+#ctxCompress:disabled { opacity: .5; cursor: default; }
+.summary-head { display: flex; align-items: center; gap: 8px; border-top: 1px dashed var(--border); padding-top: 8px; font-size: 12px; color: var(--text-muted); }
+.summary-head span { flex: 1; }
+.summary-head button { border: 1px solid var(--border); background: none; color: var(--text-muted); border-radius: 6px; font-size: 11.5px; padding: 2px 8px; cursor: pointer; }
+.summary-head button:hover { color: var(--text); border-color: var(--accent); }
+.summary-body { margin-top: 8px; padding: 6px 12px; border-left: 3px solid var(--border); color: var(--text-muted); font-size: 13px; line-height: 1.55; overflow-wrap: break-word; }
+.turn-time { margin-top: 4px; font-size: 11px; color: var(--text-muted); }

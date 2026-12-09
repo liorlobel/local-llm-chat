@@ -12,8 +12,8 @@ dependencies.
 - Model picker (each chat remembers its model), system prompt and temperature
 - Per-chat system prompt with saved presets (the **Prompt** button); a chat with its own prompt highlights the button
 - Context length setting (`num_ctx`, Ollama only) for when the server default is too small
-- Auto-compression: a long chat's older part is replaced by a summary the model writes of it,
-  so the conversation can go on without filling the context window
+- Under the message box, a context meter and the running time of the current reply; older
+  messages can be summarized for the model (by hand, or by itself when the window is nearly full)
 - A desktop notification when a reply finishes while the window is not focused
 - Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
 - Dark and light theme
@@ -69,17 +69,27 @@ prompts are stored locally with the conversations.
 Context length is sent to Ollama as `num_ctx`; `0` means the model's default window. With tools
 on and Context length at `0`, Ollama is asked for 16,384 tokens instead (its default is too small
 for what the tools return), also for the last answer of a long tool turn; the app says so once
-per model. Servers that speak the OpenAI API ignore the setting.
+per model. Servers that speak the OpenAI API are not sent the setting; the context meter uses it
+when they do not say how big their window is.
 
 ## Long chats
 
-When a chat's history grows past about four fifths of the context window (or of 8,192 tokens
-when the window is the server's default), its older part is replaced by a summary the model
-writes of it, and the conversation goes on with that summary in place of the old messages. The
-last exchanges are never summarized, a summary that is not much shorter than what it replaces
-is not used, and a failed summary leaves the request as it is, with a notice. The chat shows a
-"Summary of the earlier part of this chat" marker where the old messages were; the messages it
-replaced are kept with it. Turn this off under **Settings** ("Compress long chats").
+The line under the message box shows how long the current turn has been running (and, while
+tools run, which step it is on); a finished reply says how long it took. On the right is the
+context meter: the tokens the next request would hold, against the window the server reports
+(llama-server, LM Studio, vLLM, Ollama) or the Context length setting. The count is the
+server's own for the last request plus an estimate of what came since; `~` marks a pure
+estimate.
+
+Click the meter for **Compress now**. The model writes a summary of the older messages, and
+from then on requests carry that summary instead of them; the newest exchange stays word for
+word (a chat of a single exchange is summarized whole). Past 80% of the window this happens by
+itself before the next request (switch it off in the meter's panel or in **Settings**). Older
+messages too long for the window are summarized in several passes, and a summary that was cut
+off is not used. Nothing is removed from the chat: a line marks where the summary starts to
+stand in, **Show summary** shows what the model gets, and **Undo** (on the latest line) sends
+the messages themselves again. Editing or regenerating a message above the line also drops the
+summary. Stop cancels a summary being written.
 
 ## Tools: files, web pages and commands
 

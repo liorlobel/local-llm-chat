@@ -10,8 +10,15 @@ const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1",
 let conversations = [];
 try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
 let currentId = null;
-let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, compress: true };
-try { Object.assign(settings, JSON.parse(localStorage.getItem(LS.settings)) || {}); } catch (e) {}
+let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, autoSummary: true };
+let storedSettings = {};
+try { storedSettings = JSON.parse(localStorage.getItem(LS.settings)) || {}; } catch (e) {}
+Object.assign(settings, storedSettings);
+// 1.2.3 reads "compress", and with it on it deletes messages from long chats. The switch has
+// another name here and "compress" is kept off, so that a 1.2.3 copy started later on the same
+// profile does not do that. Someone who switched it off in 1.2.3 stays switched off.
+if (storedSettings.compress === false && !("autoSummary" in storedSettings)) settings.autoSummary = false;
+settings.compress = false;
 let models = [];
 let model = localStorage.getItem(LS.model) || "";
 let server = null;
@@ -28,6 +35,9 @@ const saveConvs = () => {
   catch (e) { toast("Storage is full - remove some attached images or old chats"); }
 };
 const saveSettings = () => localStorage.setItem(LS.settings, JSON.stringify(settings));
+// Written at once, not first when Settings is closed (see above). Full storage must not stop
+// the app from starting.
+if (storedSettings.compress !== false) { try { saveSettings(); } catch (e) {} }
 
 /* ---------------- theme ---------------- */
 function applyTheme(theme) {
@@ -52,6 +62,20 @@ const messagesEl = $("messages");
 const emptyStateEl = $("emptyState");
 const inputEl = $("input");
 const currentConv = () => conversations.find((c) => c.id === currentId) || null;
+// CONTEXT: 7 s, 1:05 or 1:02:03.
+function clock(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return s + " s";
+  const two = (n) => String(n).padStart(2, "0");
+  const m = Math.floor(s / 60);
+  return m < 60 ? m + ":" + two(s % 60) : Math.floor(m / 60) + ":" + two(m % 60) + ":" + two(s % 60);
+}
+// CONTEXT: a summary marker (contextmeter.js) stands in a request for everything above it.
+function lastSummary(messages, upTo) {
+  for (let j = upTo - 1; j >= 0; j--) if (messages[j].role === "summary") return j;
+  return -1;
+}
+const SUMMARY_INTRO = "Summary of the earlier part of this conversation (those messages are not repeated here):";
 const isNearBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 90;
 function scrollToEnd(force) { if (force || isNearBottom()) messagesEl.scrollTop = messagesEl.scrollHeight; }
 
@@ -80,6 +104,8 @@ function messageEl(msg, isStreaming) {
   } else if (msg.role === "tool") {
     // FILE-ACCESS: a tool result is shown in the step of the reply that asked for it.
     wrap.classList.add("hidden");
+  } else if (msg.role === "summary") {
+    summaryEl(wrap, msg);
   } else {
     const who = document.createElement("div");
     who.className = "who";
@@ -100,8 +126,52 @@ function messageEl(msg, isStreaming) {
       if (!msg.content) wrap.classList.add("tools-only");
       if (window.FileAccess) wrap.appendChild(window.FileAccess.renderSteps(msg));
     }
+    // CONTEXT: how long the turn that ended with this reply ran.
+    if (msg.ms >= 1000) {
+      const took = document.createElement("div");
+      took.className = "turn-time";
+      took.textContent = "Took " + clock(msg.ms);
+      wrap.appendChild(took);
+    }
   }
   return wrap;
+}
+
+// CONTEXT: the line where a summary starts to stand in for what is above, with the summary
+// behind "Show summary" and "Undo" to send the messages themselves again. Only the latest
+// summary is sent (it takes in the ones before it), so only its line has Undo.
+function summaryEl(wrap, msg) {
+  const chat = currentConv();
+  const latest = !!chat && chat.messages[lastSummary(chat.messages, chat.messages.length)] === msg;
+  const head = document.createElement("div");
+  head.className = "summary-head";
+  const text = document.createElement("span");
+  text.textContent = latest ? "The model gets a summary of the messages above" : "An earlier summary, taken into the one further down";
+  const show = document.createElement("button");
+  show.type = "button";
+  show.textContent = "Show summary";
+  const undo = document.createElement("button");
+  undo.type = "button";
+  undo.textContent = "Undo";
+  undo.title = "Send the messages themselves again";
+  const body = document.createElement("div");
+  body.className = "md summary-body hidden";
+  body.innerHTML = renderMarkdown(msg.content || "");
+  show.addEventListener("click", () => {
+    const hidden = body.classList.toggle("hidden");
+    show.textContent = hidden ? "Show summary" : "Hide summary";
+  });
+  undo.addEventListener("click", () => {
+    const conv = currentConv();
+    if (!conv || generating) return;
+    conv.messages = conv.messages.filter((m) => m !== msg);
+    delete conv.usage;
+    saveConvs();
+    renderConversation();
+  });
+  head.append(text, show);
+  if (latest) head.appendChild(undo);
+  wrap.append(head, body);
 }
 
 function updateEmptyHint() {
@@ -132,6 +202,7 @@ function updateComposer() {
   $("stopBtn").classList.toggle("hidden", !generating);
   $("sendBtn").disabled = !server || !model;
   $("modelSelect").disabled = generating;
+  if (window.ContextMeter) window.ContextMeter.update();
 }
 
 /* === PART2-FOLLOWS (setup-7 appends below this line) === */
@@ -235,6 +306,7 @@ function renderConversation() {
     updateEmptyHint();
     buildSuggestions();
     updateScrollBtn();
+    if (window.ContextMeter) window.ContextMeter.update();
     return;
   }
   emptyStateEl.classList.add("hidden");
@@ -243,8 +315,8 @@ function renderConversation() {
   const inner = document.createElement("div");
   inner.className = "msgs-inner";
   conv.messages.forEach((m, i) => {
-    const el = messageEl(m, generating && i === conv.messages.length - 1);
-    if (!generating) attachActions(el, conv, i, m);
+    const el = messageEl(m, generating && m === streamMsg);
+    if (!generating && m.role !== "summary") attachActions(el, conv, i, m);
     inner.appendChild(el);
   });
   messagesEl.innerHTML = "";
@@ -255,6 +327,7 @@ function renderConversation() {
   }
   scrollToEnd(true);
   updateScrollBtn();
+  if (window.ContextMeter) window.ContextMeter.update();
 }
 
 function copyText(text) {
@@ -274,7 +347,7 @@ function showCopyResult(btn, writing) {
 // FILE-ACCESS: tool results are not shown, so the last message shown may not be the last one.
 function lastShownIndex(conv) {
   let k = conv.messages.length - 1;
-  while (k > 0 && conv.messages[k].role === "tool") k--;
+  while (k > 0 && (conv.messages[k].role === "tool" || conv.messages[k].role === "summary")) k--;
   return k;
 }
 
@@ -330,6 +403,7 @@ function startEdit(el, i) {
     if (!v) return;
     if (!server || !model) { toast("Connect a server first"); renderConversation(); return; }
     conv.messages.length = i;
+    delete conv.usage; // CONTEXT: the server's count was of what is gone now
     if (!conv.createdAt) conv.createdAt = Date.now();
     saveConvs();
     send(v);
@@ -351,10 +425,14 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   const keepTools = !!(withTools || (opts && opts.keepToolHistory));
   // PHASE3-PRESETS: a chat's own prompt wins over the global default.
   let sysText = conv && conv.system && conv.system.trim() ? conv.system.trim() : (settings.system || "").trim();
-  // FILE-ACCESS: with the tools on, the system prompt also says what they can reach.
+  // CONTEXT: the latest summary goes with the system prompt, in place of what is above it.
+  const mark = conv ? lastSummary(conv.messages, upTo) : -1;
+  if (mark >= 0) sysText = [sysText, SUMMARY_INTRO + "\n" + conv.messages[mark].content].filter(Boolean).join("\n\n");
+  // FILE-ACCESS: with the tools on, the system prompt also says what they can reach. This
+  // stays last: the main process takes it off again by finding it there.
   if (withTools && window.FileAccess) sysText = [sysText, window.FileAccess.systemNote()].filter(Boolean).join("\n\n");
   if (sysText) out.push({ role: "system", content: sysText });
-  for (let j = 0; j < upTo; j++) {
+  for (let j = mark + 1; j < upTo; j++) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
     // FILE-ACCESS: tool calls and their results, in the server's format (or left out).
@@ -412,15 +490,26 @@ function joinTwoMessages(a, b) {
 }
 
 async function startGeneration(conv, opts) {
+  generating = true;
+  // CONTEXT: past most of the window, the older messages are summarized first (Stop ends the
+  // turn there).
+  const compressing = window.ContextMeter && window.ContextMeter.beforeRequest(conv);
+  if (compressing) {
+    streamMsg = null;
+    streamId = null;
+    updateComposer();
+    renderConversation();
+    if (!(await compressing)) { finishStream(); return; }
+  }
   streamMsg = { role: "assistant", content: "" };
   conv.messages.push(streamMsg);
   streamId = "gen-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-  generating = true;
   // FILE-ACCESS: the tools are offered when any are on (opts.noTools: not this time;
   // opts.keepToolHistory and opts.finalNote: see buildApiMessages).
   const useTools = !!(window.FileAccess && window.FileAccess.toolsOn(opts));
   const keepToolHistory = !!(opts && opts.keepToolHistory);
   const apiMessages = buildApiMessages(conv, conv.messages.length - 1, useTools, opts);
+  if (window.ContextMeter) window.ContextMeter.requestSent(streamId, apiMessages);
   updateComposer();
   renderConversation();
   scrollToEnd(true);
@@ -436,9 +525,6 @@ async function startGeneration(conv, opts) {
       temperature: Number(settings.temperature),
       // PHASE3-CTX: 0 means "use the server's default context window".
       contextLength: Number(settings.contextLength) || 0,
-      // AUTO-COMPRESS: the main process replaces the older part of a long history with a
-      // summary the model writes of it (Settings > Compress long chats).
-      compress: settings.compress !== false,
       useTools,
       keepToolHistory,
     });
@@ -481,16 +567,24 @@ function regenerate() {
     while (k > 0 && conv.messages[k - 1].role !== "user") k--;
     if (k === 0) return;
     conv.messages.length = k;
+    delete conv.usage;
     saveConvs();
   }
   startGeneration(conv);
 }
 
 function finishStream() {
+  const ms = window.ContextMeter ? window.ContextMeter.turnMs() : 0;
   generating = false;
   const conv = currentConv();
   if (conv && streamMsg && !streamMsg.content && !streamMsg.error) {
     conv.messages = conv.messages.filter((m) => m !== streamMsg);
+  }
+  // CONTEXT: the running time goes under the turn's last reply.
+  if (conv && ms >= 1000) {
+    for (let k = conv.messages.length - 1; k >= 0 && conv.messages[k].role !== "user"; k--) {
+      if (conv.messages[k].role === "assistant") { conv.messages[k].ms = ms; break; }
+    }
   }
   streamMsg = null;
   streamId = null;
@@ -500,29 +594,26 @@ function finishStream() {
   renderConversation();
 }
 
+// CONTEXT: the events of a summary being written belong to contextmeter.js.
+const summaryEvent = (type, d) => !!(window.ContextMeter && window.ContextMeter.streamEvent(type, d));
 window.api.onToken((d) => {
+  if (summaryEvent("token", d)) return;
   if (!generating || d.id !== streamId || !streamMsg) return;
   streamMsg.content += d.text;
   scheduleStreamRender();
 });
-// AUTO-COMPRESS: the main process replaced the older part of this chat with a summary;
-// the chat keeps it as a marker, and the messages it replaced, so they can be got back.
-window.api.onCompressed((d) => {
-  if (!generating || d.id !== streamId) return;
-  const conv = currentConv();
-  if (!conv) return;
-  conv.messages.splice(d.replaced.from, d.replaced.to - d.replaced.from,
-    { role: "user", content: d.note, compressed: true, replaced: d.replaced.text });
-  saveConvs();
-  renderConversation();
-});
 window.api.onError((d) => {
+  if (summaryEvent("error", d)) return;
   if (!generating || d.id !== streamId || !streamMsg) return;
   streamMsg.error = d.error;
   finishStream();
+  // CONTEXT: the server may be back with another window (restarted with a smaller one).
+  if (window.ContextMeter) window.ContextMeter.refreshWindow();
 });
 window.api.onDone((d) => {
+  if (summaryEvent("done", d)) return;
   if (!generating || d.id !== streamId) return;
+  if (window.ContextMeter) window.ContextMeter.replyEnded(currentConv(), d);
   // FILE-ACCESS: a reply that calls tools does not end the turn, unless the user pressed Stop
   // on it: the reply can end in the main process before Stop gets there, and then its calls
   // come anyway. They are not run; the turn ends as if Stop had cut the reply.
@@ -540,6 +631,7 @@ $("sendBtn").addEventListener("click", () => send());
 // neither a stream nor tool steps, nothing can end the turn any more, so Stop ends it here.
 function stopReply() {
   if (!generating) return;
+  if (window.ContextMeter && window.ContextMeter.stop()) return;
   if (window.FileAccess && window.FileAccess.stop()) return;
   if (streamId) {
     stoppedStreamId = streamId;
@@ -555,6 +647,7 @@ inputEl.addEventListener("keydown", (e) => {
 // use Esc themselves (editing a message, renaming a chat, the search box) keep the key, and
 // so does a keyboard that is composing text (an IME).
 function closeOverlay() {
+  if (window.ContextMeter && window.ContextMeter.closePanel()) return true;
   const viewers = document.querySelectorAll(".img-overlay");
   if (viewers.length) { viewers[viewers.length - 1].remove(); return true; }
   if (promptModal && !promptModal.classList.contains("hidden")) { closePromptModal(); return true; }
@@ -608,6 +701,7 @@ function setServer(found) {
   fillModelSelect();
   setStatus("ok", shortHost(found.baseUrl));
   updateEmptyHint();
+  if (window.ContextMeter) window.ContextMeter.serverChanged(); // asks for its window again
   updateComposer();
 }
 $("modelSelect").addEventListener("change", () => {
@@ -615,6 +709,7 @@ $("modelSelect").addEventListener("change", () => {
   localStorage.setItem(LS.model, model);
   const conv = currentConv();
   if (conv) { conv.model = model; saveConvs(); }
+  if (window.ContextMeter) window.ContextMeter.update();
 });
 
 function openSettings() {
@@ -623,7 +718,7 @@ function openSettings() {
   $("setTemp").value = String(settings.temperature);
   $("tempVal").textContent = String(settings.temperature);
   $("setCtx").value = String(settings.contextLength || 0);
-  $("setCompress").checked = settings.compress !== false;
+  $("setCompress").checked = settings.autoSummary !== false;
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
 }
@@ -633,7 +728,7 @@ function storeSettings() {
   settings.temperature = parseFloat($("setTemp").value);
   const ctxN = parseInt($("setCtx").value, 10);
   settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 400000) : 0;
-  settings.compress = $("setCompress").checked;
+  settings.autoSummary = $("setCompress").checked;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();
 }
@@ -643,6 +738,7 @@ function closeSettings() {
   // A failed Connect/Auto-detect leaves its message in the status line. If a server is
   // still connected, go back to showing that once the dialog is closed.
   if (server) setStatus("ok", shortHost(server.baseUrl));
+  if (window.ContextMeter) window.ContextMeter.update();
 }
 // Adopt a server found from the settings dialog. The URL field is updated first so that
 // closeSettings() stores the address actually in use (normalised by the main process).
@@ -697,6 +793,11 @@ function convToMarkdown(conv) {
     // FILE-ACCESS: tool results are summed up under the reply that asked for them, and the
     // replies of one turn (split by tool calls) share one heading, as in the chat.
     if (m.role === "tool") continue;
+    if (m.role === "summary") {
+      lines.push("*(From here on, the model got a summary of the messages above.)*", "");
+      prevRole = "";
+      continue;
+    }
     const calls = Array.isArray(m.toolCalls) && m.toolCalls.length ? m.toolCalls : null;
     if (!(m.role === "assistant" && prevRole === "assistant")) lines.push("## " + (m.role === "user" ? "You" : "Assistant"), "");
     prevRole = m.role;
