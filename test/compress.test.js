@@ -331,13 +331,299 @@ test("the meter shows the server's count, or an estimate", T, async () => {
   assert.match(text(unknown, "ctxMeter"), /^Context ~\d+ tokens$/);
 });
 
-test("a count far below what was sent is not believed", T, async () => {
-  const h = await load({ window: 100000 });
-  await h.send(long("question", 2000));
-  h.token("ok");
-  h.cbs.done({ id: h.run("streamId"), usage: { prompt: 3 } }); // a cached or cut prompt
+test("Ollama's count far below what was sent is not believed; another server's is", T, async () => {
+  const send = async (server) => {
+    const h = await load({ window: 100000, server });
+    await h.send(long("question", 2000));
+    h.token("ok");
+    h.cbs.done({ id: h.run("streamId"), usage: { prompt: 300 } });
+    await h.settle();
+    return text(h, "ctxMeter");
+  };
+  // a cached or cut prompt
+  assert.match(await send({ baseUrl: "http://127.0.0.1:11434", backend: "ollama", models: ["m1"] }), /^Context ~/);
+  assert.match(await send(undefined), /^Context 30\d \/ 100k/);
+});
+
+// ---------------- a request the server refuses as too long ----------------
+
+const REFUSAL = 'HTTP 400: {"error":{"code":400,"message":"request (147919 tokens) exceeds the available context size (147456 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":147919,"n_ctx":147456}}';
+const refuse = async (h, error = REFUSAL) => {
+  h.cbs.error({ id: h.run("streamId"), error });
   await h.settle();
-  assert.match(text(h, "ctxMeter"), /^Context ~/);
+};
+const errors = (h) => h.conv().messages.filter((m) => m.error).map((m) => m.error);
+// two long exchanges and a third question, whose request is the one to refuse
+async function threeDeep(opts) {
+  const h = await load(Object.assign({ window: 147456 }, opts));
+  await exchange(h, long("question1", 1000), "answer1");
+  await exchange(h, long("question2", 1000), "answer2");
+  await h.send("question3");
+  return h;
+}
+
+test("a refused request is summarized and made again by itself", T, async () => {
+  const h = await threeDeep();
+  await refuse(h);
+  assert.equal(summaries(h).length, 1);
+  assert.equal(h.generating(), true);
+  assert.match(text(h, "runTimer"), /^Summarizing older messages/);
+  assert.deepEqual(errors(h), [], "no error is shown while it is put right");
+  assert.deepEqual(roles(h), ["user", "assistant", "user", "assistant", "user"]);
+
+  await answerSummary(h, "Notes on the first.");
+  assert.equal(chats(h).length, 4);
+  const again = chats(h)[3].messages;
+  assert.match(again[0].content, /Notes on the first\./);
+  assert.ok(!JSON.stringify(again.slice(1)).includes("question1"));
+  assert.ok(JSON.stringify(again).includes("question2"), "the exchange before stays word for word");
+  assert.equal(again[again.length - 1].content, "question3");
+  h.token("answer3");
+  await h.done();
+  assert.equal(h.generating(), false);
+  assert.deepEqual(roles(h), ["user", "assistant", "summary", "user", "assistant", "user", "assistant"]);
+  assert.deepEqual(errors(h), []);
+});
+
+test("refused again, the turn before is summarized too; then it ends with a hint", T, async () => {
+  const h = await threeDeep();
+  await refuse(h);
+  await answerSummary(h, "Notes.");
+  await refuse(h);
+  assert.equal(summaries(h).length, 2);
+  await answerSummary(h, "More notes.");
+  assert.deepEqual(chats(h)[4].messages.map((m) => m.role), ["system", "user"]);
+  await refuse(h);
+  assert.equal(summaries(h).length, 2, "nothing is left to summarize");
+  assert.equal(h.generating(), false);
+  assert.equal(errors(h).length, 1);
+  assert.match(errors(h)[0], /exceed_context_size_error[\s\S]*This turn alone is longer/);
+});
+
+test("a turn before that is more than half the window is summarized at once", T, async () => {
+  const h = await load({ window: 20000 });
+  await exchange(h, long("question1", 1000), "answer1");
+  await exchange(h, long("question2", 9000), "answer2");
+  await h.send("question3");
+  assert.equal(summaries(h).length, 0);
+  await refuse(h, "HTTP 400: This model's maximum context length is 20000 tokens.");
+  assert.match(summaries(h)[0].messages[1].content, /question1[\s\S]*question2/);
+});
+
+test("retries that got no answer do not push the work before them into the summary", T, async () => {
+  const h = await load({ window: 147456, storage: { "llmchat.settings.v1": JSON.stringify({ autoSummary: false }) } });
+  await exchange(h, long("question1", 1000), "answer1");
+  await exchange(h, long("question2", 1000), "answer2");
+  for (let i = 0; i < 3; i++) {
+    await h.send("continue");
+    await refuse(h);
+  }
+  h.run("window.ContextMeter.compressNow()");
+  await h.settle();
+  const asked = summaries(h)[0].messages[1].content;
+  assert.ok(asked.includes("question1") && !asked.includes("question2"), "the last answered exchange stays");
+});
+
+test("with automatic summaries off, a refusal says what to do and the meter is right", T, async () => {
+  const h = await threeDeep({ storage: { "llmchat.settings.v1": JSON.stringify({ autoSummary: false }) } });
+  await refuse(h);
+  assert.equal(summaries(h).length, 0);
+  assert.equal(h.generating(), false);
+  assert.match(errors(h)[0], /^HTTP 400[\s\S]*Compress now\.\)$/);
+  assert.match(text(h, "ctxMeter"), /^Context 148k \/ 147k \(100%\)$/);
+});
+
+test("a refused first message has nothing to summarize", T, async () => {
+  const h = await load({ window: 147456 });
+  await h.send(long("question1", 1000));
+  await refuse(h);
+  assert.equal(summaries(h).length, 0);
+  assert.equal(h.generating(), false);
+  assert.match(errors(h)[0], /This turn alone is longer/);
+});
+
+// The advice in the error has to work: a turn longer than the window, after a short exchange.
+async function tooLong(settings) {
+  const h = await load({ window: 20000, storage: { "llmchat.settings.v1": JSON.stringify(settings) } });
+  await exchange(h, long("question1", 200), "answer1");
+  await h.send(long("HUGE", 18000));
+  await refuse(h, "HTTP 400: the request exceeds the context length");
+  return h;
+}
+
+test("a turn too long by itself: the error says to send another message, and that works", T, async () => {
+  const h = await tooLong({});
+  assert.equal(summaries(h).length, 0);
+  assert.match(errors(h)[0], /This turn alone is longer[\s\S]*such as "continue": this turn is then summarized/);
+  await h.send("continue");
+  for (let i = 0; i < 6 && chats(h).length < 3; i++) await answerSummary(h, "Notes.");
+  assert.equal(chats(h).length, 3);
+  const sent = JSON.stringify(chats(h)[2].messages);
+  assert.ok(sent.includes("Notes.") && sent.includes("continue") && !sent.includes("word word word word"));
+  assert.match(summaries(h).map((p) => p.messages[1].content).join(""), /HUGE/);
+});
+
+test("with automatic summaries off, that error adds Compress now, and that works", T, async () => {
+  const h = await tooLong({ autoSummary: false });
+  assert.match(errors(h)[0], /such as "continue", then click the context meter/);
+  await h.send("continue");
+  await refuse(h, "HTTP 400: the request exceeds the context length");
+  h.run("window.ContextMeter.compressNow()");
+  await h.settle();
+  for (let i = 0; i < 6 && h.generating(); i++) await answerSummary(h, "Notes.");
+  assert.match(summaries(h).map((p) => p.messages[1].content).join(""), /HUGE/);
+  await h.send("continue");
+  const sent = JSON.stringify(chats(h).slice(-1)[0].messages);
+  assert.ok(sent.includes("Notes.") && !sent.includes("word word word word"), "one Compress now is enough");
+});
+
+test("a summary that fails after a refusal leaves the refusal on the reply", T, async () => {
+  const h = await threeDeep();
+  await refuse(h);
+  h.cbs.error({ id: summaries(h)[0].id, error: "HTTP 500: broken" });
+  await h.settle();
+  assert.equal(h.generating(), false);
+  assert.equal(chats(h).length, 3, "not sent again");
+  assert.deepEqual(errors(h), [REFUSAL]);
+  assert.deepEqual(roles(h), ["user", "assistant", "user", "assistant", "user", "assistant"]);
+});
+
+test("Stop during that summary leaves no error and nothing half done", T, async () => {
+  const h = await threeDeep();
+  await refuse(h);
+  await h.stop();
+  assert.equal(h.generating(), false);
+  assert.equal(chats(h).length, 3);
+  assert.deepEqual(errors(h), []);
+  assert.deepEqual(roles(h), ["user", "assistant", "user", "assistant", "user"]);
+});
+
+test("other errors are shown as they are, with no summary", T, async () => {
+  for (const error of ["HTTP 500: failed to allocate the context size", "fetch failed", "HTTP 400: {\"error\":\"bad image\"}"]) {
+    const h = await threeDeep();
+    await refuse(h, error);
+    assert.equal(summaries(h).length, 0, error);
+    assert.deepEqual(errors(h), [error]);
+  }
+});
+
+test("a step of a tool turn that is refused goes on after the summary, with its results", T, async () => {
+  const h = await load({
+    window: 147456,
+    tools: { enabled: true, ask: false, roots: [{ path: "C:\\notes", exists: true, writable: false }] },
+    autoRun: () => ({ ok: true, text: "the file says forty-two", summary: "Read" }),
+  });
+  await exchange(h, long("question1", 1000), "answer1");
+  await h.send("question2");
+  await h.done([{ id: "c1", name: "read_file", arguments: JSON.stringify({ path: "C:\\notes\\a.txt" }) }]);
+  await h.waitFor(() => chats(h).length === 3, "the request with the result");
+  await refuse(h);
+  await answerSummary(h, "Notes on the first.");
+  const again = chats(h)[3];
+  assert.equal(again.useTools, true, "made as it was before");
+  assert.deepEqual(again.messages.map((m) => m.role), ["system", "user", "assistant", "tool"]);
+  assert.match(again.messages[3].content, /forty-two/);
+  h.token("It is 42.");
+  await h.done();
+  assert.equal(h.generating(), false);
+  assert.deepEqual(errors(h), []);
+});
+
+test("Compress now still works after a refused turn that follows a single exchange", T, async () => {
+  const h = await load({ window: 147456, storage: { "llmchat.settings.v1": JSON.stringify({ autoSummary: false }) } });
+  await exchange(h, long("question1", 1000), "answer1");
+  await h.send("continue");
+  await refuse(h);
+  assert.match(errors(h)[0], /Compress now/);
+  h.doc.getElementById("ctxMeter").click();
+  await h.settle();
+  assert.equal(h.doc.getElementById("ctxCompress").disabled, false);
+  h.doc.getElementById("ctxCompress").click();
+  await h.settle();
+  assert.match(summaries(h)[0].messages[1].content, /question1/);
+});
+
+test("a long paste that was stopped is not summarized when cutting before it will do", T, async () => {
+  const h = await load({ window: 20000 });
+  await exchange(h, long("question1", 1000), long("answer1", 1000));
+  await h.send(long("DOCUMENT", 10500));
+  await h.stop();
+  await h.done();
+  assert.equal(summaries(h).length, 0, "under the line so far");
+  await h.send(long("followup", 600));
+  const asked = summaries(h)[0].messages[1].content;
+  assert.ok(asked.includes("question1") && !asked.includes("DOCUMENT"));
+});
+
+test("refused with little before the turn, the hint does not call the turn alone too long", T, async () => {
+  const h = await load({ window: 4096 });
+  await exchange(h, long("question1", 200), "answer1");
+  await h.send(long("question2", 1500));
+  await refuse(h, "HTTP 400: the request exceeds the context length");
+  assert.equal(summaries(h).length, 0);
+  assert.match(errors(h)[0], /Compress now/);
+});
+
+test("a refusal that was already on its way when Stop was pressed ends the turn", T, async () => {
+  const h = await threeDeep();
+  await h.stop();
+  await refuse(h);
+  assert.equal(summaries(h).length, 0);
+  assert.equal(h.generating(), false);
+  assert.equal(chats(h).length, 3);
+});
+
+test("a reply that broke off with an error counts as an answer", T, async () => {
+  const h = await load({ window: 147456 });
+  await exchange(h, long("question1", 1000), "answer1");
+  await h.send("question2");
+  h.token(long("partialwork", 400));
+  h.cbs.error({ id: h.run("streamId"), error: "fetch failed" });
+  await h.settle();
+  await h.send("continue");
+  await refuse(h);
+  const asked = summaries(h)[0].messages[1].content;
+  assert.ok(asked.includes("question1") && !asked.includes("partialwork"));
+});
+
+test("with the window not known, a refusal still keeps the exchange before", T, async () => {
+  const h = await load();
+  await exchange(h, long("question1", 1000), "answer1");
+  await exchange(h, long("question2", 1000), "answer2");
+  await h.send("question3");
+  await refuse(h, "HTTP 400: the request exceeds the context length");
+  const asked = summaries(h)[0].messages[1].content;
+  assert.ok(asked.includes("question1") && !asked.includes("question2"));
+});
+
+const ROWS = "17,0.0423,1.5e-9|".repeat(120); // about 2,000 characters, near 1 token each
+
+test("Ollama's true count of a table of numbers is believed", T, async () => {
+  const h = await load({ window: 100000, server: { baseUrl: "http://127.0.0.1:11434", backend: "ollama", models: ["m1"] } });
+  await h.send(ROWS);
+  h.token("ok");
+  h.cbs.done({ id: h.run("streamId"), usage: { prompt: 700 } });
+  await h.settle();
+  assert.match(text(h, "ctxMeter"), /^Context 70\d \/ 100k/);
+});
+
+test("a count stored by 1.2.4 does not jump when the estimate changes", T, async () => {
+  const h = await load({ window: 100000 });
+  await exchange(h, ROWS, ROWS);
+  // as 1.2.4 stored it: no mark, and an estimate of 4 characters a token
+  h.run("currentConv().usage = { prompt: 2000, key: server.baseUrl + '|' + server.backend + '|' + model, " +
+    "est: buildApiMessages(currentConv(), currentConv().messages.length, true)" +
+    ".reduce((n, m) => n + 4 + Math.ceil(String(m.content || '').length / 4), 0) }; window.ContextMeter.update();");
+  assert.match(text(h, "ctxMeter"), /^Context 2\.0k \/ 100k/);
+});
+
+test("text full of numbers and signs is counted as the tokens it takes", T, async () => {
+  const rows = "17,0.0423,1.5e-9|".repeat(120); // about 2,000 characters
+  const h = await load({ window: 4000 });
+  await exchange(h, rows, rows);
+  await h.send("and?");
+  assert.equal(summaries(h).length, 1, "4 characters a token would call this 1,000 tokens and send it whole");
+  assert.equal(chats(h).length, 1, "the reply waits for it");
 });
 
 test("the running time shows while a turn runs, and stays under its reply", T, async () => {

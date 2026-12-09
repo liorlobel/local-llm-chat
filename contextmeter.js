@@ -18,6 +18,9 @@
   const MAX_PASSES = 40;
   const MAX_SHRINKS = 2;     // times the parts are cut in two when the server finds one too long
   const TOO_LONG = /context|too long|too large|exceed|maximum/i;
+  // What servers say when a request is longer than the window (llama.cpp, LM Studio, vLLM,
+  // Ollama when told not to cut).
+  const OVER_WINDOW = /exceed_context_size|context[ _](size|length|window)|n_ctx|prompt is too long/i;
   const SUMMARY_SYSTEM = "You summarize conversations accurately and briefly.";
   const summaryAsk = (words) => "Summarize the conversation below. Your summary will stand in for it when the " +
     "conversation goes on, so keep what is needed to continue: what the user asked for and why, " +
@@ -27,31 +30,33 @@
 
   // ---------------- counting ----------------
 
-  // About how many tokens a text is: 4 characters each, 1.5 outside ASCII (Hebrew and other
-  // scripts take more). The server's own count is used where it gave one.
-  function textTokens(text) {
+  // About how many tokens a text is, where the server has not counted it: the higher of 4
+  // characters each (1.5 outside ASCII: Hebrew and other scripts take more) and a count by kind
+  // of character. The second is much closer for code, tool results and tables of numbers, where
+  // 4 characters each was a quarter short and more, and a chat was not summarized in time.
+  function plainTokens(text) {
     const t = String(text || "");
     let wide = 0;
     for (let i = 0; i < t.length; i++) if (t.charCodeAt(i) > 126) wide++;
     return Math.ceil((t.length - wide) / 4 + wide / 1.5);
   }
+  const textTokens = (text) => Math.max(plainTokens(text), sizeTokens(String(text || "")));
 
-  // One message of a request.
-  function messageTokens(m) {
+  // One message of a request; `count` is the estimate for its texts.
+  function messageTokens(m, count) {
     let n = 4;
-    if (typeof m.content === "string") n += textTokens(m.content);
+    if (typeof m.content === "string") n += count(m.content);
     else if (Array.isArray(m.content)) {
-      for (const p of m.content) n += p && p.type === "image_url" ? IMAGE_TOKENS : textTokens(p && p.text);
+      for (const p of m.content) n += p && p.type === "image_url" ? IMAGE_TOKENS : count(p && p.text);
     }
     if (Array.isArray(m.images)) n += m.images.length * IMAGE_TOKENS;
-    if (Array.isArray(m.tool_calls)) n += textTokens(JSON.stringify(m.tool_calls));
+    if (Array.isArray(m.tool_calls)) n += count(JSON.stringify(m.tool_calls));
     return n;
   }
-  const estimate = (list) => list.reduce((n, m) => n + messageTokens(m), 0);
+  const estimate = (list, count = textTokens) => list.reduce((n, m) => n + messageTokens(m, count), 0);
 
-  // For sizing the passes of a summary, where too low is costly: a digit is about a token,
-  // capitals and signs about half of one. (textTokens, the meter's estimate until the server
-  // counts, is a quarter of the real count for a table of numbers.)
+  // The count by kind of character: a digit is about a token, capitals and signs about half of
+  // one. The passes of a summary are sized with it alone, where too low is costly.
   function charTokens(c) {
     if (c > 126) return 1 / 1.5;
     if (c >= 48 && c <= 57) return 1;                   // digits
@@ -118,29 +123,39 @@
 
   // ---------------- what the chat uses ----------------
 
-  let sent = null; // { id, est, key } of the reply being generated
+  let sent = null; // { id, est, floor, key, ollama } of the reply being generated
+  const COUNTING = 2; // which estimate a stored count's `est` was made with
 
   function requestSent(id, apiMessages) {
-    sent = { id, est: estimate(apiMessages), key: keyNow() };
+    const ollama = !!server && server.backend === "ollama";
+    sent = { id, est: estimate(apiMessages), floor: ollama ? estimate(apiMessages, plainTokens) : 0, key: keyNow(), ollama };
   }
 
-  // A reply ended. The server's count of its request is kept with the chat, unless it is far
-  // below what was sent (Ollama may leave out what it had cached, or have cut the history).
+  const keptCount = (prompt) => ({ prompt, est: sent.est, key: sent.key, v: COUNTING });
+
+  // A reply ended. The server's count of its request is kept with the chat. Not Ollama's when it
+  // is far below what was sent (by the lower estimate, so that a true count is not thrown out):
+  // it may leave out what it had cached, or have cut the history.
   function replyEnded(conv, d) {
-    if (conv && sent && d.id === sent.id && d.usage && d.usage.prompt >= sent.est * 0.6) {
-      conv.usage = { prompt: d.usage.prompt, est: sent.est, key: sent.key };
+    if (conv && sent && d.id === sent.id && d.usage && d.usage.prompt > 0 &&
+        (!sent.ollama || d.usage.prompt >= sent.floor * 0.6)) {
+      conv.usage = keptCount(d.usage.prompt);
     }
     sent = null;
     refreshWindow(); // Ollama knows the window once the model is loaded
   }
 
   // What the next request would hold: the server's last count plus an estimate of the change
-  // since, or all estimate.
+  // since, or all estimate. A count stored by 1.2.4 is compared by 1.2.4's estimate, or the
+  // difference between the two estimates would show as tokens added to the chat.
   function usedTokens(conv) {
-    const est = estimate(buildApiMessages(conv, conv.messages.length, toolsOn()));
+    const list = buildApiMessages(conv, conv.messages.length, toolsOn());
     const u = conv.usage;
-    if (u && u.key === keyNow()) return { tokens: Math.max(0, u.prompt + est - u.est), counted: true };
-    return { tokens: est, counted: false };
+    if (u && u.key === keyNow()) {
+      const since = estimate(list, u.v === COUNTING ? textTokens : plainTokens) - u.est;
+      return { tokens: Math.max(0, u.prompt + since), counted: true };
+    }
+    return { tokens: estimate(list), counted: false };
   }
 
   // ---------------- compressing ----------------
@@ -150,25 +165,35 @@
 
   // Where a summary can end: before a user message, so that no tool call is parted from its
   // result. The newest `keep` turns stay word for word (fewer if need be, but at least one);
-  // -1 when what is older is less than `min` tokens.
+  // -1 when what is older is less than `min` tokens. A turn that got no answer (a refused or
+  // failed "continue") does not count among them, or a few of those would push the work they
+  // were about into the summary; the turn being answered now does.
   function cutPoint(conv, keep, min) {
     const upTo = conv.messages.length;
     const from = lastSummary(conv.messages, upTo) + 1;
-    const turns = [];
-    for (let j = from; j < upTo; j++) if (conv.messages[j].role === "user") turns.push(j);
-    for (let k = Math.min(keep, turns.length); k >= 1; k--) {
-      const cut = turns[turns.length - k];
-      if (partTokens(conv, from, cut) >= min) return cut;
-    }
-    return -1;
+    const asked = [];
+    for (let j = from; j < upTo; j++) if (conv.messages[j].role === "user") asked.push(j);
+    const answered = (m) => m.role === "assistant" && (String(m.content || "").trim() || (m.toolCalls || []).length);
+    const turns = asked.filter((j, n) => (generating && n === asked.length - 1) ||
+      conv.messages.slice(j + 1, asked[n + 1] || upTo).some(answered));
+    // The cut is the first question, from the oldest of those turns on, with enough above it:
+    // one that got no answer (a long paste that was stopped) is not summarized if cutting just
+    // before it will do.
+    const first = turns.slice(-keep)[0] ?? asked[asked.length - 1];
+    return asked.find((cut) => cut >= first && partTokens(conv, from, cut) >= min) ?? -1;
   }
 
   // For "Compress now": all but the newest exchange, or the whole chat when it is nothing but
   // one exchange and that has its answer.
   function manualCut(conv) {
     const cut = cutPoint(conv, 1, 100);
-    if (cut >= 0) return cut;
     const upTo = conv.messages.length;
+    if (cut >= 0) {
+      // A turn too long to stay word for word goes into the summary once a message follows it.
+      const size = windowSize();
+      const tooLong = size && partTokens(conv, cut, upTo) > size * AUTO_AT;
+      return tooLong ? Math.max(cut, conv.messages.map((m) => m.role).lastIndexOf("user")) : cut;
+    }
     if (lastSummary(conv.messages, upTo) >= 0 || conv.messages.filter((m) => m.role === "user").length !== 1) return -1;
     const last = conv.messages[upTo - 1];
     const answered = last.role === "assistant" && !last.error && String(last.content || "").trim();
@@ -389,6 +414,46 @@
     });
   }
 
+  // A reply's request was refused as longer than the window. The server's count, where it gives
+  // one, is kept, so that the meter is right from here on. Returns null for any other error;
+  // { retry } with a promise of "done" (ask again), "stopped" or "failed"; or { hint } with what
+  // the user can do instead. The turn before is kept word for word if it is modest; a second
+  // refusal summarizes that too. Then nothing is left but the turn itself, and it ends in the
+  // hint: it cannot go round.
+  function refused(conv, d) {
+    const why = String((d && d.error) || "");
+    if (!conv || !sent || d.id !== sent.id || /^HTTP 5/.test(why) || !OVER_WINDOW.test(why)) return null;
+    const number = (name) => { const m = new RegExp("\"" + name + "\"\\s*:\\s*(\\d+)").exec(why); return m ? Number(m[1]) : 0; };
+    const limit = number("n_ctx");
+    if (limit && sent.key === keyNow()) known = { key: sent.key, tokens: limit, withTools: known.withTools };
+    const size = windowSize();
+    const prompt = number("n_prompt_tokens") || size; // refused, so at least the window
+    if (prompt) conv.usage = keptCount(prompt);
+    sent = null;
+    let cut = cutPoint(conv, 2, MIN_PART);
+    if (cut >= 0 && size && partTokens(conv, cut, conv.messages.length) > size / 2) cut = cutPoint(conv, 1, MIN_PART);
+    if (cut >= 0 && settings.autoSummary !== false && !gaveUp) {
+      return {
+        retry: summarize(conv, cut).then((r) => {
+          if (r === "done") toast("The chat was too long for the model, so the older messages were summarized");
+          gaveUp = r === "failed";
+          return r;
+        }),
+      };
+    }
+    // Nothing more is done by itself. Where the turn is itself the trouble (a long tool turn),
+    // summarizing what is older does not help; after the next message it is older too.
+    const asked = conv.messages.map((m) => m.role).lastIndexOf("user");
+    const alone = (size && partTokens(conv, asked, conv.messages.length) > size * AUTO_AT) ||
+      (cut < 0 && cutPoint(conv, 1, 100) < 0);
+    const meter = "click the context meter under the message box and choose Compress now.)";
+    if (!alone) return { hint: "(The chat is longer than the model's window. To go on, " + meter };
+    return {
+      hint: "(This turn alone is longer than the model's window. Send another message, such as \"continue\"" +
+        (settings.autoSummary === false ? ", then " + meter : ": this turn is then summarized and the chat goes on.)"),
+    };
+  }
+
   async function compressNow() {
     const conv = currentConv();
     if (!conv || generating) return;
@@ -536,7 +601,7 @@
   }
 
   window.ContextMeter = {
-    update, turnMs, beforeRequest, requestSent, replyEnded, streamEvent, stop, closePanel, compressNow,
+    update, turnMs, beforeRequest, requestSent, replyEnded, refused, streamEvent, stop, closePanel, compressNow,
     refreshWindow, serverChanged,
   };
   update();

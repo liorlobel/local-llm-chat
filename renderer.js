@@ -26,6 +26,7 @@ let generating = false;
 let streamId = null;
 let streamMsg = null;
 let stoppedStreamId = null; // FILE-ACCESS: the stream the user pressed Stop on (see onDone)
+let requestOpts;            // CONTEXT: how the last request was made, to make it again (askAgain)
 let renderQueued = false;
 let searchQuery = "";
 let renamingId = null;
@@ -503,6 +504,7 @@ function joinTwoMessages(a, b) {
 
 async function startGeneration(conv, opts) {
   generating = true;
+  requestOpts = opts;
   // CONTEXT: past most of the window, the older messages are summarized first (Stop ends the
   // turn there).
   const compressing = window.ContextMeter && window.ContextMeter.beforeRequest(conv);
@@ -617,11 +619,33 @@ window.api.onToken((d) => {
 window.api.onError((d) => {
   if (summaryEvent("error", d)) return;
   if (!generating || d.id !== streamId || !streamMsg) return;
-  streamMsg.error = d.error;
+  // CONTEXT: refused as longer than the window: the older messages are summarized and the
+  // request is made again. Not for a reply the user pressed Stop on (its refusal was already
+  // on its way), nor one that had begun to answer.
+  const retryable = d.id !== stoppedStreamId && !streamMsg.content && window.ContextMeter;
+  const over = retryable ? window.ContextMeter.refused(currentConv(), d) : null;
+  if (over && over.retry) { askAgain(over.retry, d.error); return; }
+  streamMsg.error = over && over.hint ? d.error + " " + over.hint : d.error;
   finishStream();
   // CONTEXT: the server may be back with another window (restarted with a smaller one).
   if (window.ContextMeter) window.ContextMeter.refreshWindow();
 });
+
+// CONTEXT: the refused reply is taken out while the summary is written. Then the request is
+// made again, or, if there is no summary, the refusal is shown where it was.
+async function askAgain(retry, error) {
+  const conv = currentConv();
+  const reply = streamMsg;
+  conv.messages.splice(conv.messages.indexOf(reply), 1);
+  streamMsg = null;
+  streamId = null;
+  updateComposer();
+  renderConversation();
+  const result = await retry;
+  if (result === "done") { startGeneration(conv, requestOpts); return; }
+  if (result !== "stopped") { reply.error = error; conv.messages.push(reply); }
+  finishStream();
+}
 window.api.onDone((d) => {
   if (summaryEvent("done", d)) return;
   if (!generating || d.id !== streamId) return;
