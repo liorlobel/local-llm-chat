@@ -50,7 +50,12 @@ function defaultCheck(req) {
         oldSize: a.overwrite === true ? 120 : 0, newSize: content.length, newLines: content ? content.split("\n").length : 0,
         encoding: "UTF-8", preview: content, previewCut: 0,
       };
-      if (a.overwrite === true) card.oldEncoding = "UTF-8";
+      if (a.overwrite === true) {
+        card.oldEncoding = "UTF-8";
+        // What the real check adds for a file it replaces: the lines that change.
+        card.diff = [{ n: 1, t: "-", text: "(the old text)" }, { n: null, t: "+", text: content.replace(/\n$/, "") }];
+        card.diffCut = 0;
+      }
       return pass(card, a.overwrite === true ? now(given) : { exists: false, path: given });
     }
     case "write_docx": {
@@ -91,7 +96,8 @@ function defaultCheck(req) {
   }
 }
 
-// opts: { tools: the state tools:get returns, server, check(req), autoRun(req), storage,
+// opts: { disk, backups, backupTexts, pick, saveFails (see STORAGE below),
+//   tools: the state tools:get returns, server, check(req), autoRun(req), storage,
 //         holdChecks: checks wait for finishCheck() or cancelTool, as a slow one does }
 async function load(opts = {}) {
   const doc = new Document();
@@ -147,8 +153,58 @@ async function load(opts = {}) {
     },
   };
 
+  // STORAGE: opts.disk = { conversations, presets } (texts, or null for "no file yet") gives the
+  // page an api.storage like the main process's: load returns that, save records each write in
+  // log.saves and keeps it, as the file would. Without opts.disk the page keeps its chats in
+  // localStorage, as when there is no api.storage.
+  const listeners = {};
+  let diskFiles = null;
+  log.saves = [];
+  log.syncSaves = [];
+  log.storageCalls = [];
+  const disk = opts.disk ? { conversations: null, presets: null, notice: "", ...clone(opts.disk) } : null;
+  if (disk) {
+    const files = { conversations: disk.conversations, presets: disk.presets };
+    const backups = clone(opts.backups || []);
+    diskFiles = files;
+    api.storage = {
+      load: () => ({ dir: "C:\\data\\chats", backups: "C:\\data\\chat-backups", notice: disk.notice, ...files }),
+      save: async (key, text) => {
+        log.saves.push({ key, text });
+        if (opts.saveFails) return { ok: false, error: opts.saveFails };
+        files[key] = text;
+        return { ok: true };
+      },
+      saveSync: (key, text) => { log.syncSaves.push({ key, text }); files[key] = text; return { ok: true }; },
+      backups: async () => clone(backups),
+      readBackup: async (name) => {
+        log.storageCalls.push(["readBackup", name]);
+        const b = (opts.backupTexts || {})[name];
+        return b === undefined ? { ok: false, error: "No such backup." } : { ok: true, text: b };
+      },
+      openFolder: async () => { log.storageCalls.push(["openFolder"]); return { ok: true }; },
+      exportAll: async (text) => { log.storageCalls.push(["exportAll", text]); return { saved: true, path: "C:\\x\\all.json" }; },
+      pickImport: async () => { log.storageCalls.push(["pickImport"]); return clone(opts.pick || { picked: false }); },
+    };
+  }
+
+  // opts.fileBackups / opts.attachmentFiles: what Settings > Your chats lists for the files the
+  // tools replaced and the attached Office files; restoreResult / removeResult are the answers.
+  if (opts.fileBackups || opts.attachmentFiles) {
+    api.fileBackups = {
+      list: async () => clone(opts.fileBackups || []),
+      restore: async (id) => { log.storageCalls.push(["restore", id]); return clone(opts.restoreResult || { ok: true, restored: "C:\\notes\\a.txt", previous: "C:\\backups\\x" }); },
+      show: async (id) => { log.storageCalls.push(["show", id]); return { ok: true }; },
+    };
+    api.attachments = {
+      list: async () => clone(opts.attachmentFiles || []),
+      remove: async (names) => { log.storageCalls.push(["remove", names]); return clone(opts.removeResult || { ok: true, deleted: names.length, freed: 1500000 }); },
+    };
+  }
+
   const sandbox = {
     document: doc,
+    addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
     localStorage: storage,
     navigator: { clipboard: { writeText: async () => {} } },
     console: { log: () => {}, warn: () => {}, error: (...a) => log.errors.push(a.join(" ")) },
@@ -170,7 +226,7 @@ async function load(opts = {}) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
-  for (const f of ["markdown.js", "highlight.js", "renderer.js", "fileaccess.js", "contextmeter.js"]) {
+  for (const f of ["markdown.js", "highlight.js", "dataio.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js"]) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);
@@ -178,6 +234,9 @@ async function load(opts = {}) {
 
   const h = {
     doc, log, cbs, run, pendingRuns, pendingChecks, settle, sleep,
+    // STORAGE: what the files would hold now (opts.disk), and the handlers the page set on the window.
+    files: () => diskFiles,
+    fireWindow: (type) => (listeners[type] || []).forEach((fn) => fn({})),
     generating: () => run("generating"),
     conv: () => clone(run("currentConv()")),
     lastStart: () => log.startChat[log.startChat.length - 1],

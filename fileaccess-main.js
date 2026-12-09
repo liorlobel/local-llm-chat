@@ -21,7 +21,7 @@
 //  - Helpers for streamChat in main.js: the tool definitions for a request, collecting the
 //    tool calls a reply makes, and recognising a model or server without tool support.
 
-const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell: appShell } = require("electron");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -831,6 +831,103 @@ ipcMain.handle("tools:import-file", async (_e, req) => {
     return { ok: false, text: "Error: the file could not be copied (" + (e.code || e.message) + ")." };
   }
   return { ok: true, path: target, name };
+});
+
+// ---------- Settings > Your chats: the files the tools replaced, and the attachments folder ----------
+
+const confirmBox = async (event, box) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  return win ? dialog.showMessageBox(win, box) : dialog.showMessageBox(box);
+};
+const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB");
+
+// The copies made before a file was replaced or edited, newest first. The page gets an id (the
+// copy's path), a name and a time; it can only ask for an id that is in this list.
+ipcMain.handle("tools:backups", async () => {
+  const rows = await require("./writetools").listBackups(backupDir(), 100);
+  return rows.map((r) => ({ id: r.backup, original: r.original, name: path.basename(r.original), t: r.t, size: r.size }));
+});
+
+ipcMain.handle("tools:restore-backup", async (event, id) => {
+  if (anyRunning()) return { ok: false, text: "A tool is running. Try again when it has finished." };
+  const wt = require("./writetools");
+  const row = (await wt.listBackups(backupDir(), 100000)).find((r) => r.backup === String(id));
+  if (!row) return { ok: false, text: "That backup is not in the list any more." };
+  const answer = await confirmBox(event, {
+    type: "question",
+    buttons: ["Restore", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: "Restore a file",
+    message: "Put back " + path.basename(row.original) + "?",
+    detail: "This replaces\n" + row.original + "\nwith the copy saved on " + new Date(row.t).toLocaleString() + " (" + fmtBytes(row.size) +
+      "). The version there now is saved as another backup first, so this can be undone the same way.",
+  });
+  if (answer.response !== 0) return { ok: false, cancelled: true };
+  try {
+    const r = await wt.restoreBackup(backupDir(), row.backup);
+    return { ok: true, restored: r.restored, previous: r.previous };
+  } catch (e) {
+    return { ok: false, text: String((e && e.message) || e) };
+  }
+});
+
+ipcMain.handle("tools:show-backup", async (_e, id) => {
+  const row = (await require("./writetools").listBackups(backupDir(), 100000)).find((r) => r.backup === String(id));
+  if (!row) return { ok: false };
+  appShell.showItemInFolder(row.backup);
+  return { ok: true };
+});
+
+// The Office files that were attached to messages (they stay in the attachments folder).
+ipcMain.handle("tools:attachments", async () => {
+  const dir = attachmentsDir();
+  let names = [];
+  try { names = await fs.promises.readdir(dir); } catch (e) { return []; }
+  const out = [];
+  for (const name of names) {
+    if (name.endsWith(".tmp")) continue;
+    try {
+      const st = await fs.promises.stat(path.join(dir, name));
+      if (st.isFile()) out.push({ name, size: st.size, t: st.mtimeMs });
+    } catch (e) { /* gone meanwhile */ }
+  }
+  return out;
+});
+
+// Deletes attachments the page says no chat uses. Only plain names of files that are in the
+// folder are taken, and the user is asked first, with the count and the size.
+ipcMain.handle("tools:delete-attachments", async (event, names) => {
+  if (!Array.isArray(names) || !names.length) return { ok: true, deleted: 0, freed: 0 };
+  const dir = attachmentsDir();
+  const found = [];
+  for (const name of names.slice(0, 5000)) {
+    if (typeof name !== "string" || name !== path.basename(name) || name === "." || name === "..") continue;
+    try {
+      const st = await fs.promises.stat(path.join(dir, name));
+      if (st.isFile()) found.push({ name, size: st.size });
+    } catch (e) { /* not there */ }
+  }
+  if (!found.length) return { ok: true, deleted: 0, freed: 0 };
+  const total = found.reduce((s, f) => s + f.size, 0);
+  const answer = await confirmBox(event, {
+    type: "warning",
+    buttons: ["Delete", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: "Delete attachments",
+    message: "Delete " + found.length + (found.length === 1 ? " attached file" : " attached files") + " (" + fmtBytes(total) + ")?",
+    detail: "These files are not used by any chat. They cannot be brought back from the recycle bin.",
+  });
+  if (answer.response !== 0) return { ok: false, cancelled: true };
+  let deleted = 0;
+  let freed = 0;
+  for (const f of found) {
+    try { await fs.promises.unlink(path.join(dir, f.name)); deleted++; freed += f.size; } catch (e) { /* in use: left */ }
+  }
+  return { ok: true, deleted, freed };
 });
 
 // Old day folders of backups go, once per session, before the first write.

@@ -2,7 +2,7 @@
 /* FILE-ACCESS */
 /* global currentConv, streamMsg:writable, streamId:writable, server, startGeneration, finishStream,
    renderConversation, saveConvs, openSettings, toast, toastTimer:writable, shortHost, scrollToEnd,
-   conversations */
+   conversations, generating */
 // The model's tools, page side: reading files in folders chosen in Settings, writing files in
 // the folders marked "Can write", fetching web pages and running commands. The main process
 // keeps the settings (only its native folder picker can add a folder), checks each call and
@@ -22,6 +22,8 @@
   const MAX_ROUNDS = 20;     // replies with tool calls in one turn; then one more without tools
   const MAX_CALLS = 8;       // calls run from one reply; any more are answered as skipped
   const KEEP_CHARS = 24000;  // a tool result as kept in the chat; a longer one loses its middle (cutMiddle)
+  // What the model gets in place of a result the user dropped from the context (a step's "Drop from context").
+  const DROPPED_NOTE = "[The user removed this output from the conversation to save space. Call the tool again if it is needed.]";
   const TAIL_CHARS = 2000;   // what a result cut for length keeps of its end, where the tools put their notes
   const NEAR_CHARS = 1000;   // a cut moves to a line break this close to it
   const ARGS_CHARS = 20000;  // the arguments shown on an approval card
@@ -302,7 +304,8 @@
       if (!withTools) return null;
       const owner = ownerOf(messages, j);
       if (!owner || !owner.toolCalls.some((c) => c.id === m.toolCallId)) return null;
-      const content = String(m.content || "");
+      // A result the user dropped from the context goes as a short note; the chat keeps the output.
+      const content = m.dropped === true ? DROPPED_NOTE : String(m.content || "");
       return backend === "ollama"
         ? { role: "tool", content, tool_name: m.name }
         : { role: "tool", tool_call_id: m.toolCallId, content };
@@ -832,17 +835,24 @@
       box.appendChild(grid);
     }
 
-    if ((name === "write_file" || name === "write_xlsx" || name === "write_pptx") && typeof c.preview === "string") {
+    // A file write_file replaces shows what changes in it (a diff); a new file, and the other
+    // write tools, show the new text.
+    const hasDiff = name === "write_file" && Array.isArray(c.diff);
+    if ((name === "write_file" || name === "write_xlsx" || name === "write_pptx") && typeof c.preview === "string" && !hasDiff) {
       box.appendChild(el("div", "fa-cap", "The new text" + (c.previewCut ? ", first part" : "") + ":"));
       box.appendChild(el("pre", "fa-pre", visible(c.preview) +
         (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
+    }
+    if (hasDiff && !c.diff.length) {
+      box.appendChild(el("div", "fa-cap", "The new text is the same as the file: nothing changes."));
     }
     if (name === "write_docx" && typeof c.preview === "string") {
       box.appendChild(el("div", "fa-cap", "The text of the document" + (c.previewCut ? ", first part" : "") + ":"));
       box.appendChild(el("pre", "fa-pre", visible(c.preview) +
         (c.previewCut ? "\n[... " + Number(c.previewCut).toLocaleString("en-US") + " more characters]" : "")));
     }
-    if (name === "edit_file" && Array.isArray(c.diff)) {
+    if ((name === "edit_file" || hasDiff) && Array.isArray(c.diff) && c.diff.length) {
+      if (hasDiff) box.appendChild(el("div", "fa-cap", "What changes in the file:"));
       const pre = el("pre", "fa-pre fa-diff");
       for (const d of c.diff) {
         const t = d && (d.t === "-" || d.t === "+") ? d.t : " ";
@@ -851,6 +861,7 @@
           n.padStart(5) + " " + t + " " + visible(d && typeof d.text === "string" ? d.text : "") + "\n");
         pre.appendChild(line);
       }
+      if (hasDiff && Number(c.diffCut) > 0) pre.appendChild(el("span", "fa-ctx", "[... " + Number(c.diffCut).toLocaleString("en-US") + " more lines]\n"));
       box.appendChild(pre);
     }
     if (name === "run_command" && typeof c.command === "string") {
@@ -952,10 +963,27 @@
       desc.title = desc.textContent;
       line.append(el("span", "fa-dot"), desc);
       const note = res ? res.summary : now ? (now.state === "ask" ? "waiting for you" : "running...") : live ? "" : "Interrupted";
-      if (note) line.appendChild(el("span", "fa-sum", note));
+      const said = note || "";
+      const sum = el("span", "fa-sum", said + (res && res.dropped ? (said ? " - " : "") + "dropped from context" : ""));
+      if (sum.textContent) line.appendChild(sum);
+      // A large result can be taken out of what the model is sent from now on (the chat keeps it).
+      if (res && res.content && res.ok) {
+        const drop = el("button", "fa-drop", res.dropped ? "Use again" : "Drop from context");
+        drop.type = "button";
+        drop.title = res.dropped
+          ? "Send the model this output again"
+          : "Send the model a short note instead of this output from now on. The output stays here; this saves context.";
+        drop.addEventListener("click", () => {
+          if (typeof generating !== "undefined" && generating) { toast("Wait for the reply to finish"); return; }
+          if (res.dropped) delete res.dropped; else res.dropped = true;
+          saveConvs();
+          renderConversation();
+        });
+        line.appendChild(drop);
+      }
       step.appendChild(line);
       if (res && res.content) {
-        const det = el("details", "fa-out");
+        const det = el("details", "fa-out" + (res.dropped ? " fa-dropped" : ""));
         det.append(el("summary", "", "Result"), el("pre", "", res.content));
         step.appendChild(det);
       }

@@ -7,8 +7,26 @@ const $ = (id) => document.getElementById(id);
 
 /* ---------------- state ---------------- */
 const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1", theme: "llmchat.theme", model: "llmchat.model" };
+// Where the chats are kept: files in the app's data folder (store.js, reached through
+// api.storage) with daily backups, not localStorage, which has a fixed size and no copies.
+// disk is null where there is no api.storage (a plain page, the tests) or the folder cannot
+// be used; the chats are then kept in localStorage as before. The first start after the
+// upgrade finds no file and moves the chats from localStorage over; what is left there is not
+// removed, so an older version of the app still finds its chats.
+const disk = (() => {
+  try {
+    const d = window.api.storage ? window.api.storage.load() : null;
+    return d && !d.error ? d : null;
+  } catch (e) { return null; }
+})();
 let conversations = [];
-try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
+let migrating = false;
+if (disk && disk.conversations !== null) {
+  try { const l = JSON.parse(disk.conversations); if (Array.isArray(l)) conversations = l; } catch (e) {}
+} else {
+  try { conversations = JSON.parse(localStorage.getItem(LS.convs)) || []; } catch (e) {}
+  migrating = !!disk && conversations.length > 0;
+}
 let currentId = null;
 let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, autoSummary: true };
 let storedSettings = {};
@@ -31,10 +49,34 @@ let renderQueued = false;
 let searchQuery = "";
 let renamingId = null;
 
+let saveTimer = null;
+function writeConvs() {
+  saveTimer = null;
+  if (!disk) {
+    try { localStorage.setItem(LS.convs, JSON.stringify(conversations)); }
+    catch (e) { toast("Storage is full - remove some attached images or old chats"); }
+    return;
+  }
+  window.api.storage.save("conversations", JSON.stringify(conversations)).then(
+    (r) => { if (!r || !r.ok) toast("Could not save the chats: " + ((r && r.error) || "no answer")); },
+    () => toast("Could not save the chats")
+  );
+}
+// Changes made close together (a reply being written, a rename) are written once, within 0.4 s.
 const saveConvs = () => {
-  try { localStorage.setItem(LS.convs, JSON.stringify(conversations)); }
-  catch (e) { toast("Storage is full - remove some attached images or old chats"); }
+  if (!disk) { writeConvs(); return; }
+  if (saveTimer === null) saveTimer = setTimeout(writeConvs, 400);
 };
+// The window is closing or reloading: what has not been written yet is written now, and waited for.
+function flushConvs() {
+  if (saveTimer === null || !disk) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try { window.api.storage.saveSync("conversations", JSON.stringify(conversations)); } catch (e) { /* nothing more to do */ }
+}
+if (typeof window.addEventListener === "function") window.addEventListener("beforeunload", flushConvs);
+if (migrating) writeConvs();
+if (disk && disk.notice) setTimeout(() => toast(disk.notice), 800);
 const saveSettings = () => localStorage.setItem(LS.settings, JSON.stringify(settings));
 // Written at once, not first when Settings is closed (see above). Full storage must not stop
 // the app from starting.
@@ -82,7 +124,7 @@ function scrollToEnd(force) { if (force || isNearBottom()) messagesEl.scrollTop 
 
 function messageEl(msg, isStreaming) {
   const wrap = document.createElement("div");
-  wrap.className = "msg " + msg.role + (isStreaming ? " streaming" : "");
+  wrap.className = "msg " + msg.role + (isStreaming ? " streaming" : "") + (msg.pinned ? " pinned" : "");
   if (msg.role === "user") {
     const bubble = document.createElement("div");
     bubble.className = "bubble";
@@ -374,6 +416,21 @@ function attachActions(el, conv, i, m) {
     copyBtn.addEventListener("click", () => showCopyResult(copyBtn, copyText(m.content || "")));
     bar.appendChild(copyBtn);
   }
+  // PINNED: a pinned message is still sent word for word after the chat above it is summarized.
+  if (m.content && (m.role === "user" || m.role === "assistant")) {
+    const pin = document.createElement("button");
+    const label = () => (m.pinned ? "Unpin" : "Pin");
+    pin.textContent = label();
+    pin.title = "A pinned message is still sent to the model as it is, after the older messages are summarized";
+    pin.addEventListener("click", () => {
+      if (m.pinned) delete m.pinned; else m.pinned = true;
+      pin.textContent = label();
+      el.classList.toggle("pinned", !!m.pinned);
+      saveConvs();
+      if (window.ContextMeter) window.ContextMeter.update();
+    });
+    bar.appendChild(pin);
+  }
   if (m.role === "user") {
     const eb = document.createElement("button");
     eb.textContent = "Edit";
@@ -445,6 +502,15 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   // stays last: the main process takes it off again by finding it there.
   if (withTools && window.FileAccess) sysText = [sysText, window.FileAccess.systemNote()].filter(Boolean).join("\n\n");
   if (sysText) out.push({ role: "system", content: sysText });
+  // PINNED: what the user pinned above the summary is sent as it was written (text only).
+  const pinned = [];
+  for (let j = 0; j < mark; j++) {
+    const p = conv.messages[j];
+    if (p.pinned === true && (p.role === "user" || p.role === "assistant") && p.content) pinned.push({ role: p.role, content: p.content });
+  }
+  // Some servers need the first message after the system prompt to be the user's.
+  if (pinned.length && pinned[0].role === "assistant") pinned.unshift({ role: "user", content: "(Earlier in this conversation, kept word for word:)" });
+  out.push(...pinned);
   for (let j = mark + 1; j < upTo; j++) {
     const m = conv.messages[j];
     if (m.role === "system") continue;
@@ -782,6 +848,7 @@ function openSettings() {
   $("setCompress").checked = settings.autoSummary !== false;
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
+  if (window.refreshData) window.refreshData();       // Settings > Your chats (data-ui.js)
 }
 // The dialog's fields are stored when it closes, and before "Restart and update" in it.
 function storeSettings() {
@@ -1396,10 +1463,14 @@ function notifyDone() {
 const PRESET_LS = "llmchat.presets.v1";
 let presets = [];
 try {
-  const pr = JSON.parse(localStorage.getItem(PRESET_LS));
+  const pr = JSON.parse(disk && disk.presets !== null ? disk.presets : localStorage.getItem(PRESET_LS));
   if (Array.isArray(pr)) presets = pr.filter((x) => x && typeof x.name === "string" && typeof x.text === "string");
 } catch (e) {}
-const savePresets = () => localStorage.setItem(PRESET_LS, JSON.stringify(presets));
+const savePresets = () => {
+  if (disk) window.api.storage.save("presets", JSON.stringify(presets));
+  else localStorage.setItem(PRESET_LS, JSON.stringify(presets));
+};
+if (disk && disk.presets === null && presets.length) savePresets();
 
 let promptModal = null;
 

@@ -4,7 +4,7 @@
     "main": "main.js",
     "scripts": {
         "start": "electron .",
-        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js test/filetools.test.js test/writetools.test.js test/webtools.test.js test/shelltools.test.js test/tools-stream.test.js test/fileaccess.test.js test/page-tools.test.js test/packaging.test.js test/updates.test.js test/single-instance.test.js test/compress.test.js test/zip.test.js test/xml.test.js test/xlsx.test.js test/pptx.test.js test/docx.test.js test/officetools.test.js test/launchers.test.js",
+        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js test/filetools.test.js test/writetools.test.js test/webtools.test.js test/shelltools.test.js test/tools-stream.test.js test/fileaccess.test.js test/page-tools.test.js test/packaging.test.js test/updates.test.js test/single-instance.test.js test/compress.test.js test/zip.test.js test/xml.test.js test/xlsx.test.js test/pptx.test.js test/docx.test.js test/officetools.test.js test/launchers.test.js test/store.test.js test/dataio.test.js test/page-storage.test.js test/page-files.test.js test/filebackups.test.js test/page-context-extras.test.js",
         "dist": "electron-builder --win nsis --publish never",
         "lint": "eslint ."
     },
@@ -37,6 +37,9 @@
             "updates-ui.js",
             "launchers.js",
             "launchers-ui.js",
+            "dataio.js",
+            "data-ui.js",
+            "store.js",
             "launchers.css",
             "fileaccess.js",
             "contextmeter.js",

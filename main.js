@@ -20,6 +20,8 @@ const fileAccess = require("./fileaccess-main");
 const { createUpdates } = require("./updates");
 // Loading, switching and unloading models from the chat (launchers.js, launchers.json in the data folder).
 const { createLaunchers } = require("./launchers");
+// The chats as files in the data folder, with backups (store.js).
+const { createStore } = require("./store");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -522,6 +524,53 @@ ipcMain.handle("launchers:status", () => launchers.status());
 ipcMain.handle("launchers:start", (_e, id) => launchers.start(String(id || "")));
 ipcMain.handle("launchers:stop", () => launchers.stop());
 ipcMain.handle("launchers:open-file", () => launchers.openFile());
+
+// ---------- where the chats are kept ----------
+
+// Files in the data folder, with daily backups (store.js). The page reads them once at start,
+// then sends them back after each change.
+const store = createStore({ dir: app.getPath("userData") });
+const MAX_IMPORT_BYTES = 500 * 1024 * 1024;
+ipcMain.on("storage:load", (e) => { e.returnValue = store.load(); });
+ipcMain.handle("storage:save", (_e, key, text) => store.save(String(key), text));
+// Used when the window is closing, where an answer has to be waited for.
+ipcMain.on("storage:save-sync", (e, key, text) => { e.returnValue = store.save(String(key), text); });
+ipcMain.handle("storage:backups", () => store.listBackups());
+ipcMain.handle("storage:read-backup", (_e, name) => store.readBackup(name));
+ipcMain.handle("storage:open-folder", () => shell.openPath(store.backupDir).then((err) => ({ ok: !err, error: err || "" })));
+ipcMain.handle("storage:export-all", async (event, text) => {
+  try {
+    const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+    const d = new Date();
+    const day = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    const res = await dialog.showSaveDialog(win, {
+      title: "Export all chats",
+      defaultPath: path.join(app.getPath("documents"), "local-llm-chat-all-" + day + ".json"),
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (res.canceled || !res.filePath) return { saved: false };
+    fs.writeFileSync(res.filePath, String(text || ""), "utf8");
+    return { saved: true, path: res.filePath };
+  } catch (err) {
+    return { saved: false, error: String((err && err.message) || err) };
+  }
+});
+ipcMain.handle("storage:pick-import", async (event) => {
+  try {
+    const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+    const res = await dialog.showOpenDialog(win, {
+      title: "Import chats",
+      properties: ["openFile"],
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (res.canceled || !res.filePaths.length) return { picked: false };
+    const file = res.filePaths[0];
+    if (fs.statSync(file).size > MAX_IMPORT_BYTES) return { picked: true, ok: false, error: "The file is over 500 MB." };
+    return { picked: true, ok: true, name: path.basename(file), text: fs.readFileSync(file, "utf8") };
+  } catch (err) {
+    return { picked: true, ok: false, error: String((err && err.message) || err) };
+  }
+});
 
 // ---------- app lifecycle ----------
 

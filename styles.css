@@ -479,3 +479,16 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .summary-head button:hover { color: var(--text); border-color: var(--accent); }
 .summary-body { margin-top: 8px; padding: 6px 12px; border-left: 3px solid var(--border); color: var(--text-muted); font-size: 13px; line-height: 1.55; overflow-wrap: break-word; }
 .turn-time { margin-top: 4px; font-size: 11px; color: var(--text-muted); }
+
+/* Settings > Your chats (data-ui.js) */
+.data-list { margin-top: 10px; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.data-row { display: flex; align-items: center; gap: 10px; }
+.data-what { flex: 1; font-size: 12.5px; color: var(--text-muted); }
+.data-list button { border: 1px solid var(--border); background: none; color: var(--text-muted); border-radius: 6px; font-size: 12px; padding: 3px 10px; cursor: pointer; align-self: flex-start; }
+.data-list button:hover { color: var(--text); border-color: var(--accent); }
+
+/* Pinned messages and dropped tool output */
+.msg.pinned { border-left: 3px solid var(--accent); padding-left: 10px; }
+.fa-drop { margin-left: 8px; border: 1px solid var(--border); background: none; color: var(--text-muted); border-radius: 6px; font-size: 11px; padding: 1px 7px; cursor: pointer; }
+.fa-drop:hover { color: var(--text); border-color: var(--accent); }
+.fa-out.fa-dropped pre { opacity: 0.45; text-decoration: line-through; }

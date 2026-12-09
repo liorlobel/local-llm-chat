@@ -154,8 +154,9 @@ function loadMain(opts) {
     BrowserWindow,
     Menu,
     dialog,
-    ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
-    shell: { openExternal() {} },
+    // on() is for the synchronous calls (storage:load); the tests have no use for them.
+    ipcMain: { handle: (channel, fn) => handlers.set(channel, fn), on() {} },
+    shell: { openExternal() {}, openPath: async () => "", showItemInFolder() {} },
   };
 
   const realLoad = Module._load;
