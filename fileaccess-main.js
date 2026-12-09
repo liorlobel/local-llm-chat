@@ -27,6 +27,7 @@ const os = require("os");
 const path = require("path");
 const { Worker } = require("worker_threads");
 const ft = require("./filetools");
+const docx = require("./docx");
 const { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES } = require("./writetools");
 
 // Loaded when first needed: most sessions never fetch or run a command.
@@ -658,7 +659,9 @@ function parseArgs(raw) {
   return args && typeof args === "object" && !Array.isArray(args) ? args : {};
 }
 
-function readOpts(c) { return { roots: c.roots, denyDirs: denyDirs() }; }
+// The attachments folder (where attached Office files are copied) is the one folder inside
+// the app's data the read tools may open: the user put those files there to be read.
+function readOpts(c) { return { roots: c.roots, denyDirs: denyDirs(), allowDirs: [attachmentsDir()] }; }
 
 // The write tools get every chosen folder, in the list's order, and the ones ticked "Can
 // write", in the same order: a relative path is looked up the way the read tools do it, and the
@@ -772,6 +775,61 @@ ipcMain.handle("tools:cancel", (_e, runId) => {
   for (const entry of [...running]) {
     if (entry.id === id) entry.stop();
   }
+});
+
+// ---------- attaching a file ----------
+
+// An Office file (Word, Excel, PowerPoint) is not an image attachment: the page copies it into
+// the app's attachments folder and hands the model its path, so the read tools can open it.
+// The copy is made here, never in the page: the page cannot name where it goes, and the file
+// is checked as what it is (a ZIP of XML parts, not a renamed image or program).
+const IMPORT_MAX_BYTES = 200 << 20;
+const IMPORT_EXTENSIONS = new Set(["docx", "xlsx", "pptx", "docm", "xlsm", "pptm"]);
+const attachmentsDir = () => path.join(app.getPath("userData"), "attachments");
+
+// The name the copy gets: a safe version of the file's own name, with its extension.
+// Returns null when the name is not an Office file at all.
+function importName(name) {
+  const base = path.basename(String(name || "")).replace(/[\x00-\x1f<>:"/\\|?*]/g, "_").slice(0, 120);
+  const ext = path.extname(base).slice(1).toLowerCase();
+  if (!IMPORT_EXTENSIONS.has(ext)) return null;
+  let stem = base.slice(0, base.length - ext.length - 1).replace(/^\.+/, "").trim();
+  if (!stem) stem = "attachment";
+  // A name that is only dots or spaces would not survive Windows; the stem check above
+  // cannot catch "..." (its extension is not one of the Office ones), so this does.
+  if (!/[a-z0-9]/i.test(stem)) stem = "attachment";
+  return stem + "." + ext;
+}
+
+ipcMain.handle("tools:import-file", async (_e, req) => {
+  const r = req && typeof req === "object" ? req : {};
+  const file = r.path && typeof r.path === "string" ? r.path : "";
+  if (!file) return { ok: false, text: "Error: no file was given." };
+  const name = importName(r.name || file);
+  if (!name) return { ok: false, text: "Error: " + String(r.name || file).slice(0, 120) + " is not a Word, Excel or PowerPoint file (.docx, .xlsx, .pptx and their macro formats)." };
+  let st;
+  try { st = await fs.promises.stat(file); } catch (e) { return { ok: false, text: "Error: cannot read the file (" + (e.code || e.message) + ")." }; }
+  if (!st.isFile()) return { ok: false, text: "Error: that is not a file." };
+  if (st.size > IMPORT_MAX_BYTES) return { ok: false, text: "Error: the file is too large (the limit is 200 MB)." };
+  let buf;
+  try { buf = await fs.promises.readFile(file); } catch (e) { return { ok: false, text: "Error: cannot read the file (" + (e.code || e.message) + ")." }; }
+  // An Office file is a ZIP of XML parts; the check catches a renamed image or program.
+  if (!docx.isDocx(buf)) return { ok: false, text: "Error: " + path.basename(file) + " does not look like a Word, Excel or PowerPoint file. Older formats (.doc, .xls, .ppt) have to be saved in a newer one first." };
+  // A copy of the file, under a name of its own, in the app's attachments folder.
+  const dir = attachmentsDir();
+  await fs.promises.mkdir(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+  let target = path.join(dir, stamp + "-" + name);
+  // Two imports in the same second get two files, not one over the other.
+  for (let n = 2; fs.existsSync(target); n++) target = path.join(dir, stamp + "-" + n + "-" + name);
+  try {
+    const tmp = target + ".tmp";
+    await fs.promises.writeFile(tmp, buf);
+    await fs.promises.rename(tmp, target);
+  } catch (e) {
+    return { ok: false, text: "Error: the file could not be copied (" + (e.code || e.message) + ")." };
+  }
+  return { ok: true, path: target, name };
 });
 
 // Old day folders of backups go, once per session, before the first write.
@@ -954,4 +1012,5 @@ module.exports = {
   toolsFor, rememberNoTools, knownNoTools, forgetNoTools, noticeOnce, isNoToolsError, stripToolHistory,
   addOpenAICallDeltas, addOllamaCalls, finishCalls,
   runInWorker, runRead, stopAll, closeAll, anyRunning, cutMiddle, load, kindOf, INTERRUPTED_TEXT,
+  importName, attachmentsDir,
 };

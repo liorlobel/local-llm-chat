@@ -19,6 +19,9 @@ dependencies.
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
 - Image attachments: Attach button, Ctrl+V or drag-drop (needs a vision model such as llava or qwen2-vl)
+- Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) can be attached the same way: the file
+  is copied into the app's own attachments folder and the model reads it by its path with its
+  tools (read_docx, read_xlsx, read_pptx), so the folder does not have to be added in Settings
 - Tools (needs a model with tool calling): the model can read and write text files in folders
   you choose, fetch public web pages and run commands, each switched on separately, and asks
   before each action, showing exactly what it will do
@@ -415,6 +418,8 @@ styles, plus inline styles inside the artifacts preview.
 - The done-notification is best-effort: Windows notification settings can suppress toasts.
 - The tools read and write text files only, and work only through a model that supports
   tool calling; small models may call them clumsily or not at all.
+- Attached Office files are copied into the app's attachments folder and stay there; the
+  attachments folder is not cleaned up automatically.
 
 ## License
 

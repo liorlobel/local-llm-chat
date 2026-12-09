@@ -455,18 +455,24 @@ function buildApiMessages(conv, upTo, withTools, opts) {
       continue;
     }
     if (m.role === "assistant" && !m.content) continue;
+    // ATTACHED-FILES: an Office file joined to this message is not sent with it (no backend
+    // takes a .docx); its path goes in the text, so the model reads it with its tools.
+    const fileNote = (Array.isArray(m.files) && m.files.length)
+      ? m.files.map((f) => "Attached file: " + f.path + " (" + f.name + ") - read it with the file tools (read_docx, read_xlsx or read_pptx).").join("\n")
+      : "";
+    const text = [m.content, fileNote].filter(Boolean).join("\n\n");
     // PHASE3-IMAGES: serialize attachments per backend format.
     if (Array.isArray(m.images) && m.images.length) {
       if (server && server.backend === "ollama") {
-        out.push({ role: m.role, content: m.content, images: m.images.map((im) => String(im.url).split(",")[1] || "") });
+        out.push({ role: m.role, content: text, images: m.images.map((im) => String(im.url).split(",")[1] || "") });
       } else {
         const parts = [];
-        if (m.content) parts.push({ type: "text", text: m.content });
+        if (text) parts.push({ type: "text", text });
         for (const im of m.images) parts.push({ type: "image_url", image_url: { url: im.url } });
         out.push({ role: m.role, content: parts });
       }
     } else {
-      out.push({ role: m.role, content: m.content });
+      out.push({ role: m.role, content: text });
     }
   }
   if (opts && typeof opts.finalNote === "string" && opts.finalNote) out.push({ role: "user", content: opts.finalNote });
@@ -561,8 +567,13 @@ async function send(textOverride) {
     currentId = conv.id;
   }
   if (!conv.createdAt) conv.createdAt = Date.now();
-  const pendingImages = isOverride ? [] : takeAttachments();
-  conv.messages.push(pendingImages.length ? { role: "user", content: text, images: pendingImages } : { role: "user", content: text });
+  const pending = isOverride ? [] : takeAttachments();
+  const pendingImages = pending.filter((a) => !a.file);
+  const pendingFiles = pending.filter((a) => a.file);
+  const msg = { role: "user", content: text };
+  if (pendingImages.length) msg.images = pendingImages;
+  if (pendingFiles.length) msg.files = pendingFiles;
+  conv.messages.push(msg);
   saveConvs();
   if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); }
   renderConvList();
@@ -844,6 +855,10 @@ function convToMarkdown(conv) {
     if (m.content || !calls) lines.push(m.content && m.content.length ? m.content : "*(empty)*", "");
     if (calls && window.FileAccess) lines.push(...window.FileAccess.exportLines(m, conv), "");
     if (Array.isArray(m.images) && m.images.length) lines.push("*(images attached: " + m.images.length + ")*", "");
+    // ATTACHED-FILES: an Office file joined to the message, by its path.
+    if (Array.isArray(m.files) && m.files.length) {
+      for (const f of m.files) lines.push("*(attached file: " + (f.name || f.path) + " - " + f.path + ")*", "");
+    }
   }
   return lines.join("\n");
 }
@@ -1153,19 +1168,29 @@ function renderAttachChips() {
     const att = attachments[i];
     const chip = document.createElement("span");
     chip.className = "attach-chip";
-    const thumb = document.createElement("img");
-    thumb.src = att.url;
-    thumb.alt = att.name || "image";
-    const nm = document.createElement("span");
-    nm.className = "chip-name";
-    nm.textContent = att.name || "image";
+    if (att.file) {
+      // An Office file: no thumbnail, just the name and its size.
+      const nm = document.createElement("span");
+      nm.className = "chip-name";
+      const kb = Math.max(1, Math.round((att.size || 0) / 1024));
+      nm.textContent = att.name + " (" + kb + " KB)";
+      chip.appendChild(nm);
+    } else {
+      const thumb = document.createElement("img");
+      thumb.src = att.url;
+      thumb.alt = att.name || "image";
+      const nm = document.createElement("span");
+      nm.className = "chip-name";
+      nm.textContent = att.name || "image";
+      chip.append(thumb, nm);
+    }
     const x = document.createElement("button");
     x.type = "button";
     x.className = "chip-x";
     x.textContent = "x";
     x.title = "Remove";
     x.addEventListener("click", () => { attachments.splice(i, 1); renderAttachChips(); });
-    chip.append(thumb, nm, x);
+    chip.appendChild(x);
     row.appendChild(chip);
   }
   row.classList.toggle("show", attachments.length > 0);
@@ -1207,17 +1232,41 @@ function downscale(file) {
   });
 }
 
+// Office files (Word, Excel, PowerPoint) join the attachments as file chips: the main process
+// copies each into the app's attachments folder and answers with its path, which goes to the
+// model as text (see buildApiMessages) so the read tools can open it.
+const OFFICE_RE = /\.(docx|xlsx|pptx|docm|xlsm|pptm)$/i;
+const isOfficeFile = (name) => OFFICE_RE.test(String(name || ""));
+const isOfficeType = (type) => type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  || type === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  || type === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  || type === "application/vnd.ms-word.document.macroEnabled.12"
+  || type === "application/vnd.ms-excel.sheet.macroEnabled.12"
+  || type === "application/vnd.ms-powerpoint.presentation.macroEnabled.12";
+const OFFICE_MAX = 8;
+const OFFICE_MAX_BYTES = 200 * 1024 * 1024;
+
+async function importOfficeFile(f) {
+  if (f.size > OFFICE_MAX_BYTES) throw new Error((f.name || "file") + " is over 200 MB");
+  const name = f.name || "attachment";
+  const res = window.api && window.api.importFile ? await window.api.importFile({ path: f.path || "", name }) : null;
+  if (!res || !res.ok) throw new Error((res && res.text) || "The file could not be attached");
+  return { file: res.path, name: res.name || name, size: f.size };
+}
+
 async function addFiles(fileList) {
   const files = Array.prototype.slice.call(fileList || []);
   const ok = [];
+  const docs = [];
   for (const f of files) {
-    if (!f || !f.type || f.type.indexOf("image/") !== 0 || f.type === "image/svg+xml") {
-      // A .docx is not an attachment: the model reads it by its path with read_docx.
-      if (f && /\.docx$/i.test(f.name || "")) {
-        toast("Word documents are not attached: tell the model the file's path and it reads it with read_docx (add the folder in Settings > Files first)");
-      } else {
-        toast("Only image files can be attached");
-      }
+    if (!f) continue;
+    if (isOfficeFile(f.name) || isOfficeType(f.type)) {
+      if (attachments.length + ok.length + docs.length >= OFFICE_MAX) { toast("Up to " + OFFICE_MAX + " files per message"); break; }
+      docs.push(f);
+      continue;
+    }
+    if (!f.type || f.type.indexOf("image/") !== 0 || f.type === "image/svg+xml") {
+      toast("Only image and Office files can be attached");
       continue;
     }
     if (f.size > 20 * 1024 * 1024) { toast((f.name || "image") + " is over 20 MB"); continue; }
@@ -1228,6 +1277,12 @@ async function addFiles(fileList) {
     try {
       const att = await downscale(f);
       if (attachments.length < ATT_MAX) attachments.push(att);
+    } catch (e) { toast(String((e && e.message) || e)); }
+  }
+  for (const f of docs) {
+    try {
+      const att = await importOfficeFile(f);
+      attachments.push(att);
     } catch (e) { toast(String((e && e.message) || e)); }
   }
   renderAttachChips();
@@ -1254,10 +1309,11 @@ document.addEventListener("paste", (e) => {
   if (!data || !data.items) return;
   const files = [];
   for (const it of data.items) {
-    if (it.kind === "file" && isImageFile(it.type)) {
-      const f = it.getAsFile();
-      if (f) files.push(f);
-    }
+    if (it.kind !== "file") continue;
+    const f = it.getAsFile();
+    if (!f) continue;
+    const image = it.type && it.type.indexOf("image/") === 0 && it.type !== "image/svg+xml";
+    if (image || isOfficeFile(f.name) || isOfficeType(it.type)) files.push(f);
   }
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
@@ -1275,11 +1331,11 @@ function injectAttachUI() {
   // A paperclip, drawn as an inline SVG so it follows the text colour (currentColor)
   // and needs no image file.
   btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
-  btn.title = "Attach images - or press Ctrl+V, or drop a file here";
-  btn.setAttribute("aria-label", "Attach images");
+  btn.title = "Attach images or Office files - or press Ctrl+V, or drop files here";
+  btn.setAttribute("aria-label", "Attach images or Office files");
   const picker = document.createElement("input");
   picker.type = "file";
-  picker.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp";
+  picker.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp,.docx,.xlsx,.pptx,.docm,.xlsm,.pptm";
   picker.multiple = true;
   picker.style.display = "none";
   picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; });

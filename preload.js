@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld("api", {
   checkTool: (req) => ipcRenderer.invoke("tools:check", req),
   runTool: (req) => ipcRenderer.invoke("tools:run", req),
   cancelTool: (runId) => ipcRenderer.invoke("tools:cancel", runId),
+  // Attaching a Word/Excel/PowerPoint file: the main process copies it into the app's
+  // attachments folder and answers with its path, which the model then reads with read_docx
+  // (and the xlsx/pptx readers when they arrive).
+  importFile: (req) => ipcRenderer.invoke("tools:import-file", req),
   onNotice: (cb) => ipcRenderer.on("chat-notice", (_e, d) => cb(d)),
   // Upgrading the app (updates.js): its state, and check, download, restart.
   getUpdate: () => ipcRenderer.invoke("update:get"),

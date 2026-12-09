@@ -1728,6 +1728,96 @@ test("before the first write of a session, backup day folders older than 30 days
   assert.deepEqual(r.afterSecond, ["1999-01-01", "2002-03-04", r.recent, "keep-me"].sort());
 });
 
+// ---------- attaching a file (tools:import-file) ----------
+
+// A real .docx, built by the same code the app ships.
+const sampleDocx = (t, name) => {
+  const buf = Buffer.from(require("../docx").buildDocx("# Title\n\nHello from the test."));
+  const file = path.join(tempFolder(t, "llmchat-src-"), name);
+  fs.writeFileSync(file, buf);
+  return file;
+};
+
+test("importName keeps safe names and refuses anything that is not an Office file", () => {
+  assert.equal(fileAccess.importName("Report.docx"), "Report.docx");
+  assert.equal(fileAccess.importName("a b+c (1).pptx"), "a b+c (1).pptx");
+  assert.equal(fileAccess.importName("C:\\fake\\path\\..\\notes.xlsx"), "notes.xlsx");
+  assert.equal(fileAccess.importName("report.DOCX"), "report.docx");
+  assert.equal(fileAccess.importName("notes."), null); // no extension at all
+  for (const bad of ["notes.txt", "notes", "image.png", "notes.docx.exe", "", null, 42]) {
+    assert.equal(fileAccess.importName(bad), null, String(bad));
+  }
+});
+
+test("tools:import-file copies an Office file into the attachments folder", async (t) => {
+  const file = sampleDocx(t, "My Report.docx");
+  const res = await main.invoke("tools:import-file", { path: file, name: "My Report.docx" });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.name, "My Report.docx");
+  assert.equal(path.dirname(res.path), fileAccess.attachmentsDir());
+  assert.match(path.basename(res.path), /^\d{8}-\d{6}-My Report\.docx$/);
+  // The copy is the file, and the original is untouched.
+  assert.ok(fs.readFileSync(res.path).equals(fs.readFileSync(file)));
+  // Two imports of the same name get two files, not one over the other.
+  const again = await main.invoke("tools:import-file", { path: file, name: "My Report.docx" });
+  assert.equal(again.ok, true);
+  assert.notEqual(again.path, res.path);
+});
+
+test("tools:import-file refuses what is not an Office file, and says why", async (t) => {
+  const dir = tempFolder(t, "llmchat-imp-");
+  const txt = path.join(dir, "notes.txt");
+  fs.writeFileSync(txt, "hello");
+  let res = await main.invoke("tools:import-file", { path: txt, name: "notes.txt" });
+  assert.equal(res.ok, false);
+  assert.match(res.text, /not a Word, Excel or PowerPoint file/);
+
+  // A .docx that is not one: the ZIP check catches a renamed file.
+  const fake = path.join(dir, "fake.docx");
+  fs.writeFileSync(fake, "MZ this is a program, not a document");
+  res = await main.invoke("tools:import-file", { path: fake, name: "fake.docx" });
+  assert.equal(res.ok, false);
+  assert.match(res.text, /does not look like/);
+
+  // Old formats get the "save it in a newer one" hint.
+  res = await main.invoke("tools:import-file", { path: fake, name: "old.docx" });
+  assert.equal(res.ok, false);
+  assert.match(res.text, /save/i);
+
+  // A missing file, a folder, and no path at all.
+  res = await main.invoke("tools:import-file", { path: path.join(dir, "gone.docx"), name: "gone.docx" });
+  assert.equal(res.ok, false);
+  assert.match(res.text, /cannot read the file/);
+  res = await main.invoke("tools:import-file", { path: dir, name: "dir.docx" });
+  assert.equal(res.ok, false);
+  res = await main.invoke("tools:import-file", {});
+  assert.equal(res.ok, false);
+});
+
+test("an attached Office file is read by read_docx, while the rest of the app's data stays shut", async (t) => {
+  const file = sampleDocx(t, "Attached.docx");
+  const imp = await main.invoke("tools:import-file", { path: file, name: "Attached.docx" });
+  assert.equal(imp.ok, true, JSON.stringify(imp));
+  setConfig(with_());
+  // The attachments folder is the one folder inside the app's data the read tools open.
+  const check = await main.invoke("tools:check", { name: "read_docx", args: { path: imp.path } });
+  assert.equal(check.ok, true, JSON.stringify(check));
+  const run = await main.invoke("tools:run", { name: "read_docx", args: { path: imp.path } });
+  assert.equal(run.ok, true, JSON.stringify(run));
+  assert.match(run.text, /Hello from the test\./);
+  // A folder inside the attachments folder is still refused, and so is the rest of userData.
+  const sub = path.join(fileAccess.attachmentsDir(), "sub");
+  fs.mkdirSync(sub, { recursive: true });
+  const bad = await main.invoke("tools:check", { name: "read_file", args: { path: sub } });
+  assert.equal(bad.ok, false);
+  // The rest of the app's data is refused too. It is not one of the chosen folders, so the
+  // answer is the outside-the-folders one: the app-data message is for folders that were
+  // chosen and turn out to hold the app's data.
+  const cfg = await main.invoke("tools:check", { name: "read_file", args: { path: path.join(main.paths.userData, "file-access.json") } });
+  assert.equal(cfg.ok, false);
+  assert.match(cfg.text, /outside the folders you may read/i);
+});
+
 // ---------- a page that reloads or crashes, and quitting ----------
 // These come last: they stop everything that runs, and quitting changes main.js for good.
 
@@ -1795,15 +1885,6 @@ test("quitting is not held back when nothing runs", async () => {
   assert.deepEqual(main.quitLog.slice(-1), ["quit"]);
 });
 
-test("closing the window stops the runs (main.js forgets its window: only the quit comes after this)", async (t) => {
-  const run = slowSearch(t, "close-1");
-  await sleep(300);
-  main.emitWindow("closed");
-  await waitFor(() => run.result !== null, 2000);
-  assert.ok(run.result, "the run goes on");
-  assert.deepEqual([run.result.summary, run.result.interrupted], ["Interrupted", true]);
-});
-
 test("quitting first stops the commands still running (with the programs they started), then goes ahead; the page keeps them as interrupted and starts nothing more (keep this test last: main.js stays quitting)", async (t) => {
   setConfig({ enabled: true, ask: false, roots: [folder], shell: true, askShell: false });
   // The page, its tool calls going to this main process.
@@ -1857,3 +1938,13 @@ test("quitting first stops the commands still running (with the programs they st
   main.quit();
   assert.deepEqual(main.quitLog.slice(-1), ["quit"]);
 });
+
+test("closing the window stops the runs (main.js forgets its window: only the quit comes after this)", async (t) => {
+  const run = slowSearch(t, "close-1");
+  await sleep(300);
+  main.emitWindow("closed");
+  await waitFor(() => run.result !== null, 2000);
+  assert.ok(run.result, "the run goes on");
+  assert.deepEqual([run.result.summary, run.result.interrupted], ["Interrupted", true]);
+});
+

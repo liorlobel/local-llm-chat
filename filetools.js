@@ -297,6 +297,10 @@ function cleanPath(input) {
 // is a folder that turns out to be inside the app's own data (a hand-edited settings file,
 // or a folder later replaced by a junction): those are refused when they are added, but
 // nothing else would stop list, find and search from opening the files directly in it.
+// opts.allowDirs: folders inside the app's own data that the read tools may open anyway -
+// the attachments folder, where files the user attached are copied (fileaccess-main.js).
+// Only exact matches are allowed: a folder inside one of these is not, so nothing else in
+// the app's data becomes reachable.
 async function prepareContext(opts) {
   const o = opts || {};
   const denyDirs = [];
@@ -304,6 +308,12 @@ async function prepareContext(opts) {
     if (typeof d !== "string" || !path.isAbsolute(d)) continue;
     denyDirs.push(path.resolve(d));
     try { denyDirs.push(await fsp.realpath(d)); } catch (e) { /* not there */ }
+  }
+  const allowDirs = [];
+  for (const d of Array.isArray(o.allowDirs) ? o.allowDirs : []) {
+    if (typeof d !== "string" || !path.isAbsolute(d)) continue;
+    allowDirs.push(path.resolve(d));
+    try { allowDirs.push(await fsp.realpath(d)); } catch (e) { /* not there */ }
   }
   const roots = [];
   for (const p of Array.isArray(o.roots) ? o.roots : []) {
@@ -315,10 +325,19 @@ async function prepareContext(opts) {
       if (!roots.some((r) => r.real === real)) roots.push({ path: path.resolve(p), real });
     } catch (e) { /* missing or unreadable */ }
   }
-  return { roots, denyDirs, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
+  return { roots, denyDirs, allowDirs, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
 }
 
 const rootList = (ctx) => ctx.roots.map((r) => r.path).join("; ");
+
+// The allowed folder (ctx.allowDirs) that holds p, or null. Exact only: p may be the folder
+// itself or a file in it, never a folder inside one of them.
+function allowedBase(p, ctx) {
+  for (const d of ctx.allowDirs || []) {
+    if (p === d || isInside(p, d)) return d;
+  }
+  return null;
+}
 
 const OUTSIDE_MSG = "That path leads outside the allowed folders (through a link or junction), so it is not opened.";
 const APP_DATA_MSG = "That is the chat app's own data folder, which these tools do not open.";
@@ -385,6 +404,8 @@ async function resolveInside(input, ctx) {
   let state = null;
   for (const abs of candidates) {
     checkShape(abs);
+    // An allowed folder inside the app's data (the attachments folder) is walked as a root.
+    if (allowedBase(abs, ctx)) { target = abs; state = "ok"; continue; }
     if (!textBase(abs, ctx)) continue;
     let s;
     try { s = await walkLinks(abs, ctx); } catch (e) { s = e; }
@@ -403,12 +424,45 @@ async function resolveInside(input, ctx) {
     if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) throw new ToolError("Not found: " + p);
     throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ").");
   }
-  const root = await rootOf(real, ctx);
-  if (!root) throw new ToolError(OUTSIDE_MSG);
-  if (ctx.denyDirs.some((d) => isInside(real, d))) throw new ToolError(APP_DATA_MSG);
+  // The allowed folder itself, or a file in it, is readable; a folder inside one of them
+  // (and anything else in the app's data) is not, so the walk is redone below without it.
+  const allowed = allowedBase(real, ctx);
+  let root = allowed ? { real: allowed, path: allowed } : null;
+  if (allowed) {
+    const inner = path.relative(allowed, real);
+    if (inner) {
+      // The walk is only about what is between the allowed folder and the file, never about
+      // the allowed folder itself: its own parents may lead through a link (on this machine
+      // the temp folder's path does), which says nothing about the file. Each step is lstat'd
+      // here, since walkLinks only walks from a chosen folder.
+      const segs = namesOf(real).slice(namesOf(allowed).length);
+      let cur = allowed;
+      for (let i = 0; i < segs.length; i++) {
+        cur = path.join(cur, segs[i]);
+        let st;
+        try { st = await fsp.lstat(cur); } catch (e) { throw new ToolError("Not found: " + p); }
+        if (st.isSymbolicLink()) {
+          // A link may only lead to a target inside the allowed folder.
+          let target;
+          try { target = await fsp.readlink(cur); } catch (e) { throw new ToolError(OUTSIDE_MSG); }
+          target = String(target).replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+          target = path.resolve(path.dirname(cur), target);
+          if (!isInside(target, allowed)) throw new ToolError(OUTSIDE_MSG);
+          cur = target;
+        }
+      }
+      let s;
+      try { s = await fsp.stat(cur); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")."); }
+      if (!s.isFile() && !s.isDirectory()) throw new ToolError("Cannot open " + p + ".");
+    }
+  } else {
+    if (ctx.denyDirs.some((d) => isInside(real, d))) throw new ToolError(APP_DATA_MSG);
+    root = await rootOf(real, ctx);
+    if (!root) throw new ToolError(OUTSIDE_MSG);
+  }
   let stat;
   try { stat = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")."); }
-  const rel = path.relative(root.real, real);
+  const rel = allowed ? path.relative(allowed, real) : path.relative(root.real, real);
   if (rel) {
     const parts = rel.split(path.sep);
     for (let i = 0; i < parts.length; i++) {
