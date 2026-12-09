@@ -120,6 +120,18 @@ function messageEl(msg, isStreaming) {
       err.textContent = "Error: " + msg.error;
       wrap.appendChild(err);
     }
+    // TOKENS: what the server said about this reply (prefill and decoded tokens).
+    if (msg.tokens && (msg.tokens.prompt || msg.tokens.completion)) {
+      const meter = document.createElement("div");
+      meter.className = "token-meter";
+      const p = Number(msg.tokens.prompt) || 0;
+      const c = Number(msg.tokens.completion) || 0;
+      const total = p + c;
+      meter.textContent = p + " prompt + " + c + " generated = " + total.toLocaleString("en-US") + " tokens";
+      meter.title = "Prefill: the prompt the server processed before answering (" + p.toLocaleString("en-US") +
+        " tokens).\nDecoding: what the model wrote (" + c.toLocaleString("en-US") + " tokens).";
+      wrap.appendChild(meter);
+    }
     // FILE-ACCESS: the tools this reply called, with their results.
     if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) {
       wrap.classList.add("has-tools");
@@ -614,6 +626,10 @@ window.api.onDone((d) => {
   if (summaryEvent("done", d)) return;
   if (!generating || d.id !== streamId) return;
   if (window.ContextMeter) window.ContextMeter.replyEnded(currentConv(), d);
+  // TOKENS: the server's counts for this reply (undefined when it did not say).
+  if (d.usage && streamMsg) {
+    streamMsg.tokens = { prompt: Number(d.usage.prompt) || 0, completion: Number(d.usage.completion) || 0 };
+  }
   // FILE-ACCESS: a reply that calls tools does not end the turn, unless the user pressed Stop
   // on it: the reply can end in the main process before Stop gets there, and then its calls
   // come anyway. They are not run; the turn ends as if Stop had cut the reply.

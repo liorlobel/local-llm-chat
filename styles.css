@@ -58,6 +58,8 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .msg.assistant.streaming .md::after { content: "|"; color: var(--accent); animation: blink 1s steps(2) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 .errbox { color: var(--danger); font-size: 13px; margin-top: 8px; border: 1px solid var(--danger); border-radius: 8px; padding: 7px 11px; }
+/* TOKENS: the counts a reply's server reported (prefill and decoded). */
+.token-meter { font-size: 11.5px; color: var(--text-muted); margin-top: 6px; cursor: default; }
 
 /* ---------- markdown ---------- */
 .md p { margin: 0 0 10px; }

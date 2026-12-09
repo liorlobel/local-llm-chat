@@ -177,8 +177,10 @@ async function load(opts = {}) {
     },
     // The server streams text, then ends the reply, with tool calls or without.
     token: (text) => cbs.token({ id: run("streamId"), text }),
-    done: async (toolCalls) => {
-      cbs.done(clone(toolCalls ? { id: run("streamId"), toolCalls } : { id: run("streamId") }));
+    // TOKENS: extra fields on the done (e.g. { usage: { prompt, completion } }), as the
+    // main process sends them.
+    done: async (toolCalls, extra) => {
+      cbs.done(clone(Object.assign({ id: run("streamId") }, toolCalls ? { toolCalls } : {}, extra)));
       await settle();
     },
     cards: () => doc.querySelectorAll(".fa-card"),

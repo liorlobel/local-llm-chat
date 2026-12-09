@@ -72,6 +72,14 @@ for what the tools return), also for the last answer of a long tool turn; the ap
 per model. Servers that speak the OpenAI API are not sent the setting; the context meter uses it
 when they do not say how big their window is.
 
+## Token counts
+
+When the server reports token usage (Ollama's `prompt_eval_count`/`eval_count`, or the OpenAI API's
+usage chunk), a small line appears under each reply: `N prompt + M generated = T tokens`. The
+prefill count is what the server processed before answering, the decoded count is what the model
+wrote. Hover over the line for the two numbers explained. Servers that report nothing show no
+line.
+
 ## Long chats
 
 The line under the message box shows how long the current turn has been running (and, while

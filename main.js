@@ -273,8 +273,9 @@ async function streamChat(payload) {
   // from what they returned).
   let tools = null;
   const toolCalls = [];
-  // CONTEXT: the tokens the server says the request held, handed to the page with chat-done.
-  // OpenAI-style servers report them only when asked (stream_options).
+  // TOKENS: what the server said about this reply's tokens, handed to the page with chat-done.
+  // prompt is the prefill (the prompt processed before the first token), completion what was
+  // decoded. OpenAI-style servers report them only when asked (stream_options).
   let usage = null;
   let askUsage = backend !== "ollama";
   let finishReason = ""; // why the server says the reply ended ("stop", "length", ...)
@@ -363,8 +364,12 @@ async function streamChat(payload) {
         if (tools && obj.message && Array.isArray(obj.message.tool_calls)) {
           fileAccess.addOllamaCalls(toolCalls, obj.message.tool_calls);
         }
-        if (obj.done && positive(obj.prompt_eval_count)) usage = { prompt: positive(obj.prompt_eval_count) };
-        if (obj.done) finishReason = String(obj.done_reason || "stop");
+        if (obj.done) {
+          const p = positive(obj.prompt_eval_count);
+          const c = positive(obj.eval_count);
+          if (p || c) usage = { prompt: p || 0, completion: c || 0 };
+          finishReason = String(obj.done_reason || "stop");
+        }
         return !!obj.done;
       }
 
@@ -380,7 +385,11 @@ async function streamChat(payload) {
         const err = obj.error;
         throw new Error(typeof err === "string" ? err : (err && err.message) || JSON.stringify(err));
       }
-      if (obj.usage && positive(obj.usage.prompt_tokens)) usage = { prompt: positive(obj.usage.prompt_tokens) };
+      // TOKENS: usage arrives in a chunk of its own (or with the last one); prompt_tokens
+      // is the prefill, completion_tokens what was decoded.
+      if (obj.usage && (positive(obj.usage.prompt_tokens) || positive(obj.usage.completion_tokens))) {
+        usage = { prompt: positive(obj.usage.prompt_tokens) || 0, completion: positive(obj.usage.completion_tokens) || 0 };
+      }
       const choice = obj.choices && obj.choices[0];
       if (choice && choice.finish_reason) finishReason = String(choice.finish_reason);
       const piece = choice && choice.delta && choice.delta.content;

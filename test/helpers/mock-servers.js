@@ -92,7 +92,8 @@ function ollamaServer(initialMode = "done") {
         await sleep(mode === "slow" ? 50 : 5);
       }
       if (mode !== "truncated") {
-        res.write(JSON.stringify({ message: { role: "assistant", content: "" }, done: true, done_reason: "stop" }) + "\n");
+        // TOKENS: the counts a real Ollama sends with its done object.
+        res.write(JSON.stringify({ message: { role: "assistant", content: "" }, done: true, done_reason: "stop", prompt_eval_count: 42, eval_count: 7 }) + "\n");
       }
       return res.end();
     }
@@ -160,6 +161,8 @@ function openaiServer(initialMode = "done", unknownPathStatus = 404) {
         await sleep(5);
       }
       res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n");
+      // TOKENS: the usage chunk some servers send before [DONE].
+      res.write("data: " + JSON.stringify({ choices: [], usage: { prompt_tokens: 42, completion_tokens: 7, total_tokens: 49 } }) + "\n\n");
       if (mode !== "nodone") res.write("data: [DONE]\n\n");
       return res.end();
     }

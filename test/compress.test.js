@@ -110,7 +110,7 @@ test("the server's count of the request comes with chat-done", T, async (t) => {
     { choices: [{ delta: { content: "hello" } }] },
     { choices: [], usage: { prompt_tokens: 123, completion_tokens: 4 } },
   ]));
-  assert.deepEqual((await done(openai, "openai")).usage, { prompt: 123 });
+  assert.deepEqual((await done(openai, "openai")).usage, { prompt: 123, completion: 4 });
   assert.deepEqual(openai.bodies[0].stream_options, { include_usage: true });
 
   const ollama = await serve(t, {}, (body, res) => {
@@ -118,7 +118,7 @@ test("the server's count of the request comes with chat-done", T, async (t) => {
     res.write(JSON.stringify({ message: { content: "hello" }, done: false }) + "\n");
     res.end(JSON.stringify({ message: { content: "" }, done: true, prompt_eval_count: 77 }) + "\n");
   });
-  assert.deepEqual((await done(ollama, "ollama")).usage, { prompt: 77 });
+  assert.deepEqual((await done(ollama, "ollama")).usage, { prompt: 77, completion: 0 });
   assert.equal(ollama.bodies[0].stream_options, undefined);
 });
 

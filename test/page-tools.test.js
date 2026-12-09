@@ -618,3 +618,23 @@ test("Settings marks a chosen folder that is missing, and one that did not answe
   ]);
   assert.match(rows[2].querySelector(".fa-root-path").title, /did not answer in time/);
 });
+
+test("TOKENS: the server's counts show under the reply as a meter; without them, nothing", T, async () => {
+  const h = await load();
+  await h.send("how many tokens?");
+  h.token("About forty-two.");
+  await h.done(undefined, { usage: { prompt: 42, completion: 7 } });
+  assert.equal(h.generating(), false);
+
+  const meters = h.doc.querySelectorAll(".token-meter");
+  assert.equal(meters.length, 1, "one meter under the reply");
+  assert.equal(meters[0].textContent, "42 prompt + 7 generated = 49 tokens");
+  assert.match(meters[0].title, /Prefill/);
+  assert.match(meters[0].title, /Decoding/);
+
+  // A reply the server said nothing about has no meter.
+  await h.send("again");
+  h.token("Same.");
+  await h.done();
+  assert.equal(h.doc.querySelectorAll(".token-meter").length, 1, "the new reply adds no meter");
+});

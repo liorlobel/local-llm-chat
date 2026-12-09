@@ -85,7 +85,7 @@ test("no tools are offered while every kind is off, or the page did not ask", as
     const r = await turn(url, "openai", { useTools });
     assert.equal(server.bodies[server.bodies.length - 1].tools, undefined);
     assert.equal(r.text, "Hello, world");
-    assert.deepEqual(r.done, [{ id: r.id }]);
+    assert.deepEqual(r.done, [{ id: r.id, usage: { prompt: 42, completion: 7 } }]);
   }
 });
 
@@ -144,7 +144,7 @@ test("OpenAI-compatible: tool calls streamed in pieces reach the page whole", as
   const r2 = await turn(url, "openai", { messages: history });
   assert.deepEqual(server.bodies[1].messages, history);
   assert.equal(r2.text, "Hello, world");
-  assert.deepEqual(r2.done, [{ id: r2.id }]);
+  assert.deepEqual(r2.done, [{ id: r2.id, usage: { prompt: 42, completion: 7 } }]);
 });
 
 test("Ollama: a tool call arrives whole and gets an id", async (t) => {
@@ -236,7 +236,7 @@ test("Ollama: 'does not support tools' is retried without tools", async (t) => {
   assert.equal(r.text, "Hello, world");
   assert.equal(r.notices.filter((n) => /does not support tool calls/.test(n)).length, 1);
   assert.deepEqual(server.bodies.map((b) => Array.isArray(b.tools)), [true, false]);
-  assert.deepEqual(r.done, [{ id: r.id }]);
+  assert.deepEqual(r.done, [{ id: r.id, usage: { prompt: 42, completion: 7 } }]);
 });
 
 test("any other HTTP error with tools on is an error, not a retry", async (t) => {
@@ -268,6 +268,7 @@ test("a reply stopped while it streams its tool calls hands none to the page", a
   const r = await turn(url, "openai", {
     stopAfter: async () => { await waitFor(() => server.bodies.length > 0); await sleep(200); },
   });
+  // The tools stream ends without a usage chunk, so no usage.
   assert.deepEqual(r.done, [{ id: r.id, incomplete: "stopped" }]); // no toolCalls
   assert.deepEqual(r.errors, []);
 });
@@ -331,7 +332,7 @@ test("a tool list that cannot be built does not leave the turn hanging: it goes 
   t.after(() => process.off("unhandledRejection", onRejection));
 
   const r = await turn(url, "openai", { messages: [{ role: "system", content: "Be brief.\n\n[Tools]\nYou have tools." }, { role: "user", content: "hi" }] });
-  assert.deepEqual(r.done, [{ id: r.id }]);
+  assert.deepEqual(r.done, [{ id: r.id, usage: { prompt: 42, completion: 7 } }]);
   assert.deepEqual(r.errors, []);
   assert.equal(r.text, "Hello, world");
   assert.equal(r.notices.length, 1);
