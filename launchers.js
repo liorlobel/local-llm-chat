@@ -149,6 +149,32 @@ function commandFor(script, args) {
   return { file: script, args };
 }
 
+// How a launcher is started so that it keeps running when this app quits and still writes its logs.
+// A process started "detached" has no console, and PowerShell (7 and 5.1 alike) then ends at once
+// with exit code 0 without running the script and without a word in the logs: the model never
+// loaded and nothing said why. Started the other way (not detached) the launcher would be in the
+// job object that Node puts every child in, and it would end with this app. So a PowerShell
+// launcher is started by cmd's `start /b /wait`: cmd belongs to the job, but what cmd starts
+// does not (the job lets its children break away), so PowerShell gets a console, its output goes
+// to the log files, and it goes on when the app closes. Its exit code does not come back (start
+// /wait reports 0), so a launcher that fails is told by its logs, not by handle.code. The folder it
+// starts in is the script's folder, except on a network share (\\server\share): cmd cannot start
+// there, falls back to C:\Windows and says so in the error log, so such a script uses $PSScriptRoot.
+// The line is built here, not left to Node's quoting, because cmd does not read quotes the way
+// Node writes them. A quote or a % in any part cannot be passed on safely (cmd expands % even
+// inside quotes), so such a launcher is refused with a message that says which.
+function launchCommand(script, args) {
+  const cmd = commandFor(script, args);
+  if (path.extname(script).toLowerCase() !== ".ps1") return { file: cmd.file, args: cmd.args, detached: true, verbatim: false };
+  const parts = [cmd.file].concat(cmd.args);
+  for (const p of parts) {
+    if (/["%\r\n\0]/.test(p)) throw new Error("A launcher path or argument contains a quote, a % or a line break (" + JSON.stringify(p).slice(0, 80) + "), which Windows cannot pass on safely. Remove it from launchers.json.");
+  }
+  // Backslashes before the closing quote are doubled, or PowerShell would read them as an escaped quote.
+  const quoted = parts.map((p) => '"' + p.replace(/(\\+)$/, "$1$1") + '"').join(" ");
+  return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/v:off", "/s", "/c", '"start "" /b /wait ' + quoted + '"'], detached: false, verbatim: true };
+}
+
 // The process id that listens on `port`, from what `netstat -ano` printed: the pid; 0 when it ran
 // and nothing listens there; null when it did not run or did not finish (timeout, blocked,
 // killed), so that "could not tell" is never taken for "nobody there". A listening socket is the
@@ -195,9 +221,10 @@ const defaultSys = {
       return Array.isArray(j.data) ? j.data.map((m) => m && m.id).filter((x) => typeof x === "string") : null;
     } catch (e) { return null; }
   },
-  // Starts the launcher detached, so it goes on if the app closes. Returns { pid, exited, code }.
+  // Starts the launcher so that it goes on if the app closes (see launchCommand). Returns { pid, exited, code } (the code is 0 for a PowerShell launcher, whatever it ended with);
+  // the pid is the one of the process to end (with its children) to end the launcher.
   spawnLauncher({ script, args, cwd, env, outPath, errPath }) {
-    const cmd = commandFor(script, args);
+    const cmd = launchCommand(script, args);
     const handle = { pid: 0, exited: false, code: null };
     let out = -1;
     let err = -1;
@@ -206,7 +233,7 @@ const defaultSys = {
       // first is still closed.
       out = fs.openSync(outPath, "w");
       err = fs.openSync(errPath, "w");
-      const child = spawn(cmd.file, cmd.args, { cwd, env, detached: true, windowsHide: true, stdio: ["ignore", out, err] });
+      const child = spawn(cmd.file, cmd.args, { cwd, env, detached: cmd.detached, windowsHide: true, windowsVerbatimArguments: cmd.verbatim, stdio: ["ignore", out, err] });
       handle.pid = child.pid;
       child.on("exit", (code) => { handle.exited = true; handle.code = code; });
       child.on("error", (e) => { handle.exited = true; handle.error = e.message; });
@@ -416,6 +443,8 @@ function createLaunchers(deps) {
     const l = cfg.launchers.find((x) => x.id === id);
     if (!l) return fail("That model is not in launchers.json.");
     if (!fs.existsSync(l.script)) return fail("The launcher for " + l.name + " was not found: " + l.script);
+    // Found out here, not when it is started: by then the model that is loaded would be gone already.
+    try { launchCommand(l.script, l.args); } catch (e) { return fail(l.name + ": " + e.message); }
     if (isBusy()) return fail("A reply is still being written. Wait for it, or press Stop, then load the model.");
     const st = await status();
     if (st.unknown) return fail(st.error);           // a model may be loaded: not a second one on top of it
@@ -489,4 +518,4 @@ function createLaunchers(deps) {
   return { status, start, stop, openFile, getConfig, configFile, logPaths };
 }
 
-module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, findPwsh, isThere, listenerFrom, defaultSys, loadedLauncher };
+module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, launchCommand, findPwsh, isThere, listenerFrom, defaultSys, loadedLauncher };
