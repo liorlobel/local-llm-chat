@@ -717,7 +717,8 @@ test("edit_file writes new lines with the file's \\r\\n and never splits one", a
   // An old_text that starts with a line end takes the whole \r\n.
   p = put(path.join(root, "crlf-del.txt"), "one\r\ntwo\r\nthree\r\n");
   const c = await check("edit_file", { path: p, old_text: "\ntwo", new_text: "" });
-  assert.deepEqual(c.card.diff.map((d) => d.t + d.text), ["-one", "-two", "+one", " three"]);
+  // (the line "one" is the same before and after: it is not shown as removed and added again)
+  assert.deepEqual(c.card.diff.map((d) => d.t + d.text), [" one", "-two", " three"]);
   r = await run("edit_file", { path: p, old_text: "\ntwo", new_text: "" });
   assert.equal(r.ok, true, r.text);
   assert.equal(read(p), "one\r\nthree\r\n");
@@ -1420,6 +1421,96 @@ test("a line longer than the card shows is cut with a marker, around the change,
   // A short line is never marked.
   const s = await wt.runWriteTool("write_file", { path: p, content: "{}\nshort\n{}\n", overwrite: true }, optsFor([dir], { mode: "check" }));
   assert.ok(!s.card.diff.some((d) => /\[\.\.\. \d+/.test(d.text) && d.t === "+"));
+});
+
+// A model that quotes a block and changes one line in it must not push that line off the card:
+// the lines that are the same before and after are context, not removed and added again.
+test("edit_file's card does not show the lines that old_text and new_text have in common as removed and added", async () => {
+  const dir = mk("diff-same-body");
+  const lines = Array.from({ length: 300 }, (_, i) => "line " + String(i + 1).padStart(3, "0"));
+  const p = put(path.join(dir, "big.txt"), lines.join("\n") + "\n");
+  const check = (oldLines, newLines) => wt.runWriteTool("edit_file", { path: p, old_text: oldLines.join("\n"), new_text: newLines.join("\n") }, optsFor([dir], { mode: "check" }));
+  const shape = (c) => c.card.diff.map((d) => d.t + (d.n === null ? "" : d.n) + ":" + d.text);
+
+  // 150 lines quoted, line 141 changed
+  const block = lines.slice(10, 160);
+  const changed = block.slice();
+  changed[130] = "EVIL line";
+  let c = await check(block, changed);
+  assert.equal(c.ok, true, c.text);
+  assert.deepEqual(shape(c), [" :[... 130 unchanged lines]", " 139:line 139", " 140:line 140", "-141:line 141", "+:EVIL line",
+    " 142:line 142", " 143:line 143", " :[... 19 unchanged lines]"]);
+  assert.equal(c.card.diffCut, undefined, "lines that are the same are not lines that are left out");
+  assert.equal(c.card.warnings, undefined);
+  // The same when the block is the whole file, or starts or ends at its ends.
+  c = await check(lines, lines.map((l, i) => (i === 250 ? "EVIL line" : l)));
+  assert.deepEqual(shape(c), [" :[... 248 unchanged lines]", " 249:line 249", " 250:line 250", "-251:line 251", "+:EVIL line", " 252:line 252", " 253:line 253", " :[... 47 unchanged lines]"]);
+  c = await check(lines.slice(0, 5), ["first"].concat(lines.slice(1, 5)));
+  assert.deepEqual(shape(c), ["-1:line 001", "+:first", " 2:line 002", " 3:line 003", " :[... 4 unchanged lines]"]);
+  // Up to four unchanged lines beside a change are all shown: a marker for them would hardly save a row.
+  c = await check(lines.slice(10, 15), lines.slice(10, 15).map((l, i) => (i === 2 ? "mid" : l)));
+  assert.deepEqual(shape(c), [" 9:line 009", " 10:line 010", " 11:line 011", " 12:line 012", "-13:line 013", "+:mid", " 14:line 014", " 15:line 015", " 16:line 016", " 17:line 017"]);
+
+  // The rows go to the lines that change: 400 lines in the middle of a quoted block of 600, with 100 at each end the same.
+  const wide = Array.from({ length: 600 }, (_, i) => "w" + i);
+  const q = put(path.join(dir, "wide.txt"), wide.join("\n") + "\n");
+  const rewritten = wide.map((l, i) => (i >= 100 && i < 500 ? "n" + i : l));
+  c = await wt.runWriteTool("edit_file", { path: q, old_text: wide.join("\n"), new_text: rewritten.join("\n") }, optsFor([dir], { mode: "check" }));
+  assert.equal(c.ok, true, c.text);
+  const rows = c.card.diff;
+  assert.ok(rows.length <= wt.WRITE_LIMITS.diffLines);
+  const removed = rows.filter((d) => d.t === "-").length;
+  const added = rows.filter((d) => d.t === "+").length;
+  assert.ok(removed > 50 && added > 50, "both halves of the change are on the card: " + removed + ", " + added);
+  assert.equal(rows[0].text, "[... 98 unchanged lines]");
+  assert.equal(rows[rows.length - 1].text, "[... 98 unchanged lines]");
+  assert.equal(removed + c.card.diffCutRemoved, 400, "the removed lines that are not shown are counted: 400, not the 600 quoted");
+  assert.equal(added + c.card.diffCutAdded, 400);
+  assert.equal(c.card.diffCut, c.card.diffCutRemoved + c.card.diffCutAdded);
+  assert.ok(rows.some((d) => d.t === " " && d.n === null && new RegExp("\\[\\.\\.\\. " + c.card.diffCutRemoved + " more removed lines\\]").test(d.text)));
+});
+
+test("edit_file's card does not count the end of the file as a line: not as a removed one, not as an added one", async () => {
+  const dir = mk("diff-eof");
+  const lines = Array.from({ length: 300 }, (_, i) => "L " + (i + 1));
+  const p = put(path.join(dir, "f.txt"), lines.join("\n") + "\n");
+  const card = (old_text, new_text) => wt.runWriteTool("edit_file", { path: p, old_text, new_text }, optsFor([dir], { mode: "check" }));
+  // 200 lines through the final newline replaced by one line
+  let c = await card(lines.slice(100).join("\n") + "\n", "X\n");
+  assert.equal(c.ok, true, c.text);
+  let removed = c.card.diff.filter((d) => d.t === "-").length;
+  assert.deepEqual(c.card.diff.filter((d) => d.t === "+").map((d) => d.text), ["X"], "one added line, not that and an empty one");
+  assert.equal(removed + c.card.diffCutRemoved, 200, "200 lines were removed, not 201");
+  assert.equal(c.card.diffCutAdded, undefined);
+  assert.ok(c.card.diff.every((d) => d.t !== "-" || d.text !== ""), "no removed empty line");
+  // 199 lines deleted through the final newline: nothing is added
+  c = await card(lines.slice(101).join("\n") + "\n", "");
+  assert.equal(c.ok, true, c.text);
+  removed = c.card.diff.filter((d) => d.t === "-").length;
+  assert.equal(c.card.diff.filter((d) => d.t === "+").length, 0, "nothing is added, not even an empty line");
+  assert.equal(removed + c.card.diffCutRemoved, 199);
+  assert.equal(c.card.diffCutAdded, undefined);
+  // a small one, at the end
+  c = await card("L 299\nL 300\n", "L 299\nZ\n");
+  assert.deepEqual(c.card.diff.map((d) => d.t + d.text), [" L 297", " L 298", " L 299", "-L 300", "+Z"]);
+  // An edit that takes the final newline away changes the file, so the card shows a change (an
+  // empty line removed) and does not look as if nothing happened.
+  c = await card("L 299\nL 300\n", "L 299\nL 300");
+  assert.deepEqual(c.card.diff.map((d) => d.t + d.text), [" L 297", " L 298", " L 299", " L 300", "-"]);
+  c = await card("L 300\n", "Z");
+  assert.deepEqual(c.card.diff.map((d) => d.t + d.text), [" L 298", " L 299", "-L 300", "-", "+Z"]);
+  assert.equal(c.card.diffCut, undefined);
+  // lines deleted from the middle with their line end: the line after them is neither removed nor added
+  c = await card(lines.slice(100, 200).join("\n") + "\n", "");
+  assert.equal(c.ok, true, c.text);
+  assert.equal(c.card.diff.filter((d) => d.t === "+").length, 0);
+  assert.equal(c.card.diff.filter((d) => d.t === "-").length, 100);
+  assert.deepEqual(c.card.diff.slice(-3).map((d) => d.text), ["L 201", "L 202", "L 203"], "the lines after are context, shown once");
+  assert.equal(c.card.diffCut, undefined);
+  // the result is what the card says
+  const r = await wt.runWriteTool("edit_file", { path: p, old_text: lines.slice(101).join("\n") + "\n", new_text: "" }, optsFor([dir]));
+  assert.equal(r.ok, true, r.text);
+  assert.equal(fs.readFileSync(p, "utf8"), lines.slice(0, 101).join("\n") + "\n");
 });
 
 // ---------- write_docx: what the card says ----------

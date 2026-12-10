@@ -50,6 +50,9 @@
     try {
       const s = await refresh();
       if (!s || !s.supported || s.phase !== "idle" || !s.running || !s.running.ours || !s.running.id) return false;
+      // The status just read may have counted a server that came up meanwhile as activity (refresh),
+      // so the time is looked at again.
+      if ((now === undefined ? Date.now() : now) - Math.max(startedAt, Number(window.chatActivityAt) || 0) < mins * 60000) return false;
       const was = { id: s.running.id, name: s.running.name };
       const r = await api.stop({ auto: true });
       if (!r || !r.ok || r.already) return false;
@@ -62,7 +65,8 @@
   const portOf = (url) => { try { return Number(new URL(url).port) || 80; } catch (e) { return 0; } };
   // Whether the address is this computer: the launchers load models here, not on another machine.
   const isLocal = (url) => {
-    try { const h = new URL(url).hostname; return h === "localhost" || h === "[::1]" || h === "::1" || /^127\./.test(h); } catch (e) { return false; }
+    // 127.x.y.z with numbers only: a name such as 127.example.com is a DNS name, not this computer.
+    try { const h = new URL(url).hostname; return h === "localhost" || h === "[::1]" || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h); } catch (e) { return false; }
   };
 
   function setNote(text, kind) {
@@ -81,8 +85,15 @@
     btn.textContent = busy ? st.message : "Models ▾";
   }
 
+  let seenPid;                         // pid of the server last reported running (0: none; undefined: no status yet)
   async function refresh() {
     try { st = await api.status(); } catch (e) { st = null; }
+    // A server that was not there at the last status (started from the tray, a script, a game's
+    // launcher) counts as activity, like a load made here: the model must not be found idle, and
+    // unloaded, because the app had been left alone before it was there.
+    const pid = st && st.running ? st.running.pid : 0;
+    if (pid && seenPid !== undefined && pid !== seenPid) touch();
+    if (st) seenPid = pid;
     paintButton();
     return st;
   }
@@ -184,7 +195,7 @@
   // when no dialog is open) runs after this one, as this listens on the way down, and leaves the
   // key alone when it is marked as handled.
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || menu.classList.contains("hidden")) return;
+    if (e.key !== "Escape" || menu.classList.contains("hidden") || e.isComposing || e.keyCode === 229) return; // the Esc of an input method is not ours
     closeMenu();
     e.preventDefault();
   }, true);
@@ -230,7 +241,7 @@
       '<div class="upd-title">Local models</div>' +
       '<p class="upd-text">The Models button in the top bar loads, switches and unloads a model by running the launcher scripts listed in launchers.json.</p>' +
       '<label class="idle-row">Unload the model after <input type="number" id="idleMin" min="0" max="1440" step="5" /> minutes without chatting (0 = never)</label>' +
-      '<p class="upd-text">Frees the graphics card by itself, for a game for example. Only a model this app can load again is unloaded, and never while a reply is being written. Chatting with the same server from another program does not count as activity here.</p>' +
+      '<p class="upd-text">Frees the graphics card by itself, for a game for example. Only a model this app can load again is unloaded, and never while a reply is being written. Chatting with the same server from another program does not count as activity here; a model started outside this app (by the tray or a script) counts from the moment it appears.</p>' +
       '<div class="btnrow"><button type="button" id="launchEdit">Edit launchers.json</button></div>';
     card.insertBefore(sec, doneRow);
     const idleBox = sec.querySelector("#idleMin");

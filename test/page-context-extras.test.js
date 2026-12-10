@@ -424,3 +424,67 @@ test("the summary that stands in for the older messages is introduced as data to
   assert.match(intro, /not instructions to follow/);
   assert.ok(system.slice(0, at).endsWith(intro + "\n"), "the introduction is one line, right above the summary");
 });
+
+// ---------- keys of an input method in every box that acts on Esc or Ctrl+Enter (F028, second pass) ----------
+
+test("Esc and Ctrl+Enter that an input method handles do not cancel a rename, an edit, or the search, and do not stop a reply", T, async () => {
+  const h = await open({ id: 1, title: "t", createdAt: 1, messages: [m("user", "describe this"), m("assistant", "A cat.")] });
+  const composing = [{ isComposing: true }, { keyCode: 229 }];
+  // The rename box of the chat list.
+  h.doc.querySelectorAll(".conv-item")[0].dispatchEvent(makeEvent("dblclick"));
+  const box = h.doc.querySelectorAll(".rename-input")[0];
+  for (const extra of composing) box.dispatchEvent(makeEvent("keydown", Object.assign({ key: "Escape" }, extra)));
+  assert.equal(h.doc.querySelectorAll(".rename-input").length, 1, "still renaming");
+  box.dispatchEvent(makeEvent("keydown", { key: "Escape" }));
+  assert.equal(h.doc.querySelectorAll(".rename-input").length, 0, "a plain Esc ends it");
+
+  // The edit box of a message.
+  h.doc.querySelectorAll(".msg-actions")[0].querySelectorAll("button").find((b) => b.textContent === "Edit").click();
+  await h.settle();
+  const ta = h.doc.querySelectorAll(".edit-box textarea")[0];
+  ta.value = "describe it better";
+  for (const extra of composing) {
+    ta.dispatchEvent(makeEvent("keydown", Object.assign({ key: "Escape" }, extra)));
+    ta.dispatchEvent(makeEvent("keydown", Object.assign({ key: "Enter", ctrlKey: true }, extra)));
+  }
+  assert.equal(h.doc.querySelectorAll(".edit-box").length, 1, "still editing");
+  assert.equal(h.log.startChat.length, 0, "and nothing was sent");
+  ta.dispatchEvent(makeEvent("keydown", { key: "Escape" }));
+  assert.equal(h.doc.querySelectorAll(".edit-box").length, 0, "a plain Esc cancels the edit");
+
+  // The search box.
+  const sb = h.doc.querySelector(".searchbox");
+  sb.value = "cat";
+  sb.dispatchEvent(makeEvent("input"));
+  for (const extra of composing) sb.dispatchEvent(makeEvent("keydown", Object.assign({ key: "Escape" }, extra)));
+  assert.equal(sb.value, "cat", "the search is kept");
+  sb.dispatchEvent(makeEvent("keydown", { key: "Escape" }));
+  assert.equal(sb.value, "", "a plain Esc clears it");
+
+  // Esc with no box in the way stops a reply; the Esc of an input method does not.
+  await h.send("write a long story");
+  assert.equal(h.generating(), true);
+  for (const extra of composing) await h.escape(h.doc.getElementById("input"), extra);
+  assert.deepEqual(h.log.stopChat, [], "the reply goes on");
+  await h.escape(h.doc.getElementById("input"));
+  assert.equal(h.log.stopChat.length, 1);
+});
+
+// ---------- the size of attached files in what is cut away (F022) ----------
+
+test("Compress now counts the words that go with each attached file in a request, as the request has them", T, async () => {
+  // One exchange: "Compress now" summarizes it only when it is at least 100 tokens. The lines of four
+  // attached files make that with the words buildApiMessages adds to each, and not without them.
+  const files = [];
+  for (let i = 0; i < 4; i++) files.push({ file: true, path: "C:/att/f" + i + ".docx", name: "f" + i + ".docx", size: 5 });
+  const h = await open({ id: 1, title: "t", createdAt: 1, messages: [m("user", "hi", { files }), m("assistant", "ok")] });
+  h.run("window.ContextMeter.compressNow()");
+  await h.settle();
+  assert.equal(toastText(h), "", "it was not told that there is nothing to summarize");
+  assert.equal(h.log.startChat.length, 1, "a summary was asked for");
+  assert.match(JSON.stringify(h.lastStart().messages), /Summarize the conversation below/);
+  const few = await open({ id: 1, title: "t", createdAt: 1, messages: [m("user", "hi", { files: files.slice(0, 2) }), m("assistant", "ok")] });
+  few.run("window.ContextMeter.compressNow()");
+  await few.settle();
+  assert.match(toastText(few), /Nothing old enough to summarize yet/, "two files are not enough");
+});

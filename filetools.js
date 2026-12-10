@@ -44,6 +44,7 @@ const LIMITS = {
   walkDepth: 30,
   softMs: 20000,               // find, search and long reads stop here and say so
   folderWaitMs: 2000,          // a chosen folder that has not answered by then is left out of the call
+  lateRememberMs: 30000,       // ...and not waited for again for this long (the look at it is still under way)
   utf8ScanBytes: 256 << 20,    // read_file checks a larger file's encoding as a whole up to this size
   pathChars: 2048,
   argChars: 1000,              // patterns and search text
@@ -253,9 +254,14 @@ function checkShape(abs) {
 
 // Private files and folders: never listed, searched or read, even inside a chosen folder.
 // This is a safety net for the usual places; the folders the user picks are the real limit.
-// Windows keeps some of these without the dot (%APPDATA%\gcloud, \gnupg, \terraform.d).
+// The dot-named folders are private wherever they are. Windows and Linux also keep some of
+// them without the dot, straight in AppData\Roaming, AppData\Local, AppData\LocalLow or .config
+// (%APPDATA%\gcloud, \gnupg, \terraform.d, ~/.config/gcloud): those names are private only
+// there (credentialParent), because elsewhere they are ordinary words: a project folder called
+// gnupg, or a terraform.d in a Terraform project, is read like any other.
 const PRIVATE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude",
-  ".password-store", "gcloud", ".terraform.d", "gnupg", "terraform.d"]);
+  ".password-store", ".terraform.d"]);
+const PRIVATE_PLAIN_DIRS = new Set(["gcloud", "gnupg", "terraform.d"]);
 const PRIVATE_FILES = new Set([".env", ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials",
   ".pgpass", ".vault-token", "credentials", "credentials.json", "secrets.json", "wallet.dat",
   "login data", "login data for account", "cookies", "web data", "key3.db", "key4.db", "logins.json",
@@ -267,10 +273,21 @@ const PRIVATE_PATTERNS = [
 ];
 const PRIVATE_MSG = "That is a private file or folder (keys, passwords or credentials), which these tools do not open.";
 
-// isDir: true for a folder, false for a file, undefined when it could be either.
-function isPrivateName(name, isDir) {
+// Whether the folder with these names (lower case, from the drive down) is one that keeps
+// credentials in plain-named folders: .config, or AppData\Roaming, \Local or \LocalLow.
+function credentialParent(names) {
+  const last = names[names.length - 1];
+  return last === ".config" || (names.length > 1 && names[names.length - 2] === "appdata" && /^(roaming|local|locallow)$/.test(last || ""));
+}
+
+// isDir: true for a folder, false for a file, undefined when it could be either. above: the
+// path of the folder that holds the name, when it is known; the plain-named credential folders
+// (gcloud, gnupg, terraform.d) are private only straight inside .config or AppData\Roaming, \Local,
+// \LocalLow, so without it they are ordinary names.
+function isPrivateName(name, isDir, above) {
   const n = String(name).toLowerCase();
   if (isDir !== false && PRIVATE_DIRS.has(n)) return true;
+  if (isDir !== false && above && PRIVATE_PLAIN_DIRS.has(n) && credentialParent(namesOf(String(above)).map((x) => x.toLowerCase()))) return true;
   if (isDir !== true && (PRIVATE_FILES.has(n) || PRIVATE_PATTERNS.some((re) => re.test(n)))) return true;
   return false;
 }
@@ -278,49 +295,107 @@ function isPrivateName(name, isDir) {
 // Files that make something run later, which a write tool should treat apart from text:
 // codeBearing(path) is null for an ordinary file, else { kind, reason }.
 //  - "autorun": configuration that runs by itself and is not part of what a review sees: a
-//    Git hook or Git's own config (core.fsmonitor, aliases and sshCommand run commands), the
-//    user's .gitconfig, VS Code's tasks.json, shell and PowerShell profiles, autorun.inf and
-//    anything in a Startup folder;
+//    Git hook (also in the folders hooks are kept in: .husky, .githooks) or Git's own config
+//    (core.fsmonitor, aliases and sshCommand run commands), a .git file that points git at
+//    another folder, the user's .gitconfig, VS Code's tasks.json, settings.json and launch.json
+//    and a dev container's devcontainer.json (workspace settings can name programs to run),
+//    shell and PowerShell profiles, autorun.inf and anything in a Startup folder;
 //  - "script": a file that runs when it is opened or called by name (.bat, .cmd, .ps1, .vbs,
 //    .hta, .reg, .sh, ...). Source files of programming languages (.js, .py, package.json) are
 //    deliberately not here: writing code is what a write grant is for.
 // Policy is the caller's (writetools.js, fileaccess.js); this only says what a name is.
-const SCRIPT_EXTS = new Set(["bat", "cmd", "com", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "wsf", "wsh", "hta",
-  "reg", "scr", "pif", "lnk", "url", "msc", "cpl", "sh", "bash", "zsh", "fish", "csh", "command", "desktop"]);
-const SHELL_PROFILES = new Set([".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zprofile",
+// SCRIPT_EXTS (exported) is the list of extensions; the page keeps a copy (fileaccess.js).
+const SCRIPT_EXTS = ["bat", "cmd", "com", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "jse", "wsf", "wsh", "hta",
+  "reg", "scr", "pif", "lnk", "url", "msc", "cpl", "sh", "bash", "zsh", "fish", "csh", "command", "desktop"];
+const SCRIPT_EXT_SET = new Set(SCRIPT_EXTS);
+const SHELL_PROFILES = new Set([".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zprofile",
   ".zshenv", ".zlogin", ".cshrc", ".tcshrc", ".kshrc", "profile.ps1", "autorun.inf", ".gitconfig"]);
+const gitHook = () => ({ kind: "autorun", reason: "a Git hook, which runs whenever git does" });
+const gitConfig = () => ({ kind: "autorun", reason: "Git's own configuration, which can run commands whenever git does" });
 
 function codeBearing(p) {
   const parts = String(p).replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean);
   const base = parts[parts.length - 1] || "";
   const dirs = parts.slice(0, -1);
+  // A file called .git is a link that points git at another folder (a worktree, a submodule,
+  // --separate-git-dir): the hooks and configuration there run whenever git does in this one.
+  if (base === ".git") return { kind: "autorun", reason: "a Git link file, which points git at another folder whose hooks and configuration run whenever git does" };
+  // The folders a repository's hooks are kept in outside .git (core.hooksPath, Husky).
+  if (dirs.includes(".husky") || dirs.includes(".githooks")) return gitHook();
   // Git's own folder: .git, or a bare repository (name.git). Below the first one are the hooks
   // and the configuration of the repository itself and, in .git/modules/<name> (the name may
   // hold slashes) and .git/worktrees/<name>, those of its submodules and worktrees.
   const git = dirs.findIndex((d) => d.endsWith(".git"));
   if (git >= 0) {
     const below = dirs.slice(git + 1);
-    if (below.includes("hooks")) return { kind: "autorun", reason: "a Git hook, which runs whenever git does" };
+    if (below.includes("hooks")) return gitHook();
     // refs, objects and logs hold names the user chose (a branch called config)
-    if ((base === "config" || base === "config.worktree") && !below.some((d) => d === "refs" || d === "objects" || d === "logs")) {
-      return { kind: "autorun", reason: "Git's own configuration, which can run commands whenever git does" };
-    }
+    if ((base === "config" || base === "config.worktree") && !below.some((d) => d === "refs" || d === "objects" || d === "logs")) return gitConfig();
   }
   // The user's Git configuration and hooks in the XDG place (~/.config/git), besides ~/.gitconfig.
   const xdg = dirs.lastIndexOf("git");
   if (xdg > 0 && dirs[xdg - 1] === ".config") {
     if (xdg === dirs.length - 1 && base === "config") return { kind: "autorun", reason: "the Git configuration of the user, which can run commands whenever git does" };
-    if (dirs.slice(xdg + 1).includes("hooks")) return { kind: "autorun", reason: "a Git hook, which runs whenever git does" };
+    if (dirs.slice(xdg + 1).includes("hooks")) return gitHook();
   }
   if (base === ".gitconfig") return { kind: "autorun", reason: "the Git configuration of the user, which can run commands whenever git does" };
-  if (dirs[dirs.length - 1] === ".vscode" && base === "tasks.json") return { kind: "autorun", reason: "a VS Code task file, which can run commands when the folder is opened" };
+  const folder = dirs[dirs.length - 1];
+  if (folder === ".vscode" && base === "tasks.json") return { kind: "autorun", reason: "a VS Code task file, which can run commands when the folder is opened" };
+  // The workspace's settings and launch configurations name programs VS Code runs (a terminal
+  // shell, a linter, a debugger), and a dev container's file has commands it runs on creation.
+  if (folder === ".vscode" && (base === "settings.json" || base === "launch.json")) {
+    return { kind: "autorun", reason: "a VS Code workspace file, whose settings can name programs that run when the folder is opened or debugged" };
+  }
+  // (.devcontainer/devcontainer.json, .devcontainer/<name>/devcontainer.json, .devcontainer.json)
+  if ((base === "devcontainer.json" && (folder === ".devcontainer" || dirs[dirs.length - 2] === ".devcontainer")) || base === ".devcontainer.json") {
+    return { kind: "autorun", reason: "a dev container file, which can run commands when the folder is opened in a container" };
+  }
   if (SHELL_PROFILES.has(base) || /_profile\.ps1$/.test(base) || (dirs[dirs.length - 1] === "fish" && base === "config.fish")) {
     return { kind: "autorun", reason: "a shell or PowerShell profile, which runs every time a shell starts" };
   }
   const startup = dirs.lastIndexOf("startup");
   if (startup > 0 && dirs[startup - 1] === "programs") return { kind: "autorun", reason: "a file in a Startup folder, which runs when the user signs in" };
-  const dot = base.lastIndexOf(".");
-  if (dot > 0 && SCRIPT_EXTS.has(base.slice(dot + 1))) return { kind: "script", reason: "a script, which runs when it is opened or called by name" };
+  // Windows drops the dots and spaces at the end of a name and reads run.bat:x or run.bat::$DATA as
+  // run.bat, so the name is looked at as it is and without those (cut with a loop: a regular
+  // expression over a long run of spaces is slow). The page does the same (fileaccess.js).
+  const bare = base.split(":")[0];
+  let end = bare.length;
+  while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
+  for (const name of [base, bare.slice(0, end)]) {
+    const dot = name.lastIndexOf(".");
+    if (dot > 0 && SCRIPT_EXT_SET.has(name.slice(dot + 1))) return { kind: "script", reason: "a script, which runs when it is opened or called by name" };
+  }
+  return null;
+}
+
+// What codeBearing cannot know from a name: a Git folder with another name. A "gitdir:" link
+// file (a worktree, a submodule, --separate-git-dir) or a copied repository gives one, and its
+// hooks and configuration run whenever git does in the folder that points at it. A folder is
+// one when it holds HEAD and objects/. Asked only of a path that is below a hooks folder or is
+// a file called config or config.worktree, for the few folders above it, one stat each. Each
+// of paths is judged (the name as typed, and where it really is); the first inside such a
+// folder gives the answer, else null.
+const GIT_DIR_CLIMB = 12;
+async function gitDirCode(...paths) {
+  for (const p of paths) {
+    const abs = path.resolve(String(p));
+    const hook = namesOf(path.dirname(abs)).some((n) => n.toLowerCase() === "hooks");
+    const conf = /^config(\.worktree)?$/i.test(path.basename(abs));
+    if (!hook && !conf) continue;
+    const below = []; // the names between the folder looked at and the file
+    for (let dir = path.dirname(abs), up = 0; up < GIT_DIR_CLIMB; up++) {
+      const isGit = await Promise.all([fsp.stat(path.join(dir, "HEAD")), fsp.stat(path.join(dir, "objects"))])
+        .then(([head, objects]) => head.isFile() && objects.isDirectory(), () => false);
+      if (isGit) {
+        if (hook && below.includes("hooks")) return gitHook();
+        if (conf && !below.some((d) => d === "refs" || d === "objects" || d === "logs")) return gitConfig();
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      below.unshift(path.basename(dir).toLowerCase());
+      dir = parent;
+    }
+  }
   return null;
 }
 
@@ -332,13 +407,14 @@ function codeBearing(p) {
 // (gcloud, gnupg, terraform.d). Those plain names are also private as an ancestor where they
 // are what Windows and Linux keep the credentials in, straight below AppData\Roaming,
 // AppData\Local, AppData\LocalLow or .config (AppData\Roaming\gcloud\legacy_credentials);
-// elsewhere they are ordinary words, such as a project called gnupg in C:\src\gnupg\doc.
+// elsewhere they are ordinary words, such as a project called gnupg in C:\src\gnupg\doc. Below
+// a chosen folder the plain names are private in the same places only (isPrivateName's above).
 function privateRootName(real) {
-  const names = namesOf(real).map((n) => n.toLowerCase());
+  const all = namesOf(real);
+  const names = all.map((n) => n.toLowerCase());
   for (let i = 0; i < names.length; i++) {
-    if (!isPrivateName(names[i], true)) continue;
-    const home = i > 0 && (names[i - 1] === ".config" || (i > 1 && names[i - 2] === "appdata" && /^(roaming|local|locallow)$/.test(names[i - 1])));
-    if (names[i].startsWith(".") || i === names.length - 1 || home) return namesOf(real)[i];
+    if (PRIVATE_DIRS.has(names[i])) return all[i];
+    if (PRIVATE_PLAIN_DIRS.has(names[i]) && (i === names.length - 1 || credentialParent(names.slice(0, i)))) return all[i];
   }
   return null;
 }
@@ -376,9 +452,38 @@ function within(promise, ms) {
   });
 }
 
-async function realPaths(list, wait) {
+// A look at a folder (realpath, stat) cannot be cancelled: one that stalls (an offline drive or
+// share) keeps a thread of the process's pool (four by default, shared by the file system, DNS,
+// zlib and crypto) until the system gives up. A new look at the same folder for each call would
+// take another thread each time and, after a few calls, all of them. So the look at a path is
+// made once and shared by every call that asks while it is under way, and a look that was late
+// is not waited for again for lateRememberMs: the call passes the folder over at once and says
+// so as before. Kept per thread, which is the whole process for a caller that stays (the tests,
+// the main process); a tool's worker thread lives for one call, so the app's main process
+// also tells it which chosen folders to pass over (opts.lateFolders, fileaccess-main.js).
+const looks = new Map(); // "kind|path" -> { promise, lateAt }
+const lookKey = (p) => sameCase(path.resolve(p));
+
+function look(kind, p, make, wait, rememberMs) {
+  const key = kind + "|" + lookKey(p);
+  let entry = looks.get(key);
+  if (!entry) {
+    entry = { promise: make(), lateAt: 0 };
+    looks.set(key, entry);
+    const forget = () => { if (looks.get(key) === entry) looks.delete(key); };
+    entry.promise.then(forget, forget);
+  }
+  const e = entry;
+  if (e.lateAt && Date.now() - e.lateAt < rememberMs) return Promise.resolve({ late: true });
+  return within(e.promise, wait).then((r) => {
+    if (r.late) e.lateAt = Date.now();
+    return r;
+  });
+}
+
+async function realPaths(list, wait, rememberMs) {
   const dirs = absStrings(list);
-  const found = await Promise.all(dirs.map((d) => within(fsp.realpath(d), wait)));
+  const found = await Promise.all(dirs.map((d) => look("real", d, () => fsp.realpath(d), wait, rememberMs)));
   const out = [];
   dirs.forEach((d, i) => {
     out.push(path.resolve(d));
@@ -400,17 +505,22 @@ async function realPaths(list, wait) {
 // opts.folderWaitMs (an offline drive or network share can take half a minute) is left out of
 // this call instead of holding up every call. Folders left out for a reason the model and the
 // user can use (no answer in time, unreadable, a private folder) are listed in ctx.skipped as
-// { path, why }, and the tools say so (skippedNote). A look at a folder cannot be cancelled,
-// so a stalled one keeps a thread of the pool until the system gives up.
+// { path, why }, and the tools say so (skippedNote). A look at a folder cannot be cancelled, so
+// a stalled one keeps a thread of the pool until the system gives up: see look, which shares
+// one look among the calls and remembers (opts.lateRememberMs, 30 s) that it was late.
+// opts.lateFolders: chosen folders the caller already knows do not answer; they are passed
+// over without a look.
 async function prepareContext(opts) {
   const o = opts || {};
   const wait = o.folderWaitMs > 0 ? o.folderWaitMs : LIMITS.folderWaitMs;
-  const [denyDirs, allowDirs] = await Promise.all([realPaths(o.denyDirs, wait), realPaths(o.allowDirs, wait)]);
+  const remember = o.lateRememberMs >= 0 ? o.lateRememberMs : LIMITS.lateRememberMs;
+  const [denyDirs, allowDirs] = await Promise.all([realPaths(o.denyDirs, wait, remember), realPaths(o.allowDirs, wait, remember)]);
   const given = absStrings(o.roots);
-  const found = await Promise.all(given.map((p) => within((async () => {
+  const known = new Set(absStrings(o.lateFolders).map(lookKey));
+  const found = await Promise.all(given.map((p) => (known.has(lookKey(p)) ? Promise.resolve({ late: true }) : look("root", p, async () => {
     const real = await fsp.realpath(p);
     return (await fsp.stat(real)).isDirectory() ? real : null;
-  })(), wait)));
+  }, wait, remember))));
   const roots = [];
   const skipped = [];
   given.forEach((p, i) => {
@@ -437,7 +547,8 @@ async function prepareContext(opts) {
   // outer folder through that private name, which the outer folder refuses: so it is not used
   // either, and the answer does not depend on which of the two comes first.
   const kept = roots.filter((r) => {
-    const outer = roots.find((x) => x !== r && isInsideReal(r.real, x.real) && path.relative(x.real, r.real).split(path.sep).some((n) => isPrivateName(n, true)));
+    const outer = roots.find((x) => x !== r && isInsideReal(r.real, x.real) &&
+      path.relative(x.real, r.real).split(path.sep).some((n, i, all) => isPrivateName(n, true, path.join(x.real, ...all.slice(0, i)))));
     if (outer) skipped.push({ path: r.path, why: "is inside a private folder of " + outer.path + ", so it is not used" });
     return !outer;
   });
@@ -588,13 +699,14 @@ async function resolveInside(input, ctx) {
   // one in the list: a private folder between two chosen folders is private whichever comes first.
   let top = root;
   if (!allowed) for (const r of ctx.roots) if (r.real.length < top.real.length && isInsideReal(real, r.real)) top = r;
-  const rel = allowed ? path.relative(allowed, real) : path.relative(top.real, real);
+  const from = allowed || top.real;
+  const rel = path.relative(from, real);
   if (rel) {
     const parts = rel.split(path.sep);
     for (let i = 0; i < parts.length; i++) {
       // The last name is checked as what it is: a virtual environment called .env is a
       // folder, which list_directory shows and find and search walk into.
-      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory())) throw new ToolError(PRIVATE_MSG);
+      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory(), path.join(from, ...parts.slice(0, i)))) throw new ToolError(PRIVATE_MSG);
     }
   }
   return { real, root, stat };
@@ -863,7 +975,7 @@ async function walk(base, ctx, visit) {
       if (e.isSymbolicLink()) continue;
       const isDir = e.isDirectory();
       if (!isDir && !e.isFile()) continue;
-      if (isPrivateName(e.name, isDir)) continue;
+      if (isPrivateName(e.name, isDir, dir)) continue;
       const full = path.join(dir, e.name);
       if (isDir && ctx.denyDirs.some((d) => isInside(full, d))) continue;
       const rel = path.relative(base.real, full).split(path.sep).join("/");
@@ -927,7 +1039,7 @@ async function listDirectory(args, ctx) {
     const isLink = e.isSymbolicLink();
     const isDir = !isLink && e.isDirectory();
     const full = path.join(target.real, e.name);
-    if (isPrivateName(e.name, isLink ? undefined : isDir) ||
+    if (isPrivateName(e.name, isLink ? undefined : isDir, target.real) ||
         (isDir && ctx.denyDirs.some((d) => isInside(full, d)))) {
       hidden++;
       continue;
@@ -1520,7 +1632,7 @@ function failure(e) {
 module.exports = {
   TOOL_DEFS, TOOL_NAMES, LIMITS, ToolError,
   runTool, checkTool, prepareContext, skippedNote, resolveInside, isInside, isInsideReal, insideRoot, rootOf, isPrivateName,
-  privateRootName, codeBearing, SCRIPT_EXTS, isOnlineOnly, firstSorted,
+  privateRootName, codeBearing, gitDirCode, SCRIPT_EXTS, isOnlineOnly, firstSorted,
   globToRegExp, includeGlob, decodeWhole, splitLines, kindOf, kindMessage, bomOf, looksBinary, makeDecoder,
   // shared with writetools.js
   fn, str, arg, textArg, intArg, boolArg, cleanPath, checkShape, textBase, walkLinks, namesOf, rootList, codeOf,

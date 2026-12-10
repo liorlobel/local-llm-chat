@@ -41,6 +41,13 @@
   // A backslash and the ASCII punctuation it escapes, in already-escaped text (so & < > " appear
   // as entities).
   const ESCAPED = /\\(&(?:amp|lt|gt|quot);|[!#$%'()*+,\-./:;=?@\[\\\]^_`{|}~])/g;
+  // A Windows path in prose: C:\Users\me\.ssh, ~\docs, %APPDATA%\x, \\server\share. Its backslashes are
+  // not escapes (\. \_ \$ would lose them), so it is held as typed. The path runs to the next white
+  // space, or to a | * ? (so "**C:\x**" is still bold) or a code-span placeholder (\x00). A space goes
+  // on with it only when the next word has a backslash after its first character (C:\Program Files\App\),
+  // so "C:\x \$5" still reads "$5" and a path whose next word has no backslash (C:\Program Files (x86)\App)
+  // is held up to that space only. "~\" counts only before a name, so "~\$5" still reads as "about $5".
+  const WIN_PATH = /(?<![\w\\])(?:(?:[A-Za-z]:|%[A-Za-z_][A-Za-z0-9_]*%)\\|~\\(?=[\w.])|\\\\[\w.$-]+\\)[^\s|*?\x00]*(?: [^\s\\|*?\x00]+\\[^\s|*?\x00]*)*/g;
 
   // Delimiters must hug the text ("2 * 3 * 4" is not emphasis), and a single * does
   // not open or close inside a word ("a*b*c" is not emphasis either). The length cap
@@ -88,7 +95,7 @@
 
     // A backslash before ASCII punctuation is dropped and the character is kept as text (CommonMark),
     // held so that emphasis does not read it as a marker. Code and formulas are already held.
-    const unescape = (t) => t.replace(ESCAPED, (match, ch) => hold(ch));
+    const unescape = (t) => t.replace(WIN_PATH, (path) => hold(path)).replace(ESCAPED, (match, ch) => hold(ch));
 
     // Then links, so that emphasis markers inside a URL are left alone. The text is
     // already escaped here; a URL that contained a quote or angle bracket is not a link.
@@ -115,9 +122,15 @@
   const QUOTE = /^ {0,3}>[ \t]?(.*)$/;
   const LIST_ITEM = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(.*)$/;
   const TABLE_DELIMITER_CELL = /^:?-+:?$/;
+  const BLOCK_HTML = /^<(?:div|ul|ol|blockquote|h[1-6]|hr)[ >]/; // what blocks() emits that is not a line of text
 
   const isBlank = (line) => !line.trim();
   const isOrdered = (marker) => marker.length > 1;
+  // The match of a line that opens a fenced code block (a backtick fence has no backtick in its info string).
+  const fenceAt = (line) => {
+    const m = FENCE_OPEN.exec(line);
+    return m && !(m[2][0] === "`" && m[3].indexOf("`") >= 0) ? m : null;
+  };
 
   // Width of the leading whitespace in columns (a tab advances to the next multiple of 4).
   function indentOf(line) {
@@ -303,10 +316,13 @@
     const out = [];
     const nest = depth < MAX_DEPTH;
     let para = [];
+    // Without a <p> around it, a piece of text after another one (the typed lines of a formula that is
+    // not understood, below) needs the line break that the paragraph would have been.
+    const lineBreak = () => (out.length && !BLOCK_HTML.test(out[out.length - 1]) ? "<br>" : "");
     const flush = () => {
       if (!para.length) return;
       const html = para.map(inline).join("<br>");
-      out.push(tight ? html : "<p>" + html + "</p>");
+      out.push(tight ? lineBreak() + html : "<p>" + html + "</p>");
       para = [];
     };
 
@@ -319,8 +335,8 @@
 
       // ``` or ~~~ fenced code. An unclosed fence runs to the end, which is what a
       // reply looks like while it is still streaming.
-      m = line.match(FENCE_OPEN);
-      if (m && !(m[2][0] === "`" && m[3].indexOf("`") >= 0)) {
+      m = fenceAt(line);
+      if (m) {
         flush();
         const fenceIndent = indentOf(m[1]);
         const code = [];
@@ -359,14 +375,27 @@
         }
         const html = body !== null ? T.texToMathML(body, true) : null;
         if (html) { flush(); out.push('<div class="math-block">' + html + "</div>"); i = end + 1; continue; }
-        // A closed formula over several lines that is not understood stays as typed. Through inline() it
-        // would lose the backslash of \\ \{ and \[. (On one line inline() holds it as typed, and it also
-        // copes with two formulas on a line that starts with one.)
-        if (body !== null && end > i && first.indexOf(closer) < 0) {
+        // A formula over several lines that is not understood stays as typed. Through inline() it would
+        // lose the backslash of \\ \{ and \[. (On one line inline() holds it as typed, and it also copes
+        // with two formulas on a line that starts with one.) That holds when it is closed, when its
+        // closing line has text after it, and when it is never closed (a reply still streaming, or cut
+        // off): the lines of its paragraph, up to the closing one. A code fence ends the run, so that
+        // a stray "$$" does not turn the code block under it into text.
+        let typedEnd = -1;
+        if (body !== null && end > i && first.indexOf(closer) < 0) typedEnd = end;
+        else if (body === null && first.indexOf(closer) < 0) {
+          let last = i;
+          while (last + 1 < lines.length && last < i + 60 && !isBlank(lines[last + 1]) && !fenceAt(lines[last + 1])) last++;
+          let k = i + 1;
+          while (k <= last && lines[k].indexOf(closer) < 0) k++;
+          if (k <= last) typedEnd = k;
+          else if (first.trim() === "") typedEnd = last; // "$$" or "\[" alone: nothing else it could be
+        }
+        if (typedEnd >= 0) {
           flush();
-          const typed = lines.slice(i, end + 1).map(escapeHtml).join("<br>");
-          out.push(tight ? typed : "<p>" + typed + "</p>");
-          i = end + 1;
+          const typed = lines.slice(i, typedEnd + 1).map(escapeHtml).join("<br>");
+          out.push(tight ? lineBreak() + typed : "<p>" + typed + "</p>");
+          i = typedEnd + 1;
           continue;
         }
       }

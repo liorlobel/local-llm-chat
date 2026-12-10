@@ -805,7 +805,12 @@ test("the reader: paragraphs with no bullet never raise the note about skipped l
   assert.ok(c.notes.some((m) => /One slide has bullets that skip a level/.test(m)), c.notes.join("|"));
 });
 
-test("the reader: a slide that cannot be read is read once, however many times the presentation lists it", T, () => {
+// What a damaged slide costs, seen from outside: inflations, however many times the presentation lists
+// it. Two guards each give this alone (zip.js: a part that failed fails again without inflating again;
+// readDeck: a slide that could not be read is not read again), so this test fails only when both are
+// gone. They are pinned one at a time by "a part that failed to inflate fails again..." in zip.test.js
+// and by the test after this one.
+test("the reader: a slide whose data is damaged is inflated once, however many times the presentation lists it", T, () => {
   const zlib = require("zlib");
   const inflations = (listings) => {
     const parts = deck([{ xml: sld("").replace("</p:spTree>", " ".repeat(1 << 20) + "</p:spTree>") }]);
@@ -833,34 +838,40 @@ test("the reader: a slide that cannot be read is read once, however many times t
   assert.equal(inflations(40), inflations(1), "forty listings cost what one does");
 });
 
-// (the test above counts inflations, which zip.js now saves on its own for a damaged part, so it
-// no longer shows whether readDeck asks again. This one counts the asking: how many times the
-// reader goes to the ZIP for the slide part, which it does in readSlide, the first step of a read.)
-test("the reader: a slide that cannot be read is asked for once, however many times the presentation lists it", T, () => {
+// Reads `buf` with a copy of the reader whose ZIP counts how many times a part whose name matches `re`
+// is asked for (zip.get). With `fail`, asking for it throws a ZipError every time, which is what a
+// damaged part looks like with zip.js's own memory of a failure taken out of the way. pptx.js takes
+// readZip from zip.js when it is loaded, so the copy is loaded while readZip is replaced.
+function readCountingAsks(buf, re, fail) {
   const zipMod = require("../zip");
   const pptxPath = require.resolve("../pptx");
+  const realReadZip = zipMod.readZip;
+  const original = require.cache[pptxPath];
+  let asks = 0;
+  zipMod.readZip = (...a) => {
+    const zip = realReadZip(...a);
+    const get = zip.get;
+    zip.get = (name) => {
+      if (re.test(name)) { asks++; if (fail) throw new zipMod.ZipError("The part is damaged."); }
+      return get(name);
+    };
+    return zip;
+  };
+  delete require.cache[pptxPath];
+  try { return { result: require("../pptx").readPptx(buf), asks }; } finally { zipMod.readZip = realReadZip; require.cache[pptxPath] = original; }
+}
+
+// (the test above counts inflations, which zip.js saves on its own for a damaged part, so it does
+// not show whether readDeck asks again. This one counts the asking: how many times the reader goes
+// to the ZIP for the slide part, which it does in readSlide, the first step of a read. It fails when
+// readDeck forgets a slide it could not read.)
+test("the reader: a slide that cannot be read is asked for once, however many times the presentation lists it", T, () => {
   const asks = (listings) => {
     const parts = deck([{ xml: sld("") }]);
     parts["ppt/presentation.xml"] = XML + "<p:presentation xmlns:a=\"" + NS_A + "\" xmlns:r=\"" + NS_R + "\" xmlns:p=\"" + NS_P + "\"><p:sldIdLst>" +
       lines(listings, (i) => "<p:sldId id=\"" + (256 + i) + "\" r:id=\"rId" + (i + 1) + "\"/>").join("") + "</p:sldIdLst></p:presentation>";
     parts["ppt/_rels/presentation.xml.rels"] = relsXml(lines(listings, (i) => ["rId" + (i + 1), "slide", "slides/slide1.xml"]));
-    const z = zipOf(parts);
-    // a copy of the reader that sees its ZIP through a part that is damaged each time it is asked for
-    const realReadZip = zipMod.readZip;
-    const original = require.cache[pptxPath];
-    let n = 0;
-    zipMod.readZip = (...a) => {
-      const zip = realReadZip(...a);
-      const get = zip.get;
-      zip.get = (name) => {
-        if (/slides\/slide1\.xml$/.test(name)) { n++; throw new zipMod.ZipError("The slide is damaged."); }
-        return get(name);
-      };
-      return zip;
-    };
-    delete require.cache[pptxPath];
-    let r;
-    try { r = require("../pptx").readPptx(z); } finally { zipMod.readZip = realReadZip; require.cache[pptxPath] = original; }
+    const { result: r, asks: n } = readCountingAsks(zipOf(parts), /slides\/slide1\.xml$/, true);
     assert.equal(r.slides.length, 0);
     assert.equal(r.slideCount, listings);
     assert.match(r.notes.join(" "), /could not be read/);
@@ -911,7 +922,7 @@ test("the reader: a chart or a diagram that many frames point at is parsed once"
   assert.equal(empty.text.split("\n").filter((l) => l === "- Model A").length, 40);
 });
 
-test("the reader: one notes part for several slides is read for each of them", T, () => {
+test("the reader: one notes part for several slides gives its notes to each of them", T, () => {
   const notesXml = XML + "<p:notes xmlns:a=\"" + NS_A + "\" xmlns:p=\"" + NS_P + "\"><p:cSld><p:spTree>" + sp("type=\"body\" idx=\"1\"", para("shared note"), 3) + "</p:spTree></p:cSld></p:notes>";
   const parts = deck([
     { xml: sld(sp("", para("one"), 2)), rels: [["rId1", "notesSlide", "../notesSlides/notesSlide1.xml"]] },
@@ -922,6 +933,25 @@ test("the reader: one notes part for several slides is read for each of them", T
   // a notes part that is not there leaves the slides, without notes
   const missing = deck([{ xml: sld(sp("", para("one"), 2)), rels: [["rId1", "notesSlide", "../notesSlides/none.xml"]] }]);
   assert.equal(readParts(missing).text, "## Slide 1:\none");
+});
+
+// The text above would be the same if each slide read the notes part for itself: this counts the reads.
+test("the reader: one notes part for several slides is asked for once, and so is one that cannot be read", T, () => {
+  const notesXml = XML + "<p:notes xmlns:a=\"" + NS_A + "\" xmlns:p=\"" + NS_P + "\"><p:cSld><p:spTree>" + sp("type=\"body\" idx=\"1\"", para("shared note"), 3) + "</p:spTree></p:cSld></p:notes>";
+  const forty = (fail) => {
+    const parts = deck(lines(40, (i) => ({ xml: sld(sp("", para("slide " + (i + 1)), 2)), rels: [["rId1", "notesSlide", "../notesSlides/notesSlide1.xml"]] })));
+    parts["ppt/notesSlides/notesSlide1.xml"] = notesXml;
+    return readCountingAsks(zipOf(parts), /notesSlides\/notesSlide1\.xml$/, fail);
+  };
+  const ok = forty(false);
+  assert.equal(ok.result.slides.length, 40);
+  assert.equal(ok.result.text.split("\n").filter((l) => l === "Notes: shared note").length, 40, "each slide still has the notes");
+  assert.equal(ok.asks, 1, "forty slides, one read of the notes part");
+  // a notes part that cannot be read costs one try as well, and the slides are read without notes
+  const bad = forty(true);
+  assert.equal(bad.result.slides.length, 40);
+  assert.ok(!/Notes:/.test(bad.result.text));
+  assert.equal(bad.asks, 1, "forty slides, one try at the notes part");
 });
 
 test("numbered items: the hanging indent follows the widest number printed, not how many items there are", T, () => {

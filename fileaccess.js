@@ -417,15 +417,54 @@
     };
   }
 
+  // The extensions of files that run when they are opened or called by name: a copy of
+  // SCRIPT_EXTS in filetools.js (which the page cannot load; test/fileaccess.test.js keeps the two
+  // equal). A write to one is asked about even where the chat allows writing.
+  const SCRIPT_EXTS = new Set(["bat", "cmd", "com", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "jse", "wsf", "wsh", "hta",
+    "reg", "scr", "pif", "lnk", "url", "msc", "cpl", "sh", "bash", "zsh", "fish", "csh", "command", "desktop"]);
+  // Whether a name (lower case) is that of a script, as filetools.js codeBearing reads it (the text
+  // after the last dot), and also where Windows would drop what follows the name: dots and spaces
+  // at its end, and a stream name (run.bat:x, run.bat::$DATA). The ends are cut with a loop: a
+  // regular expression over a long run of spaces (the model's text has no size limit here) is slow.
+  function nameIsScript(name) {
+    const bare = name.split(":")[0];
+    let end = bare.length;
+    while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
+    for (const base of [name, bare.slice(0, end)]) {
+      const dot = base.lastIndexOf(".");
+      if (dot > 0 && SCRIPT_EXTS.has(base.slice(dot + 1))) return true;
+    }
+    return false;
+  }
+  const lastName = (s) => s.replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean).pop() || "";
+
+  // Whether a path argument names a script. The file the main process writes is the one it reads
+  // with filetools.js cleanPath, so this reads the value the same way: any type of value as the
+  // text String() makes of it, white space cut from its ends, one pair of quotes taken off, and a
+  // file: address as the path it names (the address parser also drops tabs, line breaks, a query
+  // and a fragment). A card missing here lets a script be written unasked, so a value that
+  // cannot be read as an address is looked at as it is.
+  function isScriptPath(p) {
+    let s;
+    try { s = String(p).trim(); } catch (e) { return false; } // the main process cannot read it either
+    if (s.length >= 2 && /^(["']).*\1$/.test(s)) s = s.slice(1, -1).trim();
+    if (/^file:/i.test(s)) {
+      try { s = decodeURIComponent(new URL(s).pathname); } catch (e) { /* refused there too */ }
+    }
+    return nameIsScript(lastName(s));
+  }
+
   // Whether a call waits for the user: asking is on for its kind, and the user has not allowed
-  // the kind (for web pages: the site) for this chat. Commands are asked about every time.
-  // With auto on, nothing waits: the calls run as they come (like Claude's Auto).
-  function needsAsk(c, kind, allow, host) {
+  // the kind (for web pages: the site) for this chat. Commands are asked about every time, and so
+  // is a write to a script (target: the path the call names, or the paths, when it names it by
+  // more than one argument), whatever the chat allows: such a file can run code, and the card
+  // says so. With auto on, nothing waits: the calls run as they come (like Claude's Auto).
+  function needsAsk(c, kind, allow, host, target) {
     if (c && c.auto === true) return false;
     const a = allow || { web: {} };
     switch (kind) {
       case "read": return c.ask !== false && !a.read;
-      case "write": return c.askWrite !== false && !a.write;
+      case "write": return c.askWrite !== false && (!a.write || [].concat(target || []).some(isScriptPath));
       case "web": return c.askWeb !== false && !(host && Object.prototype.hasOwnProperty.call(a.web, host) && a.web[host] === true);
       case "shell": return c.askShell !== false;
       // The user's Zotero library: turning it on in Settings is the permission; no card per call.
@@ -446,8 +485,8 @@
 
   const helpers = {
     parseArgs, describeCall, isLoopbackUrl, toolRoundsInTurn, serializeMessage, uniqueIds, allowOf, needsAsk,
-    visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf,
-    NOTE_MARK, TOOL_NAMES, KIND, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
+    visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf, isScriptPath,
+    SCRIPT_EXTS, NOTE_MARK, TOOL_NAMES, KIND, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = helpers;
   if (typeof window === "undefined" || !window.api) return; // under Node: the helpers only
@@ -650,7 +689,9 @@
     // pages need it first: a site allowed for this chat is known only from the address.
     // A check can take seconds (a big folder, an online-only file), so Stop does not wait for
     // it: Stop ends the wait at once and stops the check by its id. A late answer is ignored.
-    let ask = needsAsk(cfg, kind, allowOf(conv), "");
+    // Every path-like argument, of any type: the main process reads one of them (the first that is
+    // set) as String() makes it, and isScriptPath reads each the same way.
+    let ask = needsAsk(cfg, kind, allowOf(conv), "", kind === "write" ? KEYS.path.map((k) => args[k]).filter((v) => v !== undefined && v !== null && v !== "") : "");
     let check = null;
     if (ask) {
       ph.checkId = newId("chk");

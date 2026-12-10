@@ -44,7 +44,11 @@
   // own backups (the approvals the user gave a chat come back with it); a file never has them.
   function takeIn(textOfFile, label, trusted) {
     const opts = { trusted: trusted === true };
-    const r = DataIO.parseImport(textOfFile, opts);
+    // parseImport skips (and counts) a chat it cannot read; this is for the day it fails for a
+    // whole file, so that the click does not end in an error nobody sees.
+    let r;
+    try { r = DataIO.parseImport(textOfFile, opts); }
+    catch (e) { say(label + ": could not be read (" + ((e && e.message) || e) + "). Nothing was changed."); return; }
     if (!r.ok) { say(label + ": " + r.error); return; }
     let m, p, pj;
     try {
@@ -167,9 +171,11 @@
 
   async function showFiles() {
     const answer = api.fileBackups ? await api.fileBackups.list() : [];
-    // The main process answers { items, truncated }: it asks for one row more than it returns,
-    // so "truncated" is true only when copies were really left out. A bare list (an older
-    // answer) cannot tell, so a list that is as long as the most it returns counts as cut.
+    // The main process (tools:backups in fileaccess-main.js) answers { items, truncated }: it
+    // asks for one row more than it returns, so "truncated" is true only when copies were really
+    // left out, and it is believed whenever it is there. A bare list (what an older main process
+    // answers) cannot tell, so only then does a list that is as long as the most it returns
+    // count as cut.
     const bare = Array.isArray(answer);
     const items = bare ? answer : (answer && Array.isArray(answer.items) ? answer.items : []);
     // The list cannot be paged: a cut one says that there are older copies, and where they are

@@ -1276,22 +1276,56 @@ function parseTable(s, delim, sheet) {
 // WEBSERVICE, HYPERLINK and IMAGE fetch a web address, STOCKHISTORY, COPILOT, TRANSLATE and
 // DETECTLANGUAGE send cell text to an online service, CUBE* open a data connection, and the
 // rest run a program or a query.
-const DANGEROUS_CALLS = /(?:^|[^A-Za-z0-9_.])(?:_xl[a-z]+\.)*(WEBSERVICE|HYPERLINK|IMAGE|STOCKHISTORY|COPILOT|TRANSLATE|DETECTLANGUAGE|CUBE(?:VALUE|MEMBER|MEMBERPROPERTY|RANKEDMEMBER|SET|SETCOUNT|KPIMEMBER)|CALL|REGISTER\.ID|REGISTER|EXEC|RTD|SQL\.REQUEST)\s*\(/i;
+const DENIED_FUNCTIONS = "WEBSERVICE|HYPERLINK|IMAGE|STOCKHISTORY|COPILOT|TRANSLATE|DETECTLANGUAGE|CUBE(?:VALUE|MEMBER|MEMBERPROPERTY|RANKEDMEMBER|SET|SETCOUNT|KPIMEMBER)|CALL|REGISTER\\.ID|REGISTER|EXEC|RTD|SQL\\.REQUEST";
+const DANGEROUS_CALLS = new RegExp("(?:^|[^A-Za-z0-9_.])(?:_xl[a-z]+\\.)*(" + DENIED_FUNCTIONS + ")\\s*\\(", "i");
+// A function passed by name, BYROW(A1:A9,WEBSERVICE), is stored in a file as _xleta.WEBSERVICE and
+// Excel calls it with no "(" after it (checked in Excel: a fake server got the request). A denied
+// word on its own is not refused: RTD is a column (RTD:RTD) and a sheet may be called Hyperlink.
+// Any order of the _xl prefixes around _xleta. is refused (Excel read _xlfn._xleta.NAME and
+// _xleta._xlfn.NAME as #VALUE!, but a prefix is never part of a real name). The writer does not
+// spell a function passed by name as _xleta.NAME itself (the tool text says to write a LAMBDA);
+// if it ever does, a denied name in that place must be refused before it is spelled.
+const DANGEROUS_ETA = new RegExp("(?:^|[^A-Za-z0-9_.])(?:_xl[a-z]+\\.)*_xleta\\.(?:_xl[a-z]+\\.)*(" + DENIED_FUNCTIONS + ")(?![A-Za-z0-9_.])", "i");
 
 // What takes the place of a text or a sheet name that is taken out of a formula.
 const MASK = String.fromCharCode(1);
 
-// Whether the character code ends an operand: a letter, digit, name character, ), or a text
-// that was taken out.
-const endsOperand = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 41 || c === 1 || c > 127;
+// Whether the character code ends an operand: a letter, digit, name character, ), }, % or #
+// (the spill operator), or a text that was taken out.
+const endsOperand = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 41 || c === 125 || c === 37 || c === 35 || c === 1 || c > 127;
+
+// Whether the character code is part of a name or a number in a formula: a letter, a digit, _ . \ $
+// and what is outside ASCII (but not a space of any kind).
+const isNameCode = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 92 || c === 36 || (c > 127 && !/\s/.test(String.fromCharCode(c)));
+const NUMBER_AT = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
+const FRACTION_AT = /\d+\/(\d+)(?![\d.])/y;
+// a cell address, A1 or $B$12: a name that is not a function
+const CELL_ADDRESS = /^\$?[A-Za-z]{1,3}\$?\d+$/;
+
+// A sheet name that starts with a digit needs no quotes in a formula: Excel reads 2024Data!A1 and
+// 2024A:2024B!A1 as references (checked: SUM(2024Data!A1:A2) is calculated, and it is the same
+// for 2024_Data, 1st, 3D, 2024.5Data and 2024A:2024B; .5Data!A1 and 2E+5Data!A1 do not open).
+// Gives the index of the ! that ends such a name, starting at the digit at from, or -1.
+function digitSheetEnd(s, from) {
+  let k = from;
+  while (k < s.length && isNameCode(s.charCodeAt(k))) k++;
+  if (s[k] === ":") { // a 3-D reference: the second sheet name follows
+    const second = ++k;
+    while (k < s.length && isNameCode(s.charCodeAt(k))) k++;
+    if (k === second || s[second] === ".") return -1; // (.5Data is not a name: it starts with the number .5)
+  }
+  return s[k] === "!" ? k : -1;
+}
 
 // The formula as Excel reads its quotes: a text in "double quotes" (a quote inside it written
 // twice) and a 'sheet name' (an apostrophe inside it written twice) are each one piece, and a
 // quote of the other kind inside is only a character. plain has the texts taken out and the
-// sheet names left in; bare has both taken out.
+// sheet names left in; bare has both taken out; lone says that a 'single quoted' piece is not
+// followed by ! (Python style text, 'big', or a sheet name without its reference).
 function scanFormula(f, where) {
   let plain = "";
   let bare = "";
+  let lone = false;
   let i = 0;
   for (;;) {
     let q = i;
@@ -1314,65 +1348,190 @@ function scanFormula(f, where) {
       j = e + 1;
       break;
     }
+    if (quote === 39 && f.charCodeAt(j) !== 33) lone = true;
     plain += quote === 34 ? "\"\"" : f.slice(q, j);
     bare += MASK;
     i = j;
   }
-  return { plain, bare };
+  return { plain, bare, lone };
 }
 
 // A formula that Excel cannot read would make it report the file as damaged when it is opened.
-// This is a light check of what is easy to get wrong, on the formula with its texts taken out:
-// parentheses and braces that match, no operator without a value beside it, commas only inside
-// parentheses and ; only inside {array constants}.
+// This is a light check of what is easy to get wrong, on the formula with its texts taken out.
+// Each kind of formula below was tried in Excel 365 (Workbooks.Open on a file that holds it) and
+// Excel failed to open the file; only SUM (A1:A2), with a space before the (, opens, as #NAME?.
+// Parentheses and braces that match and are not empty, no operator without a value beside it
+// (A1!=B1 has a ! with nothing after it), commas only inside parentheses and ; only inside
+// {array constants}, at most 255 arguments in a call, a ) or a number or a text that is not
+// followed right away by a name or a number (1SUM(1,2), SUM(1,2)A1; but not 2024Data!A1, which
+// is a sheet that starts with a digit, see digitSheetEnd), and no space between a number, a text
+// or TRUE/FALSE and the next value (IF(A1>1 AND B1<2,1,0): the space is only the intersection of
+// two cell ranges).
 function checkSyntax(bare, where) {
   const bad = (why) => new XlsxError(where + ": the formula is not valid, " + why + ". Excel would report the file as damaged. Check the parentheses and the operators; arguments are separated by commas and text goes in \"double quotes\".");
+  const open = []; // the brackets that are open, the innermost last: [bracket, commas so far, whether it holds the arguments of a call, the name of that function in lower case]
+  const bound = new Set(); // the names that LET and LAMBDA define, in lower case: LET(rng,A1:B2,rng (B1)) is an intersection, not a call
+  let word = ""; // the last name that was read, and where it ended
+  let wordEnd = -1;
   let depth = 0;
   let braces = 0;
   let prev = 0; // 0 nothing yet, 1 after ( or {, 2 after , or ;, 3 after an operator, 4 after anything else
+  let op = ""; // the operator that prev 3 stands for
+  let unary = false; // and it is a sign (+ - @) with no value before it
+  let gap = 0; // how many spaces and line breaks since the last piece
+  let oneSpace = false; // and they are one ordinary space
+  let left = ""; // the last piece, if it was a value that is not a cell range: "n" number, "t" text, "b" TRUE or FALSE
+  let whole = false; // and it was a number of digits only
+  let name = ""; // the last piece, if it was a name that could be a function
   const n = bare.length;
+  const noValue = (what) => bad(op === "!" ? "the ! after a sheet name has no cell or range after it" : what);
+  const twoValues = () => bad("a space stands between two values (a number, a text or TRUE/FALSE and what follows it). A space only means the intersection of two cell ranges; join values with an operator such as & or +, and write AND(...) and OR(...) as functions");
   for (let i = 0; i < n; i++) {
     const c = bare[i];
     const code = bare.charCodeAt(i);
-    if (c === " " || c === "\t" || c === "\n" || c === "\r" || (code > 127 && /\s/.test(c))) continue; // a space is the intersection operator, or nothing
-    if (c === "(") { depth++; prev = 1; }
-    else if (c === "{") { braces++; prev = 1; }
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || (code > 127 && /\s/.test(c))) { gap++; oneSpace = gap === 1 && c === " "; continue; } // a space is the intersection operator, or nothing
+    const joined = gap > 0 && prev === 4; // a value, a space, and a value or a ( now
+    const wasLeft = joined ? left : "";
+    const wasWhole = joined && whole;
+    const wasName = joined ? name : "";
+    const mixedSpace = joined && oneSpace;
+    gap = 0;
+    left = "";
+    whole = false;
+    name = "";
+    if (c === "(") {
+      if (wasLeft) throw twoValues();
+      if (wasName && !bound.has(wasName.toLowerCase())) throw bad("a space stands between " + wasName + " and the ( after it. Write " + wasName + "( with the ( right after the name, as in SUM(A1:A3)");
+      const call = i > 0 && !joined && (isNameCode(bare.charCodeAt(i - 1)) || bare[i - 1] === ")");
+      depth++;
+      open.push(["(", 0, call, call && wordEnd === i ? word.replace(/^(?:_xl[a-z]+\.)+/i, "").toLowerCase() : ""]);
+      prev = 1;
+    } else if (c === "{") { braces++; open.push(["{", 0, false]); prev = 1; }
     else if (c === ")" || c === "}") {
       if (c === ")" ? --depth < 0 : --braces < 0) throw bad("a " + c + " has nothing before it to close");
-      if (prev === 3) throw bad("an operator stands right before a " + c);
+      if (prev === 3) throw noValue("an operator stands right before a " + c);
+      const top = open.pop();
+      if (prev === 1 && c === ")" && top && top[0] === "(" && !top[2]) throw bad("there is nothing inside a pair of parentheses ()");
+      if (isNameCode(bare.charCodeAt(i + 1))) throw bad("a " + c + " is followed right away by a name or a number, with no operator between them");
       prev = 4;
     } else if (c === ",") {
       if (depth === 0 && braces === 0) throw bad("a comma stands outside any parentheses");
-      if (prev === 3) throw bad("an operator stands right before a comma");
+      if (prev === 3) throw noValue("an operator stands right before a comma");
+      const top = open[open.length - 1];
+      if (top && top[2]) {
+        // a name right before this comma that LET (the 1st, 3rd, ... argument) or LAMBDA (any) defines:
+        // LET(name,value,name2,value2,result), LAMBDA(parameter,...,result); the result has no comma after it
+        if ((top[3] === "lambda" || (top[3] === "let" && top[1] % 2 === 0)) && word && /^\s*$/.test(bare.slice(wordEnd, i))) bound.add(word.toLowerCase());
+        if (++top[1] > 254) throw bad("a function has more than 255 arguments, which is the most Excel allows");
+      }
       prev = 2;
     } else if (c === ";") {
       if (braces === 0) throw bad("a ; stands outside {array constants}, where arguments are separated by commas");
       prev = 2;
     } else if (c === "*" || c === "/" || c === "^" || c === "&" || c === "=" || c === "<" || c === ">") {
-      if (prev < 4) throw bad("the operator " + c + " has no value before it");
+      if (prev === 3 && op === "!" && c === "=") throw bad("!= is not an operator in a formula; not equal is <>");
+      if (prev < 4) throw noValue("the operator " + c + " has no value before it");
       const next = bare[i + 1];
       if ((c === "<" || c === ">") && next === "=") i++;
       else if (c === "<" && next === ">") i++;
       prev = 3;
-    } else if (c === "+" || c === "-" || c === "@" || c === ":") prev = 3;
-    else prev = 4;
+      op = c;
+    } else if (c === ":") {
+      if (prev < 4) throw noValue("the operator : has no cell reference before it");
+      prev = 3;
+      op = c;
+    } else if (c === "+" || c === "-" || c === "@") { unary = prev !== 4; prev = 3; op = c; }
+    else if (c === "!") {
+      // the ! of an error value (#REF!) ends a value; the ! of a sheet name needs a reference after it
+      if (/#[A-Za-z0-9_/]+$/.test(bare.slice(Math.max(0, i - 16), i))) prev = 4;
+      else if (prev < 4) throw noValue("a ! has no sheet name before it");
+      else { prev = 3; op = c; }
+    } else if (c === "?") {
+      // a name may hold a ? and #NAME? is an error value, but a ? that stands alone is the
+      // "condition ? a : b" of other languages
+      if (!isNameCode(bare.charCodeAt(i - 1))) throw bad("a ? is not an operator in a formula; write IF(condition,value if true,value if false)");
+      prev = 4;
+    } else if (c === MASK) {
+      const isText = bare[i + 1] !== "!"; // a sheet name is followed by !
+      if (wasLeft || (joined && isText)) throw twoValues();
+      if (isText && (isNameCode(bare.charCodeAt(i + 1)) || bare[i + 1] === "(")) throw bad("a text is followed right away by a name, a number or a (, with no operator between them");
+      if (isText) left = "t";
+      prev = 4;
+    } else if ((code >= 48 && code <= 57) || (c === "." && bare.charCodeAt(i + 1) >= 48 && bare.charCodeAt(i + 1) <= 57)) {
+      NUMBER_AT.lastIndex = i;
+      const num = NUMBER_AT.exec(bare)[0];
+      const end = i + num.length;
+      const after = bare.charCodeAt(end);
+      // 2024Data!A1: a sheet name that starts with a digit; it is a name, not a value, so it may
+      // stand after a space (the intersection) but not after a number or a text
+      const sheetEnd = code >= 48 && code <= 57 && isNameCode(after) ? digitSheetEnd(bare, i) : -1;
+      if (sheetEnd >= 0) {
+        if (wasLeft) throw twoValues();
+        // Checked in Excel: it is read as a sheet wherever a letter name would be (after ( , an
+        // operator that has a value before it, or a space), but -1st!A1, +1st!A1, 2*-1st!A1 and
+        // 1:1st!A1 do not open, as Excel takes the 1 for a number there. Not allowed after : or @ either.
+        const top = open[open.length - 1];
+        const fits = prev === 0 || joined || ((prev === 1 || prev === 2) && top && top[0] === "(") ||
+          (prev === 3 && (op === "+" || op === "-" ? !unary : "*/^&=<>".includes(op)));
+        if (!fits) {
+          const sheet = bare.slice(i, sheetEnd);
+          throw bad("the sheet name " + sheet + " starts with a digit and is not quoted, and Excel does not read it as a sheet after a sign, a colon or an @. Write it in single quotes, as '" + sheet + "'!A1");
+        }
+        i = sheetEnd - 1;
+        prev = 4;
+        continue;
+      }
+      // 1:3 is a range of rows; its numbers are not values
+      const row = after === 58 || bare[i - 1] === ":";
+      // 1 1/2 is a mixed fraction, which Excel reads as 1.5: a whole number, one space, and a fraction
+      // of whole numbers whose denominator is not 0
+      FRACTION_AT.lastIndex = i;
+      const fraction = FRACTION_AT.exec(bare);
+      const mixed = wasLeft === "n" && wasWhole && mixedSpace && fraction !== null && Number(fraction[1]) > 0;
+      if ((wasLeft || (joined && !row)) && !mixed) throw twoValues();
+      if (isNameCode(after) || after === 40) throw bad("the number " + num + " is followed right away by letters, a dot or a (, with no operator between them");
+      if (!row) { left = "n"; whole = /^\d+$/.test(num); }
+      i = end - 1;
+      prev = 4;
+    } else if (isNameCode(code)) {
+      let j = i + 1;
+      while (j < n && isNameCode(bare.charCodeAt(j))) j++;
+      const tok = bare.slice(i, j);
+      const isBool = /^(?:TRUE|FALSE)$/i.test(tok);
+      if (wasLeft || (joined && isBool && bare[j] !== "(")) throw twoValues();
+      if (isBool) { if (bare[j] !== "(") left = "b"; }
+      else if (tok.length > 1 && tok[0] !== "$" && bare[i - 1] !== ":" && !CELL_ADDRESS.test(tok)) name = tok;
+      word = tok;
+      wordEnd = j;
+      i = j - 1;
+      prev = 4;
+    } else {
+      if (c === "#" && /^#(?:N\/A|NAME\?)[A-Za-z0-9_]/i.test(bare.slice(i, i + 8))) throw bad("an error value (#N/A or #NAME?) is followed right away by letters, with no operator between them");
+      // A1# (the cells a formula spills into) is typed in Excel, but a file spells it _xlfn.ANCHORARRAY(A1) and cannot be opened with the #
+      if (c === "#" && prev === 4 && !joined) throw bad("the spill operator # (as in A1#) cannot be written here; give the range itself, such as A1:A10");
+      prev = 4;
+    }
   }
   if (depth > 0) throw bad("a ( is never closed");
   if (braces > 0) throw bad("a { is never closed");
-  if (prev === 3) throw bad("it ends with an operator");
+  if (prev === 3) throw noValue("it ends with an operator");
 }
 
 function checkFormula(f, where) {
   const refuse = (what) => new XlsxError(where + ": the formula is not allowed because it " + what + ". A formula like that can contact another computer or run a program when the file is opened. Ask the user to type that formula into the spreadsheet by hand.");
-  const { plain, bare } = scanFormula(f, where);
+  const { plain, bare, lone } = scanFormula(f, where);
   // a call is looked for outside every text and sheet name, which hold only data
   const m = DANGEROUS_CALLS.exec(bare);
   if (m) throw refuse("calls " + m[1].toUpperCase() + "()");
+  const eta = DANGEROUS_ETA.exec(bare);
+  if (eta) throw refuse("passes " + eta[1].toUpperCase() + " to another function by name");
   if (/\[/.test(plain)) throw refuse("refers to another workbook (or to a table, which a new workbook does not have)");
   if (/\\\\/.test(plain)) throw refuse("contains a network path (\\\\server)");
   if (/(?:^|[^A-Za-z0-9_.])(?:file|https?|ftp):/i.test(plain)) throw refuse("contains a web or file address");
   // outside the sheet names there must be no DDE link (name|topic!item)
   if (bare.indexOf("|") >= 0) throw refuse("contains a DDE link (name|topic!item)");
+  // checked after the refusals above, so that a formula that is both is refused for the call
+  if (lone) throw new XlsxError(where + ": the formula has text in single quotes that is not followed by !. Single quotes hold a sheet name ('Sheet name'!A1); put text in \"double quotes\".");
   checkSyntax(bare, where);
 }
 

@@ -647,7 +647,93 @@ test("the credential files and folders of Windows, as well as of Unix, are priva
   }
   const r = await runIn("fakehome", "read_file", { path: "work/credentials.md" });
   assert.equal(r.ok, true, "a name that only starts like a private one is read: " + r.text);
-  assert.ok(ft.isPrivateName("terraform.d", true) && ft.isPrivateName("gnupg", true) && !ft.isPrivateName("gnupg", false));
+  // The plain names are private only where they are what the credentials are kept in (straight in
+  // AppData\Roaming, \Local, \LocalLow or .config), and so only when the folder that holds them is
+  // known; the dot-named ones are private anywhere.
+  const roaming = path.join(base, "fakehome", "AppData", "Roaming");
+  assert.ok(ft.isPrivateName("terraform.d", true, roaming) && ft.isPrivateName("gnupg", true, roaming) && !ft.isPrivateName("gnupg", false, roaming));
+  assert.ok(ft.isPrivateName("gcloud", true, path.join(base, "fakehome", ".config")) && ft.isPrivateName("GCLOUD", true, path.join(base, "fakehome", "appdata", "LocalLow")));
+  assert.ok(!ft.isPrivateName("gnupg", true) && !ft.isPrivateName("gnupg", true, path.join(base, "fakehome", "src")));
+  assert.ok(!ft.isPrivateName("gcloud", true, path.join(base, "fakehome", "AppData", "Local", "Temp")), "not straight in Local");
+  assert.ok(!ft.isPrivateName("terraform.d", true, path.join(base, "fakehome", "AppData")), "not straight in AppData");
+  assert.ok(ft.isPrivateName(".gnupg", true) && ft.isPrivateName(".terraform.d", true));
+});
+
+// A project folder that is called like a credential folder is an ordinary folder below a chosen
+// one (a chosen home folder, a Terraform project); the places that really keep credentials stay
+// private, and so does the dot-named folder anywhere.
+test("gcloud, gnupg and terraform.d below a chosen folder: private straight in AppData and .config, ordinary elsewhere; the dot names anywhere", async () => {
+  put("home2/src/gnupg/doc/r.txt", "documentation of a program called gnupg\n");
+  put("home2/src/gnupg/notes.md", "needle in a project folder\n");
+  put("home2/infra/terraform.d/modules/m.tf", "needle in a terraform project\n");
+  put("home2/infra/gcloud/deploy.yaml", "needle in a deploy folder\n");
+  put("home2/AppData/Local/Temp/gnupg/doc/t.txt", "needle in a temp folder\n");
+  put("home2/AppData/Roaming/gnupg/trustdb.gpg", "needle trust\n");
+  put("home2/AppData/Roaming/gcloud/configurations/config_default", "needle [core]\n");
+  put("home2/AppData/Local/terraform.d/plugins/p.txt", "needle plugin\n");
+  put("home2/AppData/LocalLow/gcloud/x.txt", "needle low\n");
+  put("home2/.config/gcloud/legacy_credentials/me/adc.json", "needle {\"refresh_token\":\"r\"}\n");
+  put("home2/.gnupg/pubring.kbx", "needle keys\n");
+  put("home2/src/.gnupg/pubring.kbx", "needle keys in a project\n");
+  put("home2/src/.terraform.d/credentials.tfrc.json", "needle token\n");
+  const open = ["src/gnupg/doc/r.txt", "src/gnupg/notes.md", "infra/terraform.d/modules/m.tf", "infra/gcloud/deploy.yaml", "AppData/Local/Temp/gnupg/doc/t.txt"];
+  for (const p of open) {
+    const r = await runIn("home2", "read_file", { path: p });
+    assert.equal(r.ok, true, p + ": " + r.text);
+  }
+  const shut = ["AppData/Roaming/gnupg/trustdb.gpg", "AppData/Roaming/gcloud/configurations/config_default", "AppData/Local/terraform.d/plugins/p.txt",
+    "AppData/LocalLow/gcloud/x.txt", ".config/gcloud/legacy_credentials/me/adc.json", ".gnupg/pubring.kbx", "src/.gnupg/pubring.kbx",
+    "src/.terraform.d/credentials.tfrc.json"];
+  for (const p of shut) {
+    const r = await runIn("home2", "read_file", { path: p });
+    assert.equal(r.ok, false, p);
+    assert.match(r.text, PRIVATE, p);
+    const c = await ft.checkTool("read_file", { path: p }, { roots: [at("home2")] });
+    assert.equal(c.ok, false, "the card's look-ahead says the same: " + p);
+  }
+  // listing, finding and searching agree
+  const src = await runIn("home2", "list_directory", { path: "src" });
+  assert.match(src.text, /^gnupg\/$/m, "the project folder is listed");
+  assert.doesNotMatch(src.text, /\.gnupg|\.terraform\.d/, "the dot-named ones are not");
+  const roam = await runIn("home2", "list_directory", { path: "AppData/Roaming" });
+  assert.doesNotMatch(roam.text, /gnupg|gcloud/, "the credential folders are hidden where they are credentials");
+  // (AppData is a folder that find and search do not walk into at all, so they show the rest)
+  const found = await runIn("home2", "search_text", { query: "needle" });
+  assert.equal(found.ok, true, found.text);
+  const seen = found.text.replace(/\\/g, "/");
+  for (const p of ["src/gnupg/notes.md", "infra/terraform.d/modules/m.tf", "infra/gcloud/deploy.yaml"]) assert.ok(seen.includes(p), "found " + p + "\n" + found.text);
+  for (const p of ["trustdb.gpg", "config_default", "plugins/p.txt", "x.txt", "adc.json", "pubring.kbx", "credentials.tfrc"]) assert.ok(!seen.includes(p), "not " + p + "\n" + found.text);
+  const names = await runIn("home2", "find_files", { pattern: "*" });
+  assert.match(names.text.replace(/\\/g, "/"), /src\/gnupg\/notes\.md/);
+  assert.doesNotMatch(names.text, /trustdb|config_default|adc\.json|pubring/);
+  const config = await runIn("home2", "find_files", { pattern: "*.json", path: ".config" });
+  assert.doesNotMatch(config.text, /adc\.json|gcloud/, "a walk below a chosen folder leaves .config/gcloud out");
+  // a chosen folder is judged by its own path: the folder itself, or one straight in AppData\Roaming, is not used
+  for (const dir of ["home2/src/gnupg", "home2/AppData/Roaming/gnupg/sub", "home2/AppData/Roaming/gcloud", "home2/.config/gcloud/legacy_credentials"]) {
+    fs.mkdirSync(at(dir), { recursive: true });
+    const ctx = await ft.prepareContext({ roots: [at(dir)] });
+    assert.deepEqual(ctx.roots, [], dir);
+    assert.match(ctx.skipped[0].why, /private folder \((gnupg|gcloud)/, dir);
+  }
+  // ...and two chosen folders, the inner one below a credential folder of the outer one, are not both used
+  const both = await ft.prepareContext({ roots: [at("home2"), at("home2/AppData/Roaming/gnupg/sub")] });
+  assert.deepEqual(both.roots.map((r) => r.path), [at("home2")]);
+  const ordinary = await ft.prepareContext({ roots: [at("home2"), at("home2/src/gnupg/doc")] });
+  assert.deepEqual(ordinary.roots.map((r) => r.path), [at("home2"), at("home2/src/gnupg/doc")]);
+});
+
+test("write_file does not write into a credential folder either, and does write into a project folder of the same name", async () => {
+  const dir = at("home3");
+  fs.mkdirSync(path.join(dir, "AppData", "Roaming", "gnupg"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "src", "gnupg"), { recursive: true });
+  const opts = (mode) => ({ roots: [dir], writable: [dir], mode, denyDirs: [], backupDir: at("backups") });
+  for (const mode of ["check", "run"]) {
+    const no = await wt.runWriteTool("write_file", { path: path.join(dir, "AppData", "Roaming", "gnupg", "x.txt"), content: "x\n" }, opts(mode));
+    assert.equal(no.ok, false, mode);
+    assert.match(no.text, PRIVATE, mode);
+    const yes = await wt.runWriteTool("write_file", { path: path.join(dir, "src", "gnupg", "x.txt"), content: "x\n" }, opts(mode));
+    assert.equal(yes.ok, true, mode + ": " + yes.text);
+  }
 });
 
 test("a chosen folder that is, or is inside, a private folder is not used, whatever the order of the chosen folders", async () => {
@@ -801,6 +887,79 @@ test("a chosen folder that does not answer is left out of the call, which still 
   } finally { restore(); }
 });
 
+// The look at a folder cannot be cancelled: one that stalls keeps a thread of the pool (four,
+// shared with the rest of the file system, DNS and zlib) until the system gives up. A new look for
+// every call took one more thread each time, and after about four calls every look of every
+// folder queued behind the stuck ones.
+test("a chosen folder that does not answer is looked at once, not once per call, and is passed over at once for a while", { timeout: 30000 }, async () => {
+  const dead = at("dead-share");
+  fs.mkdirSync(dead, { recursive: true }); // there on the disk; only its look hangs
+  const looked = [];
+  let release = null;
+  let hangs = true;
+  const restore = patchFsp("realpath", (real) => function (p, ...rest) {
+    const s = String(p);
+    if (s.toLowerCase() !== dead.toLowerCase()) return real.call(fs.promises, p, ...rest);
+    looked.push(s);
+    if (!hangs) return real.call(fs.promises, p, ...rest);
+    return new Promise((resolve) => { release = () => resolve(dead); });
+  });
+  try {
+    const first = Date.now();
+    const ctx = await ft.prepareContext({ roots: [dead, root], folderWaitMs: 150 });
+    assert.deepEqual([ctx.roots.map((r) => r.path), ctx.skipped.map((s) => s.path)], [[root], [dead]]);
+    assert.ok(Date.now() - first >= 140, "the first call waits for it");
+    for (let i = 0; i < 6; i++) {
+      const t0 = Date.now();
+      const again = await ft.prepareContext({ roots: [dead, root], folderWaitMs: 150 });
+      assert.deepEqual(again.skipped.map((s) => s.path), [dead], "call " + i);
+      assert.match(again.skipped[0].why, /did not answer within 0\.15 seconds/);
+      assert.ok(Date.now() - t0 < 100, "passed over at once: " + (Date.now() - t0) + " ms");
+    }
+    // the same folder under another spelling is the same folder
+    const spelled = await ft.prepareContext({ roots: [WIN ? dead.toUpperCase() : dead + path.sep + "."], folderWaitMs: 150 });
+    assert.equal(spelled.skipped.length, 1);
+    // not remembered (0 ms): each call waits again, and still no second look is made
+    const t1 = Date.now();
+    await ft.prepareContext({ roots: [dead], folderWaitMs: 150, lateRememberMs: 0 });
+    assert.ok(Date.now() - t1 >= 140);
+    assert.deepEqual(looked, [dead], "one look at the folder in all of those calls");
+    // the look ends (the share answers, or the system gives up): the next call looks again, and sees it
+    hangs = false;
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const back = await ft.prepareContext({ roots: [dead, root], folderWaitMs: 150 });
+    assert.deepEqual(back.skipped, [], "it answered");
+    assert.deepEqual(back.roots.map((r) => r.path), [dead, root]);
+  } finally { restore(); }
+});
+
+test("a chosen folder the caller knows does not answer (lateFolders) is passed over without any look", async () => {
+  const dead = at("known-dead");
+  fs.mkdirSync(dead, { recursive: true }); // it is there: only the caller's word keeps it out
+  let looks = 0;
+  const restore = patchFsp("realpath", (real) => function (p, ...rest) {
+    if (String(p) === dead) looks++;
+    return real.call(fs.promises, p, ...rest);
+  });
+  try {
+    const t0 = Date.now();
+    const ctx = await ft.prepareContext({ roots: [dead, root], lateFolders: [dead, "relative", 5, null], folderWaitMs: 5000 });
+    assert.ok(Date.now() - t0 < 2000);
+    assert.deepEqual(ctx.roots.map((r) => r.path), [root]);
+    assert.deepEqual(ctx.skipped.map((s) => s.path), [dead]);
+    assert.match(ctx.skipped[0].why, /did not answer within 5 seconds/);
+    assert.equal(looks, 0);
+    const r = await ft.runTool("list_directory", {}, { roots: [dead, root], lateFolders: [dead] });
+    assert.equal(r.ok, true, r.text);
+    assert.match(r.text, /Chosen folders not used in this call: .*known-dead \(did not answer/);
+    // without the caller's word it is an ordinary folder
+    const plain = await ft.prepareContext({ roots: [dead, root] });
+    assert.deepEqual(plain.roots.map((r) => r.path), [dead, root]);
+    assert.equal(looks, 1);
+  } finally { restore(); }
+});
+
 test("find_files and search_text say when they could not open a folder, instead of reporting that nothing is there", async () => {
   put("unopened/open/a.txt", "zebra-term here\n");
   put("unopened/locked/b.txt", "zebra-term there\n");
@@ -937,17 +1096,55 @@ test("codeBearing: the names that run code later, and only those", () => {
   for (const p of [".git/hooks/pre-commit", "C:\\work\\proj\\.git\\hooks\\post-checkout", "proj/.git/config", ".gitconfig", "C:\\Users\\x\\.gitconfig",
     ".vscode/tasks.json", "proj/.vscode/tasks.json", "Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1", "Microsoft.VSCode_profile.ps1",
     "profile.ps1", ".bashrc", ".zshrc", ".profile", "autorun.inf", ".config/fish/config.fish",
-    "C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\notes.txt"]) {
+    "C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\notes.txt",
+    // the other places that run code by themselves: the settings and launch files of a VS Code
+    // workspace, a dev container, the hook folders of a repository, the rest of the shell's files
+    ".vscode/settings.json", "proj/.vscode/launch.json", "C:\\work\\proj\\.VSCODE\\Settings.JSON", ".devcontainer/devcontainer.json", "proj/.devcontainer.json",
+    ".devcontainer/web/devcontainer.json", "C:\\work\\proj\\.devcontainer\\api\\devcontainer.json",
+    ".husky/pre-commit", "proj/.husky/_/husky.sh", ".githooks/pre-push", "proj\\.githooks\\sub\\commit-msg",
+    ".bash_aliases", ".bash_login", ".zshenv", ".zprofile", ".zlogin", "C:\\Users\\x\\.bash_aliases",
+    // a file called .git is a link that points git at another folder
+    "proj/wt/.git", ".git", "C:\\work\\wt\\.GIT"]) {
     assert.equal(kind(p), "autorun", p);
   }
   for (const p of ["run.bat", "build.CMD", "x.ps1", "evil.vbs", "evil.hta", "tweak.reg", "install.sh", "dir\\a.wsf", "link.lnk", "page.url"]) {
     assert.equal(kind(p), "script", p);
   }
   for (const p of ["notes.txt", "README.md", "src/app.js", "tool.py", "package.json", "config.json", "hooks.txt", "proj/.git/HEAD", "proj/.git/info/exclude",
-    ".vscode/settings.json", "bat", ".bat", "myprofile.txt", "a/config", "tasks.json", "startup.txt", "ps1"]) {
+    "bat", ".bat", "myprofile.txt", "a/config", "tasks.json", "startup.txt", "ps1",
+    // only the files of these folders, not the same names elsewhere or other files beside them
+    "settings.json", "src/settings.json", ".vscode/extensions.json", "launch.json", ".devcontainer/Dockerfile", "devcontainer.json", "web/devcontainer.json", ".devcontainer/a/b/devcontainer.json", "docs/husky.md",
+    "src/husky/pre-commit", "hooks/pre-commit", ".github/workflows/ci.yml", "x.git/info/exclude", "proj/dot.git.txt", "bash_aliases"]) {
     assert.equal(ft.codeBearing(p), null, p);
   }
   assert.match(ft.codeBearing(".git/hooks/pre-commit").reason, /Git hook/);
+  assert.match(ft.codeBearing(".husky/pre-commit").reason, /Git hook/);
+  assert.match(ft.codeBearing("proj/wt/.git").reason, /link file/);
+  assert.match(ft.codeBearing(".vscode/settings.json").reason, /VS Code/);
+});
+
+test("the script extensions are exported as the list the page keeps a copy of", () => {
+  assert.ok(Array.isArray(ft.SCRIPT_EXTS), "a list, not a set");
+  assert.equal(new Set(ft.SCRIPT_EXTS).size, ft.SCRIPT_EXTS.length, "no extension twice");
+  for (const x of ft.SCRIPT_EXTS) assert.match(x, /^[a-z0-9]+$/, x);
+  // every one of them is what codeBearing calls a script, and the list holds nothing else
+  for (const x of ft.SCRIPT_EXTS) assert.equal((ft.codeBearing("a/run." + x) || {}).kind, "script", x);
+  assert.ok(ft.SCRIPT_EXTS.includes("bat") && ft.SCRIPT_EXTS.includes("ps1") && !ft.SCRIPT_EXTS.includes("js"));
+  // .jse is encoded JScript, which Windows Script Host runs like .vbe runs VBScript
+  assert.ok(ft.SCRIPT_EXTS.includes("jse") && ft.SCRIPT_EXTS.includes("vbe"));
+});
+
+test("codeBearing: Windows reads run.bat. and run.bat:stream as run.bat, so those are scripts too", () => {
+  const kind = (p) => (ft.codeBearing(p) || {}).kind || null;
+  for (const p of ["C:\\n\\run.bat.", "C:\\n\\run.bat ", "C:\\n\\run.bat. . ", "C:\\n\\x.cmd::$DATA", "C:\\n\\x.reg:stream", "/n/run.sh.", "a/b.ps1:Zone.Identifier"]) {
+    assert.equal(kind(p), "script", p);
+  }
+  // an ordinary name stays ordinary, with or without those tails
+  for (const p of ["C:\\n\\notes.txt.", "C:\\n\\notes.txt:x", "C:\\n\\bat", "C:\\n\\.bat:x"]) assert.equal(kind(p), null, p);
+  // a long run of spaces is cut in linear time (a regular expression over it is quadratic)
+  const t0 = Date.now();
+  assert.equal(kind("C:\\n\\run.bat" + " ".repeat(200000)), "script");
+  assert.ok(Date.now() - t0 < 1000, "a long run of spaces is not slow");
 });
 
 test("codeBearing: the hooks and configuration of submodules, worktrees, bare repositories and XDG git", () => {
@@ -984,6 +1181,65 @@ test("write_file refuses the hooks and configuration of submodules, bare reposit
   }
   const fine = await wt.runWriteTool("write_file", { path: path.join(dir, "docs", "hooks.md"), content: "notes\n" }, opts("check"));
   assert.equal(fine.ok, true, fine.text);
+});
+
+// A .git FILE ("gitdir: <path>": a worktree, a submodule, --separate-git-dir) points git at a
+// folder that can have any name, and git runs that folder's hooks and the commands in its config
+// (core.fsmonitor, core.hooksPath) whenever it runs in the folder that points at it. Such a folder
+// is known by what it holds, HEAD and objects/, and the name .git by what it is.
+test("write_file refuses the hooks and configuration of a Git folder with any name, and a file called .git", async () => {
+  const dir = at("gitdirs");
+  const make = (...rel) => fs.mkdirSync(path.join(dir, ...rel), { recursive: true });
+  make("gd", "objects", "info");
+  make("gd", "refs", "heads");
+  make("gd", "hooks");
+  make("gd", "modules", "sub");
+  make("gd", "worktrees", "w");
+  fs.writeFileSync(path.join(dir, "gd", "HEAD"), "ref: refs/heads/main\n");
+  make("wt");
+  make("src", "hooks");
+  make("nogit", "objects");          // objects/ but no HEAD: not a Git folder
+  fs.writeFileSync(path.join(dir, "nogit", "HEAD2"), "x\n");
+  make("headonly");                  // HEAD but no objects/: not one either
+  fs.writeFileSync(path.join(dir, "headonly", "HEAD"), "x\n");
+  const opts = (mode) => ({ roots: [dir], writable: [dir], mode, denyDirs: [], backupDir: at("backups") });
+  const write = (rel, mode) => wt.runWriteTool("write_file", { path: path.join(dir, ...rel.split("/")), content: "[core]\n\tfsmonitor = \"echo ran; true\"\n" }, opts(mode));
+  for (const rel of ["gd/config", "gd/CONFIG", "gd/config.worktree", "gd/hooks/pre-commit", "gd/hooks/new/deeper/post-merge", "gd/modules/sub/config",
+    "gd/modules/sub/hooks/pre-commit", "gd/worktrees/w/config.worktree", "gd/worktrees/w/hooks/x", "wt/.git", "src/.git"]) {
+    for (const mode of ["check", "run"]) {
+      const r = await write(rel, mode);
+      assert.equal(r.ok, false, rel + " " + mode);
+      assert.match(r.text, /these tools do not write it/, rel + " " + mode);
+    }
+    assert.ok(!fs.existsSync(path.join(dir, ...rel.split("/"))), rel + " was not created");
+  }
+  assert.match((await write("wt/.git", "check")).text, /Git link file/);
+  assert.match((await write("gd/config", "check")).text, /Git's own configuration/);
+  assert.match((await write("gd/hooks/pre-commit", "check")).text, /Git hook/);
+  // the names a Git folder lets the user choose, and the same names elsewhere, are written
+  for (const rel of ["gd/refs/heads/config", "gd/objects/config", "gd/info/exclude", "gd/notes.txt", "wt/config.txt", "wt/hooks.md", "src/config",
+    "src/hooks/useThing.js", "nogit/config", "nogit/hooks/x", "headonly/config", "headonly/hooks/x", "config", "proj/hooks/pre-commit"]) {
+    for (const mode of ["check", "run"]) {
+      const r = await write(rel, mode);
+      assert.equal(r.ok, true, rel + " " + mode + ": " + r.text);
+    }
+  }
+  assert.ok(fs.existsSync(path.join(dir, "gd", "refs", "heads", "config")));
+  // the hook folders by convention are refused whatever is above them
+  for (const rel of [".husky/pre-commit", "proj/.githooks/pre-push", ".husky/_/husky.sh", ".devcontainer/devcontainer.json", ".vscode/launch.json",
+    ".vscode/settings.json", ".bash_aliases"]) {
+    const r = await write(rel, "check");
+    assert.equal(r.ok, false, rel);
+    assert.match(r.text, /these tools do not write it/, rel);
+  }
+  const edit = await wt.runWriteTool("edit_file", { path: path.join(dir, "gd", "config"), old_text: "x", new_text: "y" }, opts("check"));
+  assert.equal(edit.ok, false);
+  assert.match(edit.text, /Git's own configuration|these tools do not write it/);
+  // what is looked at is the real place too: a link to a Git folder's hooks gives the same answer
+  if (link(path.join(dir, "gd", "hooks"), path.join(dir, "src", "linked-hooks"))) {
+    const r = await write("src/linked-hooks/pre-push", "check");
+    assert.equal(r.ok, false, r.text);
+  }
 });
 
 test("the script extensions are listed for the callers that decide when to ask", () => {

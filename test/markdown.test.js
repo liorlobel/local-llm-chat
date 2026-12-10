@@ -292,6 +292,62 @@ test("a backslash before punctuation escapes it, as in CommonMark", () => {
     '<div class="tablewrap"><table><thead><tr><th>x_y</th><th>b</th></tr></thead><tbody><tr><td>1*2</td><td>3</td></tr></tbody></table></div>');
 });
 
+test("a Windows path in prose keeps its backslashes, and the escapes around it still work", () => {
+  const paths = ["C:\\Users\\me\\file.txt", "C:\\Users\\x\\.ssh\\id_rsa", "C:\\$Recycle.Bin", "C:\\Users\\x\\_internal", "c:\\\\Users\\\\x",
+    "\\\\server\\share\\dir", "\\\\srv\\a\\_b\\.c", "%APPDATA%\\x\\.y", "%USERPROFILE%\\_z", "~\\docs\\_notes", "~\\.claude"];
+  for (const p of paths) {
+    assert.equal(render(p), "<p>" + p + "</p>", p);
+    assert.equal(render("Open " + p + " now."), "<p>Open " + p + " now.</p>", p);
+    assert.equal(render("(" + p + ")"), "<p>(" + p + ")</p>", p);
+    assert.equal(render("**" + p + "**"), "<p><strong>" + p + "</strong></p>", p);
+    assert.equal(render("- " + p + "\n- b"), "<ul><li>" + p + "</li><li>b</li></ul>", p);
+    assert.equal(render("1. " + p), "<ol><li>" + p + "</li></ol>", p);
+    assert.equal(render("# " + p), "<h1>" + p + "</h1>", p);
+    assert.equal(render("> " + p), "<blockquote><p>" + p + "</p></blockquote>", p);
+    assert.equal(render("| a |\n|---|\n| " + p + " |"),
+      '<div class="tablewrap"><table><thead><tr><th>a</th></tr></thead><tbody><tr><td>' + p + "</td></tr></tbody></table></div>", p);
+    assert.equal(render("[" + p + "](https://e.com/x)"), "<p>" + link("https://e.com/x", p) + "</p>", p);
+  }
+  // a trailing backslash, a path next to a code span, and a path with an escape after it on the line
+  assert.equal(render("(see C:\\Users\\me\\)."), "<p>(see C:\\Users\\me\\).</p>");
+  assert.equal(render("C:\\a\\_b`x`"), "<p>C:\\a\\_b<code>x</code></p>");
+  assert.equal(render("Copy C:\\Users\\me\\_x to \\$5 now"), "<p>Copy C:\\Users\\me\\_x to $5 now</p>");
+  // a space in the path goes on when the next word has a backslash after its first character
+  const spaced = ["C:\\Program Files\\App\\.config", "C:\\Program Files\\Python312\\_internal\\x.dll", "\\\\srv\\My Share\\_x\\.y", "%ProgramData%\\My App\\_log\\"];
+  for (const p of spaced) {
+    assert.equal(render(p), "<p>" + p + "</p>", p);
+    assert.equal(render("(" + p + ")"), "<p>(" + p + ")</p>", p);
+    assert.equal(render("see " + p + " now, \\$5"), "<p>see " + p + " now, $5</p>", p);
+    assert.equal(render("**" + p + "**"), "<p><strong>" + p + "</strong></p>", p);
+    assert.equal(render("- " + p + "\n- b"), "<ul><li>" + p + "</li><li>b</li></ul>", p);
+    assert.equal(render("| a |\n|---|\n| " + p + " |"),
+      '<div class="tablewrap"><table><thead><tr><th>a</th></tr></thead><tbody><tr><td>' + p + "</td></tr></tbody></table></div>", p);
+  }
+  assert.equal(render("(C:\\Program Files\\App\\)"), "<p>(C:\\Program Files\\App\\)</p>");
+  // ... and only then: what comes after a path and a space is read as CommonMark reads it
+  assert.equal(render("C:\\a\\b \\$5 and C:\\c\\d \\_x"), "<p>C:\\a\\b $5 and C:\\c\\d _x</p>");
+  assert.equal(render("C:\\Users\\me and snake\\_case"), "<p>C:\\Users\\me and snake_case</p>");
+  // (the known limit: a word with no backslash in it ends the path, so a name with a space between two
+  // folders, as in "Program Files (x86)", is not followed)
+  assert.equal(render("C:\\Program Files (x86)\\App\\_x"), "<p>C:\\Program Files (x86)\\App_x</p>");
+  // a long run of words with backslashes is one path, in no more time than anything else
+  const [, msLong] = timed(() => render("C:\\a" + " b\\c".repeat(20000) + " \\$5" + " C:\\a".repeat(5000)));
+  assert.ok(msLong < 500, "took " + msLong.toFixed(0) + " ms");
+  // in backticks nothing is read as an escape either
+  assert.equal(render("`C:\\Users\\x\\.ssh` and `%APPDATA%\\_x`"), "<p><code>C:\\Users\\x\\.ssh</code> and <code>%APPDATA%\\_x</code></p>");
+  // what is not a path is still read as CommonMark reads it
+  assert.equal(render("costs \\$5 and snake\\_case"), "<p>costs $5 and snake_case</p>");
+  assert.equal(render("about ~\\$5"), "<p>about ~$5</p>");
+  assert.equal(render("see foo:\\_bar"), "<p>see foo:_bar</p>");
+  assert.equal(render("a\\\\b\\\\c"), "<p>a\\b\\c</p>");
+  // (a regex in prose is not guessed at: in backticks it is kept as it is, outside them \. is a dot)
+  assert.equal(render("regex \\d+\\.\\d+"), "<p>regex \\d+.\\d+</p>");
+  assert.equal(render("regex `\\d+\\.\\d+`"), "<p>regex <code>\\d+\\.\\d+</code></p>");
+  // long runs of the characters a path starts with take no longer than anything else
+  const [, ms] = timed(() => render(("%ab".repeat(5000) + "\\\\" + "a".repeat(5000) + " C:".repeat(2000) + " \\\\a".repeat(2000) + " ~").repeat(5)));
+  assert.ok(ms < 500, "took " + ms.toFixed(0) + " ms");
+});
+
 test("a code span inside a formula keeps its text and no placeholder leaks", () => {
   assert.equal(render("Inline `code` in $x `y` z$ formula"), "<p>Inline <code>code</code> in $x <code>y</code> z$ formula</p>");
   assert.equal(render("$x `y` z$"), "<p>$x <code>y</code> z$</p>");
@@ -299,7 +355,7 @@ test("a code span inside a formula keeps its text and no placeholder leaks", () 
   assert.equal(render("$$`a`$$ and `b`"), "<p>$$<code>a</code>$$ and <code>b</code></p>");
 
   const pieces = ["$", "$$", "\\(", "\\)", "\\[", "\\]", "`", "``", "```", "x", "^2", "\\frac{a}{b}", " ", "\n", "\\$", "\\text{a}", "$5", "*",
-    "_", "\\", "[a](http://e.com)", "[", "](http://e.com)", "|", "\\\\", "\\_", "# "];
+    "_", "\\", "[a](http://e.com)", "[", "](http://e.com)", "|", "\\\\", "\\_", "# ", "\\foo", "C:\\", "~\\", "%A%\\", "\\\\s\\"];
   let state = 0x1badf00d;
   const random = () => {
     state = (state + 0x6d2b79f5) | 0;
@@ -396,6 +452,60 @@ test("a display formula that spans lines and is not understood stays exactly as 
   assert.equal(render("$$\\unknown{x} \\\\ y$$"), "<p>$$\\unknown{x} \\\\ y$$</p>");
   assert.equal(render("\\[\\foo \\{x\\}\\]"), "<p>\\[\\foo \\{x\\}\\]</p>");
   assert.match(render("$$\n\\frac{a}{b}\n$$"), /^<div class="math-block">/);
+});
+
+test("a display formula that is not understood stays as typed inside a compact list item too", () => {
+  // text before it keeps the line break between them
+  assert.equal(render("1. First step:\n   $$\n   \\boxed{x} \\\\ y\n   $$\n2. Second"),
+    "<ol><li>First step:<br>$$<br>\\boxed{x} \\\\ y<br>$$</li><li>Second</li></ol>");
+  assert.equal(render("- a\n  \\[\n  \\foo \\{x\\}\n  \\]"), "<ul><li>a<br>\\[<br>\\foo \\{x\\}<br>\\]</li></ul>");
+  // two of them in a row are two lines apart, not run together
+  assert.equal(render("- $$\n  \\foo\n  $$\n  $$\n  \\bar\n  $$"), "<ul><li>$$<br>\\foo<br>$$<br>$$<br>\\bar<br>$$</li></ul>");
+  // after a block there is no break to keep; at the start of the item there is none either
+  assert.equal(render("- a\n  ```\n  x\n  ```\n  $$\n  \\foo\n  $$"), "<ul><li>a" + code("code", "x") + "$$<br>\\foo<br>$$</li></ul>");
+  assert.equal(render("- $$\n  \\foo \\{x\\}\n  $$"), "<ul><li>$$<br>\\foo \\{x\\}<br>$$</li></ul>");
+  // in a loose item it is a paragraph of its own
+  assert.equal(render("- a\n\n  $$\n  \\foo\n  $$"), "<ul><li><p>a</p><p>$$<br>\\foo<br>$$</p></li></ul>");
+  // the text after it keeps its line break too, and is still read as markdown
+  assert.equal(render("- a\n  $$\n  \\boxed{x}\n  $$\n  after text\n- b"), "<ul><li>a<br>$$<br>\\boxed{x}<br>$$<br>after text</li><li>b</li></ul>");
+  assert.equal(render("- $$\n  \\f\n  $$\n  *x* \\$5\n  more"), "<ul><li>$$<br>\\f<br>$$<br><em>x</em> $5<br>more</li></ul>");
+  assert.equal(render("1. a\n   \\[\n   \\foo\n   \\]\n   b\n   $$\n   \\bar\n   $$\n   c"),
+    "<ol><li>a<br>\\[<br>\\foo<br>\\]<br>b<br>$$<br>\\bar<br>$$<br>c</li></ol>");
+  // but no break after a block of another kind, or before a list: they are blocks of their own
+  assert.equal(render("- a\n  $$\n  \\foo\n  $$\n  - n"), "<ul><li>a<br>$$<br>\\foo<br>$$<ul><li>n</li></ul></li></ul>");
+  assert.equal(render("- a\n  ```\n  x\n  ```\n  after"), "<ul><li>a" + code("code", "x") + "after</li></ul>");
+  assert.equal(render("- a\n  # h\n  after"), "<ul><li>a<h1>h</h1>after</li></ul>");
+});
+
+test("a display formula that is not understood keeps its backslashes when it is never closed, or closed with text after it", () => {
+  // a reply that is still streaming, or was cut off: the lines of the paragraph
+  assert.equal(render("Here:\n$$\n\\begin{foo} x \\\\ y"), "<p>Here:</p>\n<p>$$<br>\\begin{foo} x \\\\ y</p>");
+  assert.equal(render("\\[\n\\foo \\{x\\}"), "<p>\\[<br>\\foo \\{x\\}</p>");
+  assert.equal(render("$$\n\\foo <b> &"), "<p>$$<br>\\foo &lt;b&gt; &amp;</p>");
+  assert.equal(render("- a\n  $$\n  \\foo \\\\ b"), "<ul><li>a<br>$$<br>\\foo \\\\ b</li></ul>");
+  // ... and only that paragraph: what follows a blank line is markdown again
+  assert.equal(render("$$\n\\foo \\\\ y\n\nAfter *this* \\$5"), "<p>$$<br>\\foo \\\\ y</p>\n<p>After <em>this</em> $5</p>");
+  // a closing line with text after it is typed too, the text included
+  assert.equal(render("$$\n\\foo \\\\ bar\n$$ trailing"), "<p>$$<br>\\foo \\\\ bar<br>$$ trailing</p>");
+  assert.equal(render("\\[\n\\foo \\{x\\}\n\\] and *more*"), "<p>\\[<br>\\foo \\{x\\}<br>\\] and *more*</p>");
+  assert.equal(render("$$\n\\foo \\\\ bar\n$$ trailing\nnext *line* \\$5"), "<p>$$<br>\\foo \\\\ bar<br>$$ trailing</p>\n<p>next <em>line</em> $5</p>");
+  assert.equal(render("$$ a \\\\\n\\foo\n$$ trailing"), "<p>$$ a \\\\<br>\\foo<br>$$ trailing</p>");
+  // a closer after a blank line is not this formula's
+  assert.equal(render("$$\n\\foo \\\\ y\n\nthen 5$$ and *x*"), "<p>$$<br>\\foo \\\\ y</p>\n<p>then 5$$ and <em>x</em></p>");
+  // a line that only starts with the characters, and has text after them, is not taken for a formula
+  assert.equal(render("\\[draft] first\n*second*"), "<p>[draft] first<br><em>second</em></p>");
+  assert.equal(render("$$ is money\n*x* \\_y"), "<p>$$ is money<br><em>x</em> _y</p>");
+  // a code block under a stray opener is still a code block: a fence ends the run of typed lines
+  assert.equal(render("$$\n```js\nx\n```"), "<p>$$</p>\n" + code("js", "x"));
+  assert.equal(render("\\[\n\\foo \\{x\\}\n~~~\ny\n~~~\nafter *x*"), "<p>\\[<br>\\foo \\{x\\}</p>\n" + code("code", "y") + "\n<p>after <em>x</em></p>");
+  assert.equal(render("- a\n  $$\n  ```\n  x\n  ```"), "<ul><li>a<br>$$" + code("code", "x") + "</li></ul>");
+  // (a line of backticks that is no fence, since its info string has one, is text like the rest)
+  assert.equal(render("$$\n\\foo \\\\\n``` a`b\n\\bar \\{"), "<p>$$<br>\\foo \\\\<br>``` a`b<br>\\bar \\{</p>");
+  // many openers, or long paragraphs with none closed, are no slower than anything else
+  for (const src of ["$$ a\n".repeat(50000), "\\[\n\\foo\n".repeat(30000), "$$\n\\foo\n\n".repeat(20000), "$$\n".repeat(50000)]) {
+    const [, ms] = timed(() => render(src));
+    assert.ok(ms < 1500, JSON.stringify(src.slice(0, 12)) + " took " + ms.toFixed(0) + " ms");
+  }
 });
 
 test("an escaped backtick is a plain backtick, also when two of them pair up", () => {

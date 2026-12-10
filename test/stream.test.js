@@ -370,3 +370,74 @@ test("the chat request carries a User-Agent and an Accept, as fetch's did", asyn
   assert.match(seen.accept, /application\/json/);
   assert.equal(seen["content-type"], "application/json");
 });
+
+// fetch asked for gzip and decoded the answer. The request made without it asks for none, and
+// still decodes one from a server or proxy that compresses unasked (allowed when the header is
+// absent), instead of reading the compressed bytes as text.
+test("the chat request asks for no compression, and a server that compresses anyway is decoded", async (t) => {
+  const zlib = require("zlib");
+  let seen = null;
+  const plain = await custom(t, (req, res) => { seen = req.headers; sseHead(res); res.end(chunk("ok") + "data: [DONE]\n\n"); });
+  assert.deepEqual((await turn(plain.url, "openai")).errors, []);
+  assert.equal(seen["accept-encoding"], "identity");
+
+  const codecs = { gzip: zlib.gzipSync, deflate: zlib.deflateSync, br: zlib.brotliCompressSync, "x-gzip": zlib.gzipSync, "gzip, br": (b) => zlib.brotliCompressSync(zlib.gzipSync(b)) };
+  for (const [coding, pack] of Object.entries(codecs)) {
+    // a stream
+    let s = await custom(t, (req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Encoding": coding });
+      res.end(pack(Buffer.from(chunk("Hel") + chunk("lo") + "data: [DONE]\n\n")));
+    });
+    let r = await turn(s.url, "openai");
+    assert.deepEqual([r.text, r.errors, r.done.length], ["Hello", [], 1], coding + " stream");
+    // one JSON body, as a server that ignored stream:true sends
+    s = await custom(t, (req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": coding });
+      res.end(pack(Buffer.from(JSON.stringify({ message: { role: "assistant", content: "Whole" }, done: true }))));
+    });
+    r = await turn(s.url, "ollama");
+    assert.deepEqual([r.text, r.errors, r.done.length], ["Whole", [], 1], coding + " body");
+  }
+  // an error that is compressed is readable too, with its status
+  const refusing = await custom(t, (req, res) => {
+    res.writeHead(500, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+    res.end(zlib.gzipSync(Buffer.from(JSON.stringify({ error: "model failed to load" }))));
+  });
+  assert.match((await turn(refusing.url, "openai")).errors[0], /^HTTP 500: .*model failed to load/);
+  // a coding that is not known is left as it came (and a name from Object.prototype is not one)
+  for (const coding of ["zstd", "constructor"]) {
+    const odd = await custom(t, (req, res) => { res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Encoding": coding }); res.end(chunk("raw") + "data: [DONE]\n\n"); });
+    assert.deepEqual((await turn(odd.url, "openai")).text, "raw", coding);
+  }
+});
+
+test("a compressed stream is cut by Stop at once, and one that is corrupt is an error that shows no raw bytes", async (t) => {
+  const zlib = require("zlib");
+  // Stop: a gzip stream that goes on for ever; the connection is closed on the server's side.
+  let closed = false;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Encoding": "gzip" });
+    const gz = zlib.createGzip();
+    gz.pipe(res);
+    const timer = setInterval(() => { gz.write(chunk("tick ")); gz.flush(); }, 20);
+    res.on("close", () => { closed = true; clearInterval(timer); gz.destroy(); });
+  });
+  const r = await runTurn(t, server, "openai", { stopAfterMs: 100 });
+  assert.deepEqual([r.done, r.errors], [1, []]);
+  assert.ok(r.text.startsWith("tick"), r.text);
+  assert.ok(await waitFor(() => closed, 3000), "the server saw the connection close");
+
+  // Corrupt: says gzip, is not.
+  const bad = await custom(t, (req, res) => { res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Encoding": "gzip" }); res.end("this is not gzip at all"); });
+  const e = (await turn(bad.url, "openai")).errors;
+  assert.equal(e.length, 1);
+  assert.doesNotMatch(e[0], /Unexpected response/);
+  assert.ok(!/[\x00-\x08\x0e-\x1f]/.test(e[0]), "no control characters in the message");
+
+  // The bytes of a gzip body that the server did not say was compressed are not printed.
+  const hidden = await custom(t, (req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(zlib.gzipSync(Buffer.from("a long answer ".repeat(20)))); });
+  const h = (await turn(hidden.url, "openai")).errors;
+  assert.equal(h.length, 1);
+  assert.match(h[0], /^Unexpected response from the server: \(\d+ characters that are not text\)$/);
+});

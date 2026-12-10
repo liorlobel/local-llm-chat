@@ -141,3 +141,61 @@ test("a page whose process crashed is loaded again, with a word to the user; not
   assert.doesNotMatch(main.messageBox.calls[3].detail, /stopped 3 times/);
   assert.match(main.messageBox.calls[0].detail, /last second may be lost/);
 });
+
+// ---------- the copies of the Zotero library that a stopped call leaves in the temp folder ----------
+
+// librarytools.js can remove them (sweepCopies); the app has to ask: at start-up, and when the quit
+// goes ahead (after a library worker has ended it is fileaccess-main.js: see test/library.test.js).
+test("the app sweeps the library copies at start-up, once the window is up, and when the quit goes ahead (not while a tool still runs); a sweep that fails is not the app's failure", async (t) => {
+  const { waitFor } = require("./helpers/mock-servers");
+  const L = require("../librarytools");
+  const fa = require("../fileaccess-main");
+  const real = { sweep: L.sweepCopies, running: fa.anyRunning, closeAll: fa.closeAll };
+  t.after(() => { L.sweepCopies = real.sweep; fa.anyRunning = real.running; fa.closeAll = real.closeAll; });
+  // The start-up sweep of the test before this one is still on its way (it runs one turn after
+  // the window is made).
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const calls = [];
+  let main = null;
+  let windowUp = null;
+  L.sweepCopies = (opts) => {
+    calls.push(opts === undefined ? "start-up" : JSON.stringify(opts));
+    if (windowUp === null) windowUp = !!(main && main.window());
+  };
+
+  main = await start({});
+  assert.ok(await waitFor(() => calls.length > 0, 2000), "no sweep at start-up");
+  assert.deepEqual(calls, ["start-up"]);
+  assert.equal(windowUp, true, "the window comes first");
+
+  // Nothing runs: the quit goes ahead at once, and the copies of this app are swept with it.
+  main.quit();
+  assert.deepEqual([main.quitLog, calls.slice(1)], [["quit"], ['{"all":true}']]);
+
+  // A tool still running: the quit is held back and sweeps nothing; the quit that follows does.
+  fa.anyRunning = () => true;
+  fa.closeAll = async () => {}; // the real one would also close the tools for the rest of this process
+  const main2 = await start({});
+  await waitFor(() => calls.length > 2, 2000);
+  const before = calls.length;
+  main2.quit();
+  assert.deepEqual(main2.quitLog, ["prevented"]);
+  assert.equal(calls.length, before, "a tool is still running: nothing is swept yet");
+  assert.ok(await waitFor(() => main2.quitLog.length === 2, 2000), JSON.stringify(main2.quitLog));
+  assert.deepEqual([main2.quitLog, calls.slice(before)], [["prevented", "quit"], ['{"all":true}']]);
+  fa.anyRunning = real.running;
+
+  // A second copy of the installed app opens no window and quits at once: it sweeps nothing.
+  const n = calls.length;
+  const second = await start(lock(false));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual([second.window(), calls.length], [null, n]);
+
+  // A failing sweep (a folder in use, a temp folder that is gone) never reaches the app.
+  L.sweepCopies = () => { throw new Error("the temp folder is not there"); };
+  const main3 = await start({});
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(main3.window(), "start-up went on");
+  assert.doesNotThrow(() => main3.quit());
+  assert.deepEqual(main3.quitLog, ["quit"]);
+});

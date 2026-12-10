@@ -23,8 +23,10 @@
 //    checked as the file it opens, and the file keeps its name;
 //  - only text: a name such as .pdf, .docx or .exe is refused, and so is a file whose bytes
 //    look binary (a NUL byte anywhere in a file without a BOM, not only in its first 8 KB);
-//  - not what runs by itself: a Git hook, Git's configuration, a shell or PowerShell profile, a
-//    VS Code task file and a file in a Startup folder are refused (codeBearingOf), whatever the
+//  - not what runs by itself: a Git hook (also in .husky and .githooks), Git's configuration
+//    (also in a Git folder with another name, and a .git link file), a shell or PowerShell
+//    profile, a VS Code task, settings or launch file, a dev container file and a file in a
+//    Startup folder are refused (codeBearingOf, filetools.js gitDirCode), whatever the
 //    approval says; a script (.bat, .ps1, .sh, ...) is written, and its card says it can run code;
 //  - before a file is replaced or edited, the original is copied to the app's backup folder
 //    (opts.backupDir), and the result says where;
@@ -302,8 +304,8 @@ const binaryError = (name) => new ToolError(name + " looks like a binary file, n
 
 // Files that make something run later (filetools.js codeBearing says what a name is). "Allow
 // writing for this chat" skips the approval card, so the kind that runs by itself is not written
-// at all: a Git hook, Git's configuration, a shell or PowerShell profile, a VS Code task file, a
-// file in a Startup folder. A change there runs outside this app, and no review of the project
+// at all: a Git hook, Git's configuration, a shell or PowerShell profile, a VS Code task, settings
+// or launch file, a dev container file, a file in a Startup folder. A change there runs outside this app, and no review of the project
 // looks at it. A script (.bat, .ps1, .sh, ...) is written like any text, and its card says that
 // it can run code. Of the paths given (the name as typed, and where it really is) the worst counts.
 function codeBearingOf(...paths) {
@@ -405,7 +407,7 @@ async function checkRealFolder(real, ctx) {
   if (!root) throw new ToolError(ft.OUTSIDE_MSG);
   if (ctx.denyDirs.some((d) => ft.isInside(real, d))) throw new ToolError(ft.APP_DATA_MSG);
   const rel = path.relative(root.real, real);
-  if (rel && rel.split(path.sep).some((n) => ft.isPrivateName(n, true))) throw new ToolError(ft.PRIVATE_MSG);
+  if (rel && rel.split(path.sep).some((n, i, all) => ft.isPrivateName(n, true, path.join(root.real, ...all.slice(0, i))))) throw new ToolError(ft.PRIVATE_MSG);
 }
 
 // The nearest folder on the way to dir that exists, checked by its real path, and the names
@@ -521,7 +523,7 @@ async function resolveForWrite(input, ctx, exts) {
   const names = ft.namesOf(abs).slice(ft.namesOf(base.text).length);
   if (!names.length) throw new ToolError(abs + (base.root.writable ? " is a folder you may write in, not a file." : " is a folder, not a file."));
   for (let i = 0; i < names.length; i++) {
-    if (ft.isPrivateName(names[i], i < names.length - 1)) throw new ToolError(ft.PRIVATE_MSG);
+    if (ft.isPrivateName(names[i], i < names.length - 1, path.join(base.text, ...names.slice(0, i)))) throw new ToolError(ft.PRIVATE_MSG);
     if (IS_WIN && DEVICE_BASE.test(names[i])) {
       throw new ToolError("'" + names[i] + "' starts with a name Windows reserves for a device (CON, PRN, AUX, NUL, COM1-9, " +
         "LPT1-9), so it is not used for a file. Choose another name.");
@@ -561,7 +563,7 @@ async function resolveForWrite(input, ctx, exts) {
     try { real = await fsp.realpath(abs); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")."); }
     await checkRealFolder(path.dirname(real), ctx);
     if (ctx.denyDirs.some((d) => ft.isInside(real, d))) throw new ToolError(ft.APP_DATA_MSG);
-    if (ft.isPrivateName(path.basename(real), st.isDirectory())) throw new ToolError(ft.PRIVATE_MSG);
+    if (ft.isPrivateName(path.basename(real), st.isDirectory(), path.dirname(real))) throw new ToolError(ft.PRIVATE_MSG);
     if (st.isDirectory()) throw new ToolError(real + " is a folder, not a file.");
     if (!st.isFile()) throw new ToolError(real + " is not a regular file.");
     const realKind = ft.kindOf(path.basename(real));
@@ -578,7 +580,8 @@ async function resolveForWrite(input, ctx, exts) {
     target = path.join(folder.real, ...folder.missing, typed);
   }
   // And by where the file really is: a folder that is a link to a hooks folder, another name for a file.
-  const code = codeBearingOf(abs, target);
+  // A Git folder with another name (a .git link file points at one) is known by what it holds.
+  const code = (await ft.gitDirCode(abs, target)) || codeBearingOf(abs, target);
   refuseAutorun(code, target);
   await checkWritable(target, ctx);
   return { target, name: path.basename(target), st, folder, code };
@@ -1050,7 +1053,7 @@ async function writeFileTool(args, ctx, opts) {
           Object.assign(card, d);
           // The card says what it leaves out: lines that did not fit, and lines cut short.
           const more = [];
-          if (d.diffCut) more.push(CUT_ROWS_WARNING);
+          if (d.diffCut || d.diffCutRemoved || d.diffCutAdded) more.push(CUT_ROWS_WARNING);
           if (longLines) more.push(CUT_LINES_WARNING);
           if (more.length) card.warnings = (card.warnings || []).concat(more);
         }
@@ -1171,9 +1174,12 @@ async function editFileTool(args, ctx, opts) {
     oldEncoding: enc.label,
     diff: shownDiff.rows,
   };
-  // The card says what it leaves out: lines that did not fit, and lines cut short.
+  // The card says what it leaves out: lines that did not fit (every one of them counted by a
+  // marker row, on this card), and lines cut short.
   if (shownDiff.cut) {
     card.diffCut = shownDiff.cut;
+    if (shownDiff.cutRemoved) card.diffCutRemoved = shownDiff.cutRemoved;
+    if (shownDiff.cutAdded) card.diffCutAdded = shownDiff.cutAdded;
     warnings.push(CUT_ROWS_WARNING);
   }
   if (shownDiff.longLines) warnings.push(CUT_LINES_WARNING);
@@ -1238,12 +1244,54 @@ const CUT_LINES_WARNING = "Some lines are longer than the card can show, so only
 const CUT_ROWS_WARNING = "Not all of this change is shown: the card has room for only some of the lines, and a marker says " +
   "how many are not shown. Open \"Arguments as sent\" to see more of it, or deny if that is not enough to decide.";
 
+// How many of a budget of rows each side of a change may use: all of a side that is short, and
+// about half each when both are long, so that neither side is left out because the other came
+// first. Returns [rows for the removed lines, rows for the added lines]; budget is at least 2.
+function shareBudget(nOld, nNew, budget) {
+  if (nOld + nNew <= budget) return [nOld, nNew];
+  if (nOld <= budget / 2) return [nOld, budget - nOld];
+  if (nNew <= budget / 2) return [budget - nNew, nNew];
+  const half = Math.floor(budget / 2);
+  return [half, budget - half];
+}
+
+// The first rows of a run of changed lines that fit in share rows, the last of them a marker
+// that says how many lines of the run are not shown. Returns { rows, left }.
+function cutRun(rows, share, what) {
+  if (rows.length <= share) return { rows, left: 0 };
+  const shown = rows.slice(0, Math.max(0, share - 1));
+  const left = rows.length - shown.length;
+  shown.push({ n: null, t: " ", text: "[... " + left.toLocaleString("en-US") + " more " + what + " lines]", marker: true });
+  return { rows: shown, left };
+}
+
+// The unchanged lines beside a change: the two nearest the change are shown, and a marker row
+// says how many others there are (up to four lines are all shown: a marker for one or two would
+// hardly save a row). The nearest are the last of the lines before a change, the first of those
+// after.
+function squeezeContext(rows, nearest) {
+  if (rows.length <= 4) return rows;
+  const marker = { n: null, t: " ", text: "[... " + (rows.length - 2).toLocaleString("en-US") + " unchanged lines]", marker: true };
+  return nearest === "last" ? [marker].concat(rows.slice(-2)) : rows.slice(0, 2).concat(marker);
+}
+
+// Where two lines first differ.
+function firstDifference(a, b) {
+  let c = 0;
+  while (c < a.length && c < b.length && a.charCodeAt(c) === b.charCodeAt(c)) c++;
+  return c;
+}
+
 // The changed lines for the approval card: a few lines before, the old lines with "-", the
-// new ones with "+", a few after. start and end are where old_text is in text. The rows are
-// limited (WRITE_LIMITS.diffLines): when the old and the new lines do not both fit, each
-// side gets about half, so that the new lines are never left out because the old ones came
+// new ones with "+", a few after. start and end are where old_text is in text. Lines that are
+// the same at the start and at the end of old_text and new_text (a model that quotes a block to
+// change one line in it) are context, not changes: the two nearest the change are shown, and a
+// marker row says how many others there are, so that the rows go to the lines that change. The
+// rows are limited (WRITE_LIMITS.diffLines): when the old and the new lines do not both fit,
+// each side gets about half, so that the new lines are never left out because the old ones came
 // first, and a marker row says how many lines of a side are left out. Returns { rows, cut,
-// longLines }: the rows, how many lines are not shown, and how many shown lines are cut short.
+// cutRemoved, cutAdded, longLines }: the rows, how many lines are not shown (and how many of
+// them are removed and how many added), and how many shown lines are cut short.
 function diffLines(text, start, end, put) {
   const before = text.slice(0, start);
   const startLine = before.split("\n").length;
@@ -1253,51 +1301,74 @@ function diffLines(text, start, end, put) {
   const newBlock = text.slice(lineStart, start) + put + text.slice(end, lineEndAt === -1 ? text.length : lineEndAt);
   const strip = (l) => (l.endsWith("\r") ? l.slice(0, -1) : l);
   const all = ft.splitLines(text);
-  const column = start - lineStart; // where the change starts in the first line of both blocks
-  const head = [];
-  for (let n = Math.max(1, startLine - 2); n < startLine; n++) head.push({ n, t: " ", text: all[n - 1] });
-  const olds = oldBlock.split("\n").map((l, k) => ({ n: startLine + k, t: "-", text: strip(l), focus: k ? 0 : column }));
-  const news = newBlock.split("\n").map((l, k) => ({ n: null, t: "+", text: strip(l), focus: k ? 0 : column }));
-  const oldEnd = startLine + olds.length - 1;
-  const tail = [];
-  for (let n = oldEnd + 1; n <= Math.min(all.length, oldEnd + 2); n++) tail.push({ n, t: " ", text: all[n - 1] });
-
-  // How many rows each side may use.
-  const budget = Math.max(2, WRITE_LIMITS.diffLines - head.length - tail.length);
-  let shareOld = olds.length;
-  let shareNew = news.length;
-  if (olds.length + news.length > budget) {
-    if (olds.length <= budget / 2) { shareNew = budget - olds.length; }
-    else if (news.length <= budget / 2) { shareOld = budget - news.length; }
-    else { shareOld = Math.floor(budget / 2); shareNew = budget - shareOld; }
+  const olds = oldBlock.split("\n").map(strip);
+  const news = newBlock.split("\n").map(strip);
+  // The final newline of the file ends its last line; it does not start another, empty one. Not
+  // when the edit takes that newline away (new_text does not end with one): that is a change of
+  // the file, and it stays on the card as a removed empty line, as on write_file's.
+  if (lineEndAt === -1 && end === text.length && text.endsWith("\n")) {
+    const after = text.slice(0, start) + put;
+    if (after === "" || after.endsWith("\n")) {
+      if (olds.length > 1) olds.pop();
+      if (news.length && news[news.length - 1] === "" && (news.length > 1 || put === "")) news.pop();
+    }
   }
-  let hidden = 0;
-  const side = (rows, share, what) => {
-    if (rows.length <= share) return rows;
-    const shown = rows.slice(0, Math.max(0, share - 1));
-    const left = rows.length - shown.length;
-    hidden += left;
-    shown.push({ n: null, t: " ", text: "[... " + left.toLocaleString("en-US") + " more " + what + " lines]", marker: true });
-    return shown;
-  };
-  const out = head.concat(side(olds, shareOld, "removed"), side(news, shareNew, "added"), tail);
+  // The lines that are the same at the start and at the end of both sides are not changes.
+  let same = 0;
+  while (same < olds.length && same < news.length && olds[same] === news[same]) same++;
+  let sameEnd = 0;
+  while (sameEnd < olds.length - same && sameEnd < news.length - same && olds[olds.length - 1 - sameEnd] === news[news.length - 1 - sameEnd]) sameEnd++;
+
+  const context = (n, line) => ({ n, t: " ", text: line });
+  const lead = [];
+  for (let n = Math.max(1, startLine - 2); n < startLine; n++) lead.push(context(n, all[n - 1]));
+  for (let k = 0; k < same; k++) lead.push(context(startLine + k, olds[k]));
+  const oldEnd = startLine + olds.length - 1;
+  const trail = [];
+  for (let k = olds.length - sameEnd; k < olds.length; k++) trail.push(context(startLine + k, olds[k]));
+  for (let n = oldEnd + 1; n <= Math.min(all.length, oldEnd + 2); n++) trail.push(context(n, all[n - 1]));
+  const above = squeezeContext(lead, "last");
+  const below = squeezeContext(trail, "first");
+
+  const midOld = olds.slice(same, olds.length - sameEnd).map((l, k) => ({ n: startLine + same + k, t: "-", text: l, focus: k < news.length - same - sameEnd ? firstDifference(l, news[same + k]) : 0 }));
+  const midNew = news.slice(same, news.length - sameEnd).map((l, k) => ({ n: null, t: "+", text: l, focus: k < olds.length - same - sameEnd ? firstDifference(l, olds[same + k]) : 0 }));
+  // How many rows each side may use.
+  const budget = Math.max(2, WRITE_LIMITS.diffLines - above.length - below.length);
+  const [shareOld, shareNew] = shareBudget(midOld.length, midNew.length, budget);
+  const removed = cutRun(midOld, shareOld, "removed");
+  const added = cutRun(midNew, shareNew, "added");
+  const out = above.concat(removed.rows, added.rows, below);
   let longLines = 0;
   const rows = out.map((d) => {
     const c = d.marker ? { text: d.text, cut: false } : cardLine(d.text, d.focus || 0);
     if (c.cut) longLines++;
     return { n: d.n, t: d.t, text: c.text };
   });
-  return { rows, cut: hidden, longLines };
+  return { rows, cut: removed.left + added.left, cutRemoved: removed.left, cutAdded: added.left, longLines };
 }
 
 // What write_file changes in a file it replaces, for the approval card: the lines that differ,
 // with two lines around each change, in the shape of edit_file's diff ({ n, t, text }: the
-// old line's number for " " and "-", null for "+"). Returns { diff, diffCut } where diffCut is
-// how many lines did not fit, and { diff: [] } when nothing changes.
+// old line's number for " " and "-", null for "+"). The rows are limited
+// (WRITE_LIMITS.diffLines). A change too long for the rows that are left is cut so that its
+// removed and its added lines both show, about half the rows each, and a marker row at the end
+// of each says how many lines of that side are not shown. Returns { diff, diffCut } and, when
+// changed lines are not on the card, { diffCutRemoved, diffCutAdded }: these are the lines of
+// changes (removed and added, never the context, the "..." rows or the empty line after a
+// final newline) that are not shown. diffCut counts those that no marker row counts, the lines
+// of the changes after the last row of the card, which the card ends with ("[... N more
+// lines]"); diffCutRemoved and diffCutAdded count all that are not shown, those of the markers
+// too. { diff: [] } when nothing changes.
 function replaceDiff(oldText, newText) {
   const strip = (l) => (l.endsWith("\r") ? l.slice(0, -1) : l);
-  const a = oldText.split("\n").map(strip);
-  const b = newText.split("\n").map(strip);
+  const a = oldText === "" ? [] : oldText.split("\n").map(strip);
+  const b = newText === "" ? [] : newText.split("\n").map(strip);
+  // The final newline ends the last line; it does not start another, empty one. (When only one of
+  // the texts has it, the change of it is shown, as an empty line.)
+  const aEnds = a.length > 1 && a[a.length - 1] === "";
+  const bEnds = b.length > 1 && b[b.length - 1] === "";
+  if (aEnds && (bEnds || !b.length)) a.pop();
+  if (bEnds && (aEnds || !a.length)) b.pop();
   let s = 0;
   while (s < a.length && s < b.length && a[s] === b[s]) s++;
   let ea = a.length;
@@ -1364,20 +1435,62 @@ function replaceDiff(oldText, newText) {
     k = e2;
   }
   const out = [];
-  const isCut = []; // for each row of out: whether its text was cut short
   let gap = false;
   all.forEach((o, k) => {
     if (!near[k]) { gap = true; return; }
-    if (gap && out.length) { out.push({ n: null, t: " ", text: "..." }); isCut.push(false); }
+    if (gap && out.length) out.push({ n: null, t: " ", text: "...", cut: false });
     gap = false;
     const c = cardLine(o[2], focus[k]);
-    out.push({ n: o[1] === null ? null : o[1] + 1, t: o[0], text: c.text });
-    isCut.push(c.cut);
+    out.push({ n: o[1] === null ? null : o[1] + 1, t: o[0], text: c.text, cut: c.cut });
   });
-  const cut = Math.max(0, out.length - WRITE_LIMITS.diffLines);
-  const res = { diff: out.slice(0, WRITE_LIMITS.diffLines), diffCut: cut };
+
+  // The rows that fit, in the order of the file. A run of changes that does not fit in what is
+  // left of the rows gets it shared between its removed and its added lines (one row of each
+  // side is its marker); with room for less than a line and a marker of each side it is left,
+  // with everything after it, to the count at the end of the card.
+  const limit = WRITE_LIMITS.diffLines;
+  const shown = [];
+  let goneOld = 0;
+  let goneNew = 0;
+  let uncounted = 0;
+  let i = 0;
+  while (i < out.length) {
+    if (out[i].t === " ") {
+      if (shown.length >= limit) break;
+      shown.push(out[i++]);
+      continue;
+    }
+    let e = i;
+    while (e < out.length && out[e].t !== " ") e++;
+    const run = out.slice(i, e);
+    const room = limit - shown.length;
+    if (run.length <= room) {
+      for (const r of run) shown.push(r);
+      i = e;
+      continue;
+    }
+    const olds = run.filter((r) => r.t === "-");
+    const news = run.filter((r) => r.t === "+");
+    if (room < (olds.length && news.length ? 4 : 2)) break;
+    const [shareOld, shareNew] = shareBudget(olds.length, news.length, room);
+    const removed = cutRun(olds, shareOld, "removed");
+    const added = cutRun(news, shareNew, "added");
+    for (const r of removed.rows.concat(added.rows)) shown.push(r);
+    goneOld += removed.left;
+    goneNew += added.left;
+    i = e;
+  }
+  for (; i < out.length; i++) {
+    if (out[i].t === "-") goneOld++;
+    else if (out[i].t === "+") goneNew++;
+    else continue;
+    uncounted++;
+  }
+  const res = { diff: shown.map((r) => ({ n: r.n, t: r.t, text: r.text })), diffCut: uncounted };
+  if (goneOld) res.diffCutRemoved = goneOld;
+  if (goneNew) res.diffCutAdded = goneNew;
   // Only the lines that are on the card count.
-  const longLines = isCut.slice(0, WRITE_LIMITS.diffLines).filter(Boolean).length;
+  const longLines = shown.filter((r) => r.cut).length;
   if (longLines) res.longLines = longLines;
   return res;
 }

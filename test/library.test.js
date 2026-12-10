@@ -630,6 +630,45 @@ test("the app: the setting needs a library, the tools are offered only when it i
   });
 });
 
+// A call that Stop (or the time limit) ends half way cannot remove its private copy of the library:
+// the thread is stopped where it is. The app removes it once the thread has exited, so that
+// nothing of the user's database stays in the temp folder (fileaccess-main.js runInWorker).
+test("a library call ended half way by Stop leaves no copy of the database in the temp folder; a call that ends by itself leaves none either", T, async (t) => {
+  const { waitFor } = require("./helpers/mock-servers");
+  const fa = require("../fileaccess-main");
+  const lib = makeLibrary(t);
+  // The worker thread makes its folder in os.tmpdir(), which these variables decide (the
+  // worker gets the environment of this process when it starts).
+  const was = {};
+  for (const k of ["TEMP", "TMP", "TMPDIR"]) { was[k] = process.env[k]; process.env[k] = lib.tmp; }
+  t.after(() => { for (const k of Object.keys(was)) { if (was[k] === undefined) delete process.env[k]; else process.env[k] = was[k]; } });
+  const ours = () => fs.readdirSync(lib.tmp).filter((n) => n.startsWith("llmchat_zotero_"));
+
+  // A call that runs to its end: its own cleanup, nothing left, and the sweep after its exit has
+  // nothing to do (and does no harm).
+  const ok = await fa.runInWorker("lib-done", "list_library_collections", {}, { libraryDir: lib.dir }, 30000);
+  assert.equal(ok.ok, true, ok.text);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(ours(), []);
+
+  // A library whose database takes a while to copy; Stop comes as soon as the call has made its folder.
+  const big = path.join(lib.dir, "zotero.sqlite");
+  fs.writeFileSync(big, "");
+  fs.truncateSync(big, 300 * 1024 * 1024);
+  const call = fa.runInWorker("lib-stop", "search_library", { query: "Fusobacterium" }, { libraryDir: lib.dir }, 30000);
+  assert.ok(await waitFor(() => ours().length > 0, 10000), "the call made its folder");
+  await main.invoke("tools:cancel", "lib-stop");
+  const r = await call;
+  assert.equal(r.ok, false);
+  assert.ok(await waitFor(() => ours().length === 0, 10000), "the copy of the database is still there: " + JSON.stringify(ours()));
+  // Only the folders of that thread: another one's (a call still running) is left alone.
+  const other = mkCopy(lib.tmp, "llmchat_zotero_" + process.pid + "_999999_abcdef", 1000);
+  const call2 = fa.runInWorker("lib-stop2", "list_library_collections", {}, { libraryDir: path.join(lib.dir, "missing") }, 30000);
+  await call2;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(fs.existsSync(other), "a thread that is still running keeps its folder");
+});
+
 // ---------------- the page ----------------
 
 test("the page: library calls are described, never asked about, and the checkbox sets the setting", T, async () => {

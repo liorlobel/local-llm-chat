@@ -215,7 +215,54 @@ test("shellInfo finds the platform's shell once", () => {
     assert.ok(info.kind === "bash" || info.kind === "sh", info.kind);
     assert.equal(info.exe, "/bin/" + info.kind);
   }
-  assert.ok(fs.existsSync(info.exe), info.exe);
+  // lstat, not existsSync: the pwsh.exe of a Store install is a link that existsSync cannot follow
+  assert.doesNotThrow(() => fs.lstatSync(info.exe), info.exe);
+});
+
+// The pwsh.exe of a Microsoft Store install is an app-execution alias (a reparse point in
+// WindowsApps) that fs.existsSync, which follows it, answers false for though it runs. The
+// launchers found it already; the shell tool must pick the same PowerShell, or a launcher script
+// runs under 7 and a command under 5.1 on a machine that has only the Store one.
+test("PowerShell 7 is found as a link that existsSync cannot follow (a Store alias), on PATH and in Program Files, and the launchers find the same one", winOnly, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-pwsh-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "bin");
+  const programFiles = path.join(dir, "pf");
+  fs.mkdirSync(bin);
+  fs.mkdirSync(path.join(programFiles, "PowerShell", "7"), { recursive: true });
+  fs.writeFileSync(path.join(bin, "pwsh.exe"), "");
+  fs.writeFileSync(path.join(programFiles, "PowerShell", "7", "pwsh.exe"), "");
+
+  const saved = { PATH: process.env.PATH, ProgramFiles: process.env.ProgramFiles, x86: process.env["ProgramFiles(x86)"] };
+  const realExists = fs.existsSync;
+  const cacheKey = require.resolve("../shelltools");
+  const loaded = require.cache[cacheKey];
+  t.after(() => {
+    fs.existsSync = realExists;
+    require.cache[cacheKey] = loaded;
+    process.env.PATH = saved.PATH;
+    if (saved.ProgramFiles === undefined) delete process.env.ProgramFiles; else process.env.ProgramFiles = saved.ProgramFiles;
+    if (saved.x86 === undefined) delete process.env["ProgramFiles(x86)"]; else process.env["ProgramFiles(x86)"] = saved.x86;
+  });
+  // existsSync says false for any pwsh.exe, as it does for that link, while the entry is there.
+  fs.existsSync = (p) => (/pwsh\.exe$/i.test(String(p)) ? false : realExists(p));
+  const launchers = require("../launchers");
+  const fresh = () => { delete require.cache[cacheKey]; return require("../shelltools").shellInfo(); }; // the shell is looked up once per load
+
+  process.env.ProgramFiles = path.join(dir, "no-program-files");
+  process.env["ProgramFiles(x86)"] = path.join(dir, "no-program-files-x86");
+  process.env.PATH = bin;
+  assert.deepEqual({ ...fresh() }, { kind: "pwsh", exe: path.join(bin, "pwsh.exe") }, "on PATH");
+  assert.equal(launchers.findPwsh(), path.join(bin, "pwsh.exe"));
+
+  process.env.PATH = path.join(dir, "empty");
+  process.env.ProgramFiles = programFiles;
+  assert.deepEqual({ ...fresh() }, { kind: "pwsh", exe: path.join(programFiles, "PowerShell", "7", "pwsh.exe") }, "in Program Files");
+  assert.equal(launchers.findPwsh(), path.join(programFiles, "PowerShell", "7", "pwsh.exe"));
+
+  // Nothing there at all: Windows PowerShell 5.1.
+  process.env.ProgramFiles = path.join(dir, "no-program-files");
+  assert.equal(fresh().kind, "powershell");
 });
 
 // ---------- checkCommand ----------

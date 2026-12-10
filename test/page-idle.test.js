@@ -90,6 +90,10 @@ test("the setting is a box in Settings > Local models, kept as a whole number of
   box.value = "-3";
   if (typeof box.dispatchEvent === "function") box.dispatchEvent({ type: "change", target: box });
   assert.equal(settingsOf(h).idleUnloadMin, 0);
+  // The text under the box says what counts as activity: a chat here, a load here, and a model that appears from outside.
+  const text = box.parentNode.innerHTML;
+  assert.match(text, /from another program does not count as activity/);
+  assert.match(text, /a model started outside this app \(by the tray or a script\) counts from the moment it appears/);
 });
 
 test("the menu says 'Free the GPU' for the loaded model, and after unloading offers it back first", T, async () => {

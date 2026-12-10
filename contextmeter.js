@@ -77,7 +77,10 @@
   const callsOf = (m) => (Array.isArray(m.toolCalls) ? m.toolCalls.filter((c) => c && typeof c === "object") : []);
   // The paths of the Office files attached to a user message, as lines of text, worded as
   // buildApiMessages words them (renderer.js filePathOf and fileNameOf): the path is `path`, or
-  // `file` where the importer stored it so; the name is `name`, or the end of the path.
+  // `file` where the importer stored it so; the name is `name`, or the end of the path. The
+  // words buildApiMessages puts after each line are not here (the summary transcript does not
+  // carry them): partTokens adds them where the size of a request is counted.
+  const FILE_READ_NOTE = " - read it with the file tools (read_docx, read_xlsx or read_pptx).";
   const fileLines = (m) => (Array.isArray(m.files) ? m.files : []).map((f) => {
     if (!f || typeof f !== "object" || Array.isArray(f)) return "";
     const path = typeof f.path === "string" && f.path ? f.path : typeof f.file === "string" ? f.file : "";
@@ -101,7 +104,7 @@
       n += m.role === "tool" && m.dropped === true ? DROPPED_TOKENS : textTokens(m.content);
       if (Array.isArray(m.images)) n += m.images.length * IMAGE_TOKENS;
       for (const c of callsOf(m)) n += textTokens(c.arguments);
-      n += textTokens(fileLines(m).join("\n"));
+      n += textTokens(fileLines(m).map((l) => l + FILE_READ_NOTE).join("\n"));
     }
     return n;
   }

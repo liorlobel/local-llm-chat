@@ -166,14 +166,32 @@ async function publicState(c) {
 // Whether p is a folder. Looked at without blocking the main process, and at most one look
 // per folder at a time: on a share that does not answer, a look can take half a minute.
 const looking = new Map(); // folder -> the look under way
+const lookingSince = new Map(); // folder -> when that look began
 function isFolder(p) {
   let pending = looking.get(p);
   if (!pending) {
     pending = fs.promises.stat(p).then((s) => s.isDirectory(), () => false);
     looking.set(p, pending);
-    pending.then(() => { if (looking.get(p) === pending) looking.delete(p); });
+    lookingSince.set(p, Date.now());
+    pending.then(() => { if (looking.get(p) === pending) { looking.delete(p); lookingSince.delete(p); } });
   }
   return pending;
+}
+
+// The chosen folders that do not answer (an offline drive or share): those whose look has not
+// ended FOLDER_WAIT_MS after it began. A tool's worker is a new thread for every call, so it
+// cannot remember that, and its own look at such a folder would hold one more thread of the
+// process's pool (four, shared with the file system, DNS and zlib) until the system gives up,
+// for every call, until they are all taken. So the look is made here, once per folder (isFolder),
+// before any worker starts, and the workers get the late ones as opts.lateFolders and pass them
+// over without a look: a call that comes while a look is under way waits for the rest of its
+// FOLDER_WAIT_MS, never for more, and a worker never looks at a folder that has not answered.
+async function lateFolders(roots) {
+  const answers = await Promise.all(roots.map((p) => {
+    isFolder(p); // starts the look when none is under way
+    return isFolderSoon(p, Math.max(0, FOLDER_WAIT_MS - (Date.now() - lookingSince.get(p))));
+  }));
+  return roots.filter((p, i) => answers[i] === null);
 }
 
 // The same, but waiting at most waitMs: null when the folder has not answered by then.
@@ -422,6 +440,30 @@ function interrupted(target, why) {
 
 const LATE_STOP = "Stop came after the write had started, so it was finished.";
 
+// A tool in a worker thread. A call on the chosen folders (opts.roots) first finds out which of
+// them do not answer (lateFolders), so that its worker never has a look of its own at one; the
+// worker starts with those as opts.lateFolders. Stop and stopAll() end the call at once while it
+// waits for that, as they would a worker (nothing has started, so nothing was written). Never
+// rejects.
+function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimitMs = COMMIT_LIMIT_MS) {
+  if (!opts || !Array.isArray(opts.roots) || !opts.roots.length) return startWorker(runId, name, args, opts, timeoutMs, commitLimitMs);
+  let stoppedBy = ""; // "user" (Stop) or BY_APP (stopAll), once it is stopped
+  let wake = () => {};
+  const woken = new Promise((resolve) => { wake = resolve; });
+  const ended = (async () => {
+    const late = await Promise.race([lateFolders(opts.roots).catch(() => []), woken]);
+    if (stoppedBy === BY_APP) return endedByApp();
+    if (stoppedBy) {
+      const writes = WRITE_TOOL_NAMES.includes(name) && opts.mode !== "check";
+      return { ok: false, text: writes ? "Stopped by the user. Nothing was written." : "Stopped by the user.", summary: "Stopped", stopped: true };
+    }
+    return startWorker(runId, name, args, Object.assign({}, opts, { lateFolders: late }), timeoutMs, commitLimitMs);
+  })();
+  // Once the worker runs, its own entry (startWorker) stops it; this one only ends the wait.
+  track(runId, (why) => { if (!stoppedBy) stoppedBy = why === BY_APP ? BY_APP : "user"; wake(); }, ended);
+  return ended;
+}
+
 // Never rejects: every way a run can end is a result. Registered in running (see there).
 //
 // A write (write_file or edit_file, run mode) posts { type: "commit", path } just before it
@@ -436,7 +478,7 @@ const LATE_STOP = "Stop came after the write had started, so it was finished.";
 // finished rather than cut off. And a write that is ended is answered once its thread has
 // exited (or after EXIT_WAIT_MS): Node still delivers what the thread posted until then, so a
 // commit sent at the last moment still counts, and the answer says the file may be incomplete.
-function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimitMs = COMMIT_LIMIT_MS) {
+function startWorker(runId, name, args, opts, timeoutMs, commitLimitMs) {
   const writes = WRITE_TOOL_NAMES.includes(name) && !(opts && opts.mode === "check");
   let stop = () => {};
   const ended = new Promise((resolve) => {
@@ -513,6 +555,10 @@ function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimi
       answer({ ok: false, text: "Error: the tool could not start (" + e.message + ").", summary: "Failed" });
       return;
     }
+    // A library call makes a private copy of the Zotero database that only its own end removes;
+    // a thread that is stopped half way cannot, so once it has exited the copy is swept here.
+    // The number is noted now: worker.threadId is -1 after the exit.
+    const libraryThread = kindOf(name) === "library" ? worker.threadId : -1;
     timer = setTimeout(() => endSoon("time", {
       ok: false,
       text: "Error: the tool took longer than " + timeoutMs / 1000 + " seconds and was stopped. " +
@@ -552,6 +598,12 @@ function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimi
       finish(committed ? interrupted(target, why) : { ok: false, text: "Error: " + why, summary: "Failed" });
     });
     worker.on("exit", (code) => {
+      // Before the answer is looked at: a library call ended by Stop or the time limit has
+      // answered already, and it is then that its copy is left behind. Nothing else of the
+      // thread's is touched, and nothing of a thread that is still running (the id is its own).
+      if (libraryThread > 0) {
+        try { library().sweepCopies({ thread: libraryThread }); } catch (e) { /* swept by the next call */ }
+      }
       if (settled) return;
       if (ending) {
         answer(ending);
@@ -935,9 +987,12 @@ const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.
 // many times): the first copy of a file is the oldest, so a short list loses exactly the
 // versions the user may want most.
 const BACKUP_LIST_MAX = 1000;
+// The answer is { items, truncated }: one row more than is returned is asked for, so that
+// truncated is true only when copies were really left out (a list of exactly the most is whole).
 ipcMain.handle("tools:backups", async () => {
-  const rows = await require("./writetools").listBackups(backupDir(), BACKUP_LIST_MAX);
-  return rows.map((r) => ({ id: r.backup, original: r.original, name: path.basename(r.original), t: r.t, size: r.size }));
+  const rows = await require("./writetools").listBackups(backupDir(), BACKUP_LIST_MAX + 1);
+  const items = rows.slice(0, BACKUP_LIST_MAX).map((r) => ({ id: r.backup, original: r.original, name: path.basename(r.original), t: r.t, size: r.size }));
+  return { items, truncated: rows.length > BACKUP_LIST_MAX };
 });
 
 ipcMain.handle("tools:restore-backup", async (event, id) => {

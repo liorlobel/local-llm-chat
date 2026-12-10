@@ -1235,6 +1235,86 @@ test("a read whose second look at its target runs out of time reads nothing: the
   assert.equal(fileAccess.anyRunning(), false);
 });
 
+// A tool's worker is a new thread for every call, so it cannot remember that a folder did not
+// answer; its own look at one would hold another thread of the process's pool (four) each time.
+// The main process makes one look per folder and tells the workers which folders are late.
+test("a chosen folder whose look has been under way for over two seconds is passed over by every tool call, without a look of its own", { timeout: 20000 }, async (t) => {
+  const share = tempFolder(t, "llmchat-late-share-");
+  const real = fs.promises.stat;
+  let mainLooks = 0;
+  fs.promises.stat = function (p, ...rest) {
+    // the main process's own look: slow the first time, quick after that
+    if (String(p) === share && ++mainLooks === 1) return sleep(3500).then(() => real.call(this, p, ...rest));
+    return real.call(this, p, ...rest);
+  };
+  t.after(() => { fs.promises.stat = real; });
+  setConfig({ enabled: true, ask: false, roots: [share, folder] });
+  const read = (id) => main.invoke("tools:run", { runId: id, name: "read_file", args: { path: path.join(folder, "notes.txt") } });
+  const late = /Chosen folders not used in this call: .*llmchat-late-share-\S* \(did not answer within 2 seconds/;
+  // Calls that come while the look is under way wait for it together, for what is left of its two
+  // seconds, and their workers are told the folder is late before they start: not one of them
+  // has a look of its own at it (the worker would find this folder, which is only slow in the
+  // main process, and use it, so the note on every one of them shows it was not looked at).
+  const t0 = Date.now();
+  const during = await Promise.all(["late-1", "late-2", "late-3", "late-4"].map(read));
+  assert.ok(Date.now() - t0 >= 1800, "the calls waited for the look: " + (Date.now() - t0) + " ms");
+  during.forEach((r, i) => {
+    assert.equal(r.ok, true, r.text);
+    assert.match(r.text, late, "call " + (i + 1));
+  });
+  // Once two seconds have gone by, a call passes the folder over at once.
+  const t1 = Date.now();
+  for (const id of ["late-5", "late-6"]) {
+    const r = await read(id);
+    assert.equal(r.ok, true, r.text);
+    assert.match(r.text, late, id);
+  }
+  assert.ok(Date.now() - t1 < 1500, "passed over at once: " + (Date.now() - t1) + " ms");
+  const check = await main.invoke("tools:check", { name: "read_file", args: { path: path.join(folder, "notes.txt") } });
+  assert.equal(check.ok, true);
+  assert.equal(mainLooks, 1, "one look at the folder, however many calls");
+  await sleep(1700); // the look ends: the folder answered, so it is used again
+  const back = await read("late-7");
+  assert.doesNotMatch(back.text, /Chosen folders not used/);
+});
+
+test("Stop and stopAll end a call that waits for a chosen folder's look at once, before any worker starts", { timeout: 20000 }, async (t) => {
+  const share = tempFolder(t, "llmchat-late-stop-");
+  const real = fs.promises.stat;
+  fs.promises.stat = function (p, ...rest) {
+    if (String(p) === share) return sleep(4000).then(() => real.call(this, p, ...rest)); // the main process's own look
+    return real.call(this, p, ...rest);
+  };
+  t.after(() => { fs.promises.stat = real; });
+  const target = path.join(folder, "never-written.txt");
+  setConfig({ enabled: true, ask: false, askWrite: false, roots: [share, folder], writable: [folder] });
+  const readArgs = { path: path.join(folder, "notes.txt") };
+  const stopped = async (id, name, args, why) => {
+    const t0 = Date.now();
+    const call = main.invoke("tools:run", { runId: id, name, args });
+    await sleep(150);
+    assert.equal(fileAccess.anyRunning(), true, id + ": the call is waiting");
+    if (why === "user") await main.invoke("tools:cancel", id);
+    else await fileAccess.stopAll();
+    const r = await call;
+    assert.ok(Date.now() - t0 < 1500, id + ": ended at once: " + (Date.now() - t0) + " ms");
+    assert.equal(fileAccess.anyRunning(), false, id + ": nothing is left running");
+    return r;
+  };
+  let r = await stopped("ws-1", "read_file", readArgs, "user");
+  assert.deepEqual([r.ok, r.stopped, r.text], [false, true, "Stopped by the user."]);
+  r = await stopped("ws-2", "write_file", { path: target, content: "x\n" }, "user");
+  assert.deepEqual([r.ok, r.stopped, r.text], [false, true, "Stopped by the user. Nothing was written."]);
+  assert.equal(fs.existsSync(target), false, "nothing was written");
+  r = await stopped("ws-3", "read_file", readArgs, "app");
+  assert.deepEqual([r.ok, r.interrupted], [false, true]);
+  assert.match(r.text, /^Interrupted/);
+  // Not stopped: it runs when the wait is over.
+  const ok = await main.invoke("tools:run", { runId: "ws-4", name: "read_file", args: readArgs });
+  assert.equal(ok.ok, true, ok.text);
+  assert.match(ok.text, /1: alpha/);
+});
+
 test("run_command: Files turned off while the card waits refuses the run, which would start in the home folder", async (t) => {
   const a = tempFolder(t, "llmchat-c1sh-");
   setConfig({ enabled: true, ask: true, roots: [a], shell: true, askShell: true });
@@ -1447,7 +1527,21 @@ async function stopDuringWrites(main, fileAccess) {
     return all;
   };
   const listing = () => fs.readdirSync(dir).sort();
-  const run = (runId, args) => main.invoke("tools:run", { runId, name: "write_file", args });
+  // A call looks at the chosen folders in the main process before its worker starts
+  // (fileaccess-main.js runInWorker), and the worker needs the event loop to start. The cases
+  // below that hold the loop up from the start of a call wait for that look first, so that the
+  // worker is running when they do. (The microtasks that follow the look create the worker before
+  // the timer of waitFor runs again.)
+  let runs = 0;
+  let looksDone = 0;
+  const realStat = fs.promises.stat;
+  fs.promises.stat = function (p, ...rest) {
+    const r = realStat.call(this, p, ...rest);
+    if (String(p) === dir) r.then(() => { looksDone++; }, () => { looksDone++; });
+    return r;
+  };
+  const workerStarted = () => waitFor(() => looksDone >= runs);
+  const run = (runId, args) => { runs++; return main.invoke("tools:run", { runId, name: "write_file", args }); };
   const content = "0123456789abcdef\n".repeat(30000);
   const out = { dir, bytes: Buffer.byteLength(content), anyRunningAtStart: fileAccess.anyRunning() };
   process.env.LLMCHAT_SLOW_DISK = "800"; // each write stops half way for 0.8 s
@@ -1491,6 +1585,7 @@ async function stopDuringWrites(main, fileAccess) {
   // (its event loop was busy): the commit that was waiting counts, and the write is finished.
   const fRace = path.join(dir, "SLOWWRITE-race.txt");
   p = run("c3-race", { path: "SLOWWRITE-race.txt", content });
+  await workerStarted();
   out.raceHalf = spinUntil(() => sizeOf(fRace) > 0);
   main.invoke("tools:cancel", "c3-race");
   out.raceResult = await p;
@@ -1522,6 +1617,7 @@ async function stopDuringWrites(main, fileAccess) {
   delete process.env.LLMCHAT_SLOW_DISK;
   const fLate = path.join(dir, "late.txt");
   p = run("c3-late", { path: "late.txt", content: "new\n" });
+  await workerStarted();
   out.lateWritten = spinUntil(() => textOf(fLate) === "new\n");
   spinUntil(() => false, 500); // long enough for the worker to send its result
   main.invoke("tools:cancel", "c3-late");
@@ -2110,8 +2206,10 @@ test("Settings lists far more than 100 replaced files, so the first copy of each
         assert.equal(r.ok, true, r.text);
       }
     }
-    const rows = await main.invoke("tools:backups");
-    const mine = rows.filter((r) => names.includes(r.original));
+    const answer = await main.invoke("tools:backups");
+    assert.deepEqual(Object.keys(answer).sort(), ["items", "truncated"], "the list and whether it was cut");
+    assert.equal(answer.truncated, false);
+    const mine = answer.items.filter((r) => names.includes(r.original));
     assert.equal(mine.length, 120, "all 120 copies are listed");
     for (let i = 0; i < 30; i++) {
       const first = mine.filter((r) => r.original === names[i]).pop(); // the oldest
@@ -2119,6 +2217,43 @@ test("Settings lists far more than 100 replaced files, so the first copy of each
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The list is cut at 1000 copies, and Settings is told when it was: a list that stops without a
+// word reads as the whole of them.
+test("the list of replaced files says whether it was cut at 1000 copies", async () => {
+  const dir = path.join(main.paths.userData, "backups");
+  fs.mkdirSync(dir, { recursive: true });
+  const index = path.join(path.dirname(dir), path.basename(dir) + ".index.jsonl");
+  const original = path.join(os.tmpdir(), "llmchat-cut-original.txt");
+  const writeRows = (count) => {
+    let out = "";
+    for (let i = 0; i < count; i++) {
+      const copy = path.join(dir, "cut-" + i + ".txt");
+      fs.writeFileSync(copy, "copy " + i);
+      out += JSON.stringify({ t: 1000 + i, backup: copy, original, size: 6 }) + "\n";
+    }
+    fs.writeFileSync(index, out);
+  };
+  const keep = fs.existsSync(index) ? fs.readFileSync(index) : null;
+  try {
+    writeRows(1000);
+    let answer = await main.invoke("tools:backups");
+    assert.equal(answer.items.length, 1000);
+    assert.equal(answer.truncated, false, "exactly 1000 copies are all of them");
+    writeRows(1001);
+    answer = await main.invoke("tools:backups");
+    assert.equal(answer.items.length, 1000, "no more than 1000 are listed");
+    assert.equal(answer.truncated, true, "and the list says there are more");
+    assert.equal(path.basename(answer.items[0].id), "cut-1000.txt", "the newest first");
+    assert.equal(path.basename(answer.items[999].id), "cut-1.txt", "the oldest one is the one left out");
+    writeRows(3);
+    answer = await main.invoke("tools:backups");
+    assert.deepEqual([answer.items.length, answer.truncated], [3, false]);
+  } finally {
+    if (keep) fs.writeFileSync(index, keep); else fs.rmSync(index, { force: true });
+    for (let i = 0; i < 1001; i++) fs.rmSync(path.join(dir, "cut-" + i + ".txt"), { force: true });
   }
 });
 
@@ -2131,7 +2266,7 @@ test("while a file is put back, a write is refused, and the restore counts as a 
   fs.writeFileSync(p, "old version\n");
   const opts = { roots: [dir], denyDirs: [], backupDir: path.join(main.paths.userData, "backups"), mode: "run" };
   assert.equal((await wt.runWriteTool("write_file", { path: p, content: "short\n", overwrite: true }, opts)).ok, true);
-  const row = (await main.invoke("tools:backups")).find((r) => r.original === p);
+  const row = (await main.invoke("tools:backups")).items.find((r) => r.original === p);
   assert.ok(row);
   setConfig({ enabled: true, ask: false, roots: [dir], writable: [dir] });
 
@@ -2174,7 +2309,7 @@ test("a tool that starts while the restore dialog is open stops the restore", as
   fs.writeFileSync(p, "old version\n");
   const opts = { roots: [dir], denyDirs: [], backupDir: path.join(main.paths.userData, "backups"), mode: "run" };
   assert.equal((await wt.runWriteTool("write_file", { path: p, content: "short\n", overwrite: true }, opts)).ok, true);
-  const row = (await main.invoke("tools:backups")).find((r) => r.original === p);
+  const row = (await main.invoke("tools:backups")).items.find((r) => r.original === p);
   setConfig({ enabled: true, ask: false, roots: [dir], writable: [dir] });
   let started = null;
   main.messageBox.answer = () => {

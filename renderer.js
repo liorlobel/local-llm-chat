@@ -37,6 +37,11 @@ function asText(v) {
   return "";
 }
 const isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
+// What the repair of the stored chats (cleanConv, cleanList) changed, left out or gave a new id,
+// counted, so that boot() can say so once (repairLine): the chat file as it was is in the
+// backups, but only the toast tells that anything was done. chats: the chats it touched (each
+// once); entries: what it dropped from the list as no chat at all.
+const repaired = { chats: new Set(), entries: 0 };
 // Where an attached Office file is. The importer once stored it under "file", and chats of 1.4.0 still have it there.
 function filePathOf(f) {
   if (!isObj(f)) return "";
@@ -51,39 +56,99 @@ function fileNameOf(f) {
 // Only pictures the app itself attaches are sent to a server; a link would be fetched by it.
 const DATA_IMAGE_RE = /^data:image\/(png|jpe?g|gif|webp|bmp);base64,/i;
 const isDataImage = (im) => isObj(im) && typeof im.url === "string" && DATA_IMAGE_RE.test(im.url);
-// A chat read from a file, put right in place; null for what is not a chat at all.
+// A tool call's id or name, or the id a result names: text stays, a number is written out, anything
+// else is no usable id or name (a reader that joins it into text would throw on an object).
+const idText = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
+// How deep a stored chat may nest: the limit dataio.js sets for an import (copyJson, MAX_DEPTH),
+// measured the same way, the chat being level 0. JSON.stringify gives up at a few thousand levels,
+// and one chat it cannot write stops the saving of every chat. The walk stops at the limit, so it
+// cannot overflow the stack itself.
+const MAX_NEST = 32;
+function tooDeep(v, depth) {
+  if (depth > MAX_NEST) return true;
+  if (v === null || typeof v !== "object") return false;
+  for (const k of Object.keys(v)) if (tooDeep(v[k], depth + 1)) return true;
+  return false;
+}
+// A chat read from a file, put right in place; null for what is not a chat at all. What it
+// changes or leaves out is counted (repaired), so that start-up says so once (repairLine).
 function cleanConv(c) {
   if (!isObj(c)) return null;
-  if (typeof c.title !== "string") c.title = asText(c.title);
-  if (c.system !== undefined && typeof c.system !== "string") c.system = asText(c.system);
-  if (c.model !== undefined && typeof c.model !== "string") delete c.model;
+  let hit = false;
+  if (typeof c.title !== "string") { c.title = asText(c.title); hit = true; }
+  if (c.system !== undefined && typeof c.system !== "string") { c.system = asText(c.system); hit = true; }
+  if (c.model !== undefined && typeof c.model !== "string") { delete c.model; hit = true; }
   if (c.createdAt !== undefined && !(typeof c.createdAt === "number" && Number.isFinite(c.createdAt))) {
     const t = typeof c.createdAt === "string" ? Date.parse(c.createdAt) : NaN;
     if (Number.isFinite(t)) c.createdAt = t; else delete c.createdAt;
+    hit = true;
   }
-  c.messages = Array.isArray(c.messages) ? c.messages.filter(isObj) : [];
+  const rawMessages = c.messages;
+  c.messages = Array.isArray(rawMessages) ? rawMessages.filter(isObj) : [];
+  if (!Array.isArray(rawMessages) || c.messages.length !== rawMessages.length) hit = true;
   for (const m of c.messages) {
-    if (typeof m.content !== "string") m.content = asText(m.content);
-    if (m.reasoning !== undefined && typeof m.reasoning !== "string") m.reasoning = asText(m.reasoning);
-    if (m.error !== undefined && typeof m.error !== "string") m.error = asText(m.error);
-    if (m.images !== undefined) m.images = Array.isArray(m.images) ? m.images.filter((im) => isObj(im) && typeof im.url === "string") : [];
-    if (m.files !== undefined) m.files = Array.isArray(m.files) ? m.files.filter((f) => !!filePathOf(f)) : [];
-    if (m.toolCalls !== undefined && !Array.isArray(m.toolCalls)) delete m.toolCalls;
+    if (typeof m.content !== "string") { m.content = asText(m.content); hit = true; }
+    if (m.reasoning !== undefined && typeof m.reasoning !== "string") { m.reasoning = asText(m.reasoning); hit = true; }
+    if (m.error !== undefined && typeof m.error !== "string") { m.error = asText(m.error); hit = true; }
+    for (const k of ["model", "name", "summary"]) {
+      if (m[k] !== undefined && typeof m[k] !== "string") { delete m[k]; hit = true; }
+    }
+    if (m.toolCallId !== undefined && typeof m.toolCallId !== "string") {
+      if (typeof m.toolCallId === "number") m.toolCallId = idText(m.toolCallId); else delete m.toolCallId;
+      hit = true;
+    }
+    if (m.images !== undefined) {
+      const kept = Array.isArray(m.images) ? m.images.filter((im) => isObj(im) && typeof im.url === "string") : [];
+      if (!Array.isArray(m.images) || kept.length !== m.images.length) hit = true;
+      m.images = kept;
+    }
+    if (m.files !== undefined) {
+      const kept = Array.isArray(m.files) ? m.files.filter((f) => !!filePathOf(f)) : [];
+      if (!Array.isArray(m.files) || kept.length !== m.files.length) hit = true;
+      m.files = kept;
+    }
+    if (m.toolCalls !== undefined) {
+      // Only objects are calls; their id and name are text, because every reader (the request, the
+      // steps under a reply, the export, the context meter) joins them into text.
+      const kept = Array.isArray(m.toolCalls) ? m.toolCalls.filter(isObj) : [];
+      if (!Array.isArray(m.toolCalls) || kept.length !== m.toolCalls.length) hit = true;
+      for (const tc of kept) {
+        for (const k of ["id", "name"]) if (typeof tc[k] !== "string") { tc[k] = idText(tc[k]); hit = true; }
+      }
+      if (kept.length) m.toolCalls = kept; else delete m.toolCalls;
+    }
   }
+  for (const k of Object.keys(c)) {
+    if (k !== "messages" && tooDeep(c[k], 1)) { delete c[k]; hit = true; }
+  }
+  for (const m of c.messages) {
+    for (const k of Object.keys(m)) if (tooDeep(m[k], 3)) { delete m[k]; hit = true; }
+  }
+  if (hit) repaired.chats.add(c);
   return c;
 }
 // A chat is found by its id: a number or a text. One with another kind (an earlier import could
-// store null, which "nothing is open" would match) is given a new one, so that it is not lost.
+// store null, which "nothing is open" would match) is given a new one, so that it is not lost. So
+// is a chat that repeats the id of an earlier one: clicking its row would open the first chat and
+// deleting it would delete both. Both chats stay, the later one under a new id.
 const goodId = (id) => (typeof id === "number" && Number.isFinite(id)) || (typeof id === "string" && id !== "");
 function cleanList(l) {
-  const list = Array.isArray(l) ? l.map(cleanConv).filter(Boolean) : [];
-  const used = new Set(list.filter((c) => goodId(c.id)).map((c) => c.id));
-  let fresh = Date.now();
+  const raw = Array.isArray(l) ? l : [];
+  // A file that does not hold a list at all (null: no chats yet) loses what it did hold.
+  if (l !== null && l !== undefined && !Array.isArray(l)) repaired.entries++;
+  const list = raw.map(cleanConv).filter(Boolean);
+  repaired.entries += raw.length - list.length;
+  const used = new Set();
+  const redo = [];
   for (const c of list) {
-    if (goodId(c.id)) continue;
+    if (goodId(c.id) && !used.has(c.id)) used.add(c.id); else redo.push(c);
+  }
+  let fresh = Date.now();
+  for (const c of redo) {
     while (used.has(fresh)) fresh++;
     c.id = fresh;
     used.add(fresh);
+    repaired.chats.add(c);
   }
   return list;
 }
@@ -123,6 +188,8 @@ let toastTimer = null;      // declared up here: a save that fails while the pag
 // written, savedVersion is the newest change the file is known to hold. A write that fails
 // leaves them apart, so that it is tried again, and again when the window closes.
 let saveTimer = null;
+let saveDue = 0;            // when the pending write is due (ms since the epoch)
+let retryDue = 0;           // when it is due, if the pending write is the retry of a failed one (0: it is not)
 let saveVersion = 0;
 let savedVersion = 0;
 let saveFailures = 0;
@@ -139,10 +206,26 @@ function saveFailed(why) {
   toast("Could not save the chats: " + why);
   saveFailures++;
   // A file that could not be read at start is refused until the next start: trying again is no use.
-  if (saveFailures <= 6 && saveTimer === null && !unreadable.includes("conversations")) saveTimer = later(writeConvs, Math.min(60000, SAVE_RETRY_MS * Math.pow(2, saveFailures - 1)));
+  if (saveFailures <= 6 && saveTimer === null && !unreadable.includes("conversations")) {
+    const wait = Math.min(60000, SAVE_RETRY_MS * Math.pow(2, saveFailures - 1));
+    retryDue = Date.now() + wait;
+    saveTimer = later(writeConvs, wait);
+  }
+}
+// The chats as the one text that is written. A reply that is still being written is marked in this
+// copy as cut off (incomplete "closed": the mark that makes the "may be incomplete" note appear),
+// so that if the app is closed or dies before the reply ends, a restart does not show the
+// half-reply as a whole one. The message itself is not marked: the page shows no note while the
+// reply streams, and the save after the reply ends writes it as it is.
+function conversationsText() {
+  const open = generating && streamId && streamMsg && !streamMsg.incomplete ? streamMsg : null;
+  if (open) open.incomplete = "closed";
+  try { return JSON.stringify(conversations); }
+  finally { if (open) delete open.incomplete; }
 }
 function writeConvs() {
   saveTimer = null;
+  retryDue = 0;
   if (!disk) {
     try { localStorage.setItem(LS.convs, JSON.stringify(conversations)); }
     catch (e) { toast("Storage is full - remove some attached images or old chats"); }
@@ -153,7 +236,7 @@ function writeConvs() {
   // All the chats are one piece of text, and a string has a longest length (about 512 MiB).
   try {
     const t0 = Date.now();
-    text = JSON.stringify(conversations);
+    text = conversationsText();
     lastStringifyMs = Date.now() - t0;
   } catch (e) {
     saveFailed(e && e.name === "RangeError" ? "they are too large to be written in one piece - export and delete some chats" : String((e && e.message) || e));
@@ -169,17 +252,28 @@ function writeConvs() {
 }
 // Changes made close together (a reply being written, a rename) are written once, within 0.4 s.
 // A reply that is still being written is saved less often (delay): the whole list goes each time.
+// A shorter wait pulls forward a longer one that is pending: a reply that ends after streaming
+// began (its tokens asked for 4 s) is written 0.4 s later, not when the slow timer fires.
+// The retry of a failed write is the one wait that a reply's periodic save (delay given) leaves
+// alone, so that a failing disk is not tried at every token; a change of the person's (no delay) is
+// not made to wait for it.
 const saveConvs = (delay) => {
   if (!disk) { writeConvs(); return; }
   saveVersion++;
-  if (saveTimer === null) saveTimer = later(writeConvs, typeof delay === "number" ? delay : 400);
+  const wait = typeof delay === "number" ? delay : 400;
+  const due = Date.now() + wait;
+  if (saveTimer !== null) {
+    const slower = retryDue ? typeof delay !== "number" && retryDue - due > 0 : due < saveDue;
+    if (slower) { clearTimeout(saveTimer); saveTimer = null; retryDue = 0; }
+  }
+  if (saveTimer === null) { saveDue = due; saveTimer = later(writeConvs, wait); }
 };
 // The window is closing or reloading: what has not been written yet is written now, and waited for.
 function flushConvs() {
   if (!disk || saveVersion === savedVersion) return;
-  if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null; }
+  if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null; retryDue = 0; }
   try {
-    const r = window.api.storage.saveSync("conversations", JSON.stringify(conversations));
+    const r = window.api.storage.saveSync("conversations", conversationsText());
     if (r && r.ok) savedVersion = saveVersion;
   } catch (e) { /* nothing more to do */ }
 }
@@ -187,7 +281,17 @@ if (typeof window.addEventListener === "function") window.addEventListener("befo
 if (migrating) { saveVersion++; writeConvs(); }
 // What the main process has to say about the files (a damaged one set aside, one that could not
 // be read) matters more than most toasts: it stays long enough to be read.
-if (disk && disk.notice) setTimeout(() => toast(disk.notice, 15000), 800);
+// What the repair of the stored chats did, as one line ("" when it did nothing): boot() shows it,
+// or this notice does when there is one, so that the two do not take the toast from each other.
+const repairLine = (() => {
+  const n = repaired.chats.size + repaired.entries;
+  repaired.chats.clear();
+  repaired.entries = 0;
+  if (!n) return "";
+  return n + (n === 1 ? " chat was" : " chats were") + " repaired when loading (a field of the wrong type was fixed or left out, " +
+    "or a chat was given a new id)" + (disk && !migrating ? "; an earlier copy of the file is in Settings > Your chats > Backups." : ".");
+})();
+if (disk && disk.notice) setTimeout(() => toast(disk.notice + (repairLine ? " " + repairLine : ""), 15000), 800);
 // Full storage is told, not thrown: Settings must still close, and a model pick still apply.
 // quiet: at start-up, where there is no toast yet.
 function saveSettings(quiet) {
@@ -479,6 +583,18 @@ function convMatches(conv, q) {
   return Array.isArray(conv.messages) && conv.messages.some((m) => !!m && asText(m.content).toLowerCase().indexOf(q) !== -1);
 }
 
+// The most of a title that a row (and its tooltip) shows. A title of megabytes (an import, a file
+// edited by hand) would be laid out in full at every redraw, and every search key is one. The stored
+// title is not cut, and the rename box starts from all of it.
+const TITLE_SHOWN = 200;
+function shownTitle(t) {
+  if (t.length <= TITLE_SHOWN) return t;
+  let n = TITLE_SHOWN;
+  const last = t.charCodeAt(n - 1);
+  if (last >= 0xd800 && last <= 0xdbff) n--; // not between the two halves of one character
+  return t.slice(0, n) + "...";
+}
+
 // One row of the chat list: the number of rows drawn (0 or 1).
 function drawConvRow(list, conv, q) {
   if (!convMatches(conv, q)) return 0;
@@ -503,8 +619,10 @@ function drawConvRow(list, conv, q) {
     };
     inp.addEventListener("keydown", (e) => {
       e.stopPropagation();
-      // Enter that picks a word with an input method (Japanese, Chinese, Korean) is not the end of the name.
-      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) commit();
+      // Enter that picks a word with an input method (Japanese, Chinese, Korean) is not the end of the
+      // name, nor is the Esc that cancels the word: the keys of the input method are not the box's.
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") commit();
       else if (e.key === "Escape") { done = true; renamingId = null; renderConvList(); }
     });
     inp.addEventListener("blur", commit);
@@ -518,7 +636,7 @@ function drawConvRow(list, conv, q) {
   tw.className = "conv-main";
   const tt = document.createElement("span");
   tt.className = "conv-title"; // one line, cut with an ellipsis (see styles.css)
-  tt.textContent = title || "New chat";
+  tt.textContent = shownTitle(title) || "New chat";
   tw.appendChild(tt);
   const tm = timeAgo(conv.createdAt);
   if (tm) { const s = document.createElement("span"); s.className = "conv-time"; s.textContent = tm; tw.appendChild(s); }
@@ -533,8 +651,8 @@ function drawConvRow(list, conv, q) {
     if (currentId === conv.id) currentId = null;
     saveConvs(); renderConvList(); renderConversation();
   });
-  // The full title is in the tooltip, since the row may show only part of it.
-  item.title = (title || "New chat") + "\nDouble-click to rename";
+  // The tooltip shows the title up to the same cap as the row (the whole title is in the rename box).
+  item.title = (shownTitle(title) || "New chat") + "\nDouble-click to rename";
   item.addEventListener("dblclick", () => { if (!generating) { renamingId = conv.id; renderConvList(); } });
   item.addEventListener("click", () => {
     if (generating || renamingId) return;
@@ -751,6 +869,7 @@ function startEdit(el, i) {
   cancelBtn.addEventListener("click", cancel);
   ta.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return; // a key of the input method, not the box's
     if (e.key === "Escape") cancel();
     else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
   });
@@ -787,8 +906,10 @@ function buildApiMessages(conv, upTo, withTools, opts) {
     if (!m || m.role === "system") continue;
     // COMPARE: another model's answer to the same prompt is shown in the chat, never sent.
     if (m.alt) continue;
-    // FILE-ACCESS: tool calls and their results, in the server's format (or left out).
-    if (m.role === "tool" || (Array.isArray(m.toolCalls) && m.toolCalls.length)) {
+    // FILE-ACCESS: tool calls and their results, in the server's format (or left out). A reply cut
+    // off in the middle of a tool call (cutCalls) has no calls to keep, but serializeMessage tells
+    // the model that its call was cut off.
+    if (m.role === "tool" || (Array.isArray(m.toolCalls) && m.toolCalls.length) || (m.role === "assistant" && m.cutCalls)) {
       const x = window.FileAccess ? window.FileAccess.serializeMessage(conv.messages, j, upTo, keepTools, server && server.backend) : null;
       if (x) out.push(x);
       continue;
@@ -1111,7 +1232,7 @@ function closeOverlay() {
   return false;
 }
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
   if (closeOverlay()) return;
   stopReply();
 });
@@ -1305,12 +1426,17 @@ function convToMarkdown(conv) {
 async function exportCurrentChat() {
   const conv = currentConv();
   if (!conv || !conv.messages.length) { toast("Nothing to export"); return; }
-  // A file name cannot hold line breaks or tabs (the Save dialog refuses it) nor \ / : * ? " < > |.
-  const base = asText(conv.title).replace(/[\x00-\x1f]+/g, " ").replace(/[\\/:*?"<>|]/g, "").replace(/ {2,}/g, " ").trim().slice(0, 60).trim();
-  const name = (base || "chat") + ".md";
-  const res = await window.api.exportChat({ defaultName: name, content: convToMarkdown(conv) });
-  if (res && res.saved) toast("Exported to " + res.path);
-  else if (res && res.error) toast("Export failed: " + res.error);
+  // Started from a key or the menu, nothing waits for this: a throw would be an unhandled rejection and silent.
+  try {
+    // A file name cannot hold line breaks or tabs (the Save dialog refuses it) nor \ / : * ? " < > |.
+    const base = asText(conv.title).replace(/[\x00-\x1f]+/g, " ").replace(/[\\/:*?"<>|]/g, "").replace(/ {2,}/g, " ").trim().slice(0, 60).trim();
+    const name = (base || "chat") + ".md";
+    const res = await window.api.exportChat({ defaultName: name, content: convToMarkdown(conv) });
+    if (res && res.saved) toast("Exported to " + res.path);
+    else if (res && res.error) toast("Export failed: " + res.error);
+  } catch (e) {
+    toast("Export failed: " + String((e && e.message) || e));
+  }
 }
 
 const SUGGESTIONS = [
@@ -1361,6 +1487,7 @@ function setupSearchBox() {
   sb.addEventListener("input", () => { searchQuery = sb.value; renderConvList(); });
   sb.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return; // a key of the input method, not the box's
     if (e.key === "Escape") { sb.value = ""; searchQuery = ""; renderConvList(); sb.blur(); }
   });
   const convList = $("convList");
@@ -1381,6 +1508,8 @@ document.addEventListener("keydown", (e) => {
 });
 
 async function boot() {
+  // Chats that were put right while loading are said once, so that nothing is changed in silence.
+  if (repairLine && !(disk && disk.notice)) toast(repairLine, 10000);
   // Nothing drawn here may keep the server from being looked for.
   try { renderConvList(); } catch (e) { console.error("chat list: " + e); }
   try { renderConversation(); } catch (e) { console.error("chat: " + e); }

@@ -5,6 +5,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const path = require("node:path");
 
 const fa = require("../fileaccess.js");
 const ft = require("../filetools");
@@ -468,5 +469,138 @@ test("describeCall for fetch_url names the address and the start that fetch_url 
     } else {
       assert.equal(text, "Fetch " + run.url + (run.start > 0 ? " from character " + run.start : ""), label);
     }
+  }
+});
+
+test("needsAsk: a write to a script is asked about even where the chat allows writing (F125)", () => {
+  const cfg = { ask: true, askWrite: true, askWeb: true, askShell: true };
+  const allowed = fa.allowOf({ allow: { write: true } });
+  for (const p of ["C:\\notes\\run.bat", "C:/notes/RUN.PS1", "x.sh", "/home/u/app.desktop", "C:\\n\\evil.bat.", "C:\\n\\evil.bat ", "C:\\n\\x.cmd::$DATA", "C:\\n\\x.reg:stream"]) {
+    assert.equal(fa.needsAsk(cfg, "write", allowed, "", p), true, p);
+  }
+  for (const p of ["C:\\notes\\a.txt", "C:\\notes\\script.js", "C:\\notes\\bat", "C:\\notes\\.bat", "C:\\notes\\x.bat\\y.txt", "", undefined]) {
+    assert.equal(fa.needsAsk(cfg, "write", allowed, "", p), false, String(p));
+  }
+  // A call that names the file by more than one argument: any script among them asks.
+  assert.equal(fa.needsAsk(cfg, "write", allowed, "", ["a.txt", "b.bat"]), true);
+  assert.equal(fa.needsAsk(cfg, "write", allowed, "", []), false);
+  // Asking turned off, and auto, still win; reading has nothing to do with the name; a write that is not allowed asks as always.
+  assert.equal(fa.needsAsk({ askWrite: false }, "write", allowed, "", "x.bat"), false);
+  assert.equal(fa.needsAsk({ auto: true, askWrite: true }, "write", allowed, "", "x.bat"), false);
+  assert.equal(fa.needsAsk(cfg, "read", fa.allowOf({ allow: { read: true } }), "", "x.bat"), false);
+  assert.equal(fa.needsAsk(cfg, "write", fa.allowOf({}), "", "a.txt"), true);
+});
+
+test("the page's list of script extensions is the one filetools.js uses, and it reads a name as filetools.js does", () => {
+  // filetools.js exports the list (an array or a Set); the page keeps a copy of it, which must not drift.
+  assert.ok(ft.SCRIPT_EXTS && [...ft.SCRIPT_EXTS].length > 0, "filetools.js exports SCRIPT_EXTS");
+  assert.deepEqual([...fa.SCRIPT_EXTS].sort(), [...ft.SCRIPT_EXTS].sort());
+  // For names that are plain (no trailing dot, no stream name): the same answer as codeBearing's "script" kind.
+  for (const p of ["C:\\a\\run.BAT", "a/b/c.ps1", "x.sh", "notes.txt", "page.html", "main.js", "tool.py", ".bashrc", "folder.bat\\readme.md", "a.url", "a.lnk", "Makefile"]) {
+    const code = ft.codeBearing(p);
+    assert.equal(fa.isScriptPath(p), !!code && code.kind === "script", p);
+  }
+});
+
+// What the main process writes for a path argument: filetools.js cleanPath reads it (any type of
+// value as String() makes it, white space cut, one pair of quotes off, a file: address as the path
+// it names), writetools.js refuses a name that ends in a separator or a dot name, and Windows drops
+// a stream name and the dots and spaces at the end of the last name. null: nothing is written.
+function writesScript(v) {
+  let p;
+  try { p = ft.cleanPath(v); } catch (e) { return null; }
+  if (!p || /[\\/]$/.test(p) || /(^|[\\/])\.\.?$/.test(p)) return null;
+  const name = path.win32.basename(path.win32.resolve("C:\\notes", p)).toLowerCase().split(":")[0].replace(/[. ]+$/, "");
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && ft.SCRIPT_EXTS.includes(name.slice(dot + 1));
+}
+
+test("a write to a script asks however the path is spelled that the main process reads through (F125)", () => {
+  const cfg = { ask: true, askWrite: true, askWeb: true, askShell: true };
+  const allowed = fa.allowOf({ allow: { write: true } });
+  const asks = (v) => fa.needsAsk(cfg, "write", allowed, "", [v]);
+  const ch = (n) => String.fromCharCode(n);
+  const scripts = [
+    '"C:\\notes\\run.bat"', "'C:\\notes\\run.bat'", '" C:\\notes\\run.bat "', "C:\\notes\\run.bat\n", "C:\\notes\\run.bat\t",
+    "C:\\notes\\run.bat" + ch(0xa0), ch(0xfeff) + "C:\\notes\\run.bat", ["C:\\notes\\run.bat"], [["C:\\notes\\run.bat"]],
+    "file:///C:/notes/run.bat", "FILE:///C:/notes/run.bat", "file:///C:/notes/run%2Ebat", "file:///C:/notes/run.b%61t",
+    "file:///C:/notes/run.bat?x=1", "file:///C:/notes/run.bat#top", "file:///C:/notes/run.b" + ch(9) + "at",
+    "file:///C:/notes/run.bat" + ch(1), "file:///C:/notes/run.bat%20", "file:///C:/notes/run.bat.", "file:///C:/notes/x/../run.bat",
+    "file://localhost/C:/notes/run.bat", "file:///C:\\notes\\run.bat", '"file:///C:/notes/run.bat"', "~/run.sh",
+    // White space inside the quotes goes too; the scheme of a file: address has any case; the last dot says the extension.
+    '"C:\\notes\\run.bat' + ch(9) + '"', '"C:\\notes\\run.bat' + ch(0xa0) + '"', "FILE:///C:/notes/run%2Ebat", "File:///C:/notes/run.bat?x=1",
+    "C:\\notes\\my.run.bat", "C:\\notes\\v1.2.ps1",
+  ];
+  for (const v of scripts) {
+    assert.equal(writesScript(v), true, "the main process writes a script for " + JSON.stringify(v));
+    assert.equal(asks(v), true, JSON.stringify(v));
+  }
+  // What is not a script when read through stays quiet: the name is what is left after the reading.
+  const plain = [
+    '"C:\\notes\\a.txt"', "C:\\notes\\a.txt\n", ["C:\\notes\\a.txt"], "file:///C:/notes/a.txt?x=1", "file:///C:/notes/a.txt#top",
+    "file:///C:/notes/run.bat/../a.txt", "C:\\notes\\x.bat\\y.txt", "C:\\notes\\run.bat.txt", "C:\\notes\\my.run.bat.md", 5, true,
+  ];
+  for (const v of plain) {
+    assert.equal(writesScript(v), false, "the main process writes a plain file for " + JSON.stringify(v));
+    assert.equal(asks(v), false, JSON.stringify(v));
+  }
+  // A value the main process cannot read either (String() throws on it) is not a way to a script.
+  assert.equal(asks(JSON.parse('{"toString":0}')), false);
+  assert.equal(asks(null), false);
+  assert.equal(asks(undefined), false);
+});
+
+test("the page and the main process agree on which path arguments name a script (spellings tried one by one)", () => {
+  const cfg = { ask: true, askWrite: true, askWeb: true, askShell: true };
+  const allowed = fa.allowOf({ allow: { write: true } });
+  const ch = (n) => String.fromCharCode(n);
+  const names = ["run.bat", "a.txt", "x.PS1", "notes.md", "y.sh", "pic.png", "app.desktop", "my.run.bat", "run.bat.txt"];
+  const dirs = ["C:\\n\\", "C:/n/", "rel\\", "", "~/", "\\\\host\\share\\", "C:\\n\\..\\n\\", "C:\\n\\.\\"];
+  const wraps = [
+    (s) => s, (s) => '"' + s + '"', (s) => "'" + s + "'", (s) => " " + s + " ", (s) => s + "\n", (s) => ch(9) + s + ch(9),
+    (s) => s + ch(0xa0), (s) => ch(0xfeff) + s, (s) => s + " ", (s) => s + ".", (s) => s + ":x", (s) => s + "::$DATA",
+    (s) => [s], (s) => s + ". .", (s) => '"' + s + '" ', (s) => '"' + s + ch(9) + '"', (s) => "'" + ch(0xa0) + s + "'",
+  ];
+  const urls = [
+    (n) => "file:///C:/n/" + n, (n) => "FILE:///C:/n/" + n.replace(/\./g, "%2E"), (n) => "file:///C:/n/" + n.replace(/\./g, "%2E"), (n) => "file:///C:/n/" + n + "?x=1",
+    (n) => "file:///C:/n/" + n + "#frag", (n) => "file:///C:/n/" + n.slice(0, -1) + ch(9) + n.slice(-1),
+    (n) => "file:///C:/n/" + n.slice(0, -1) + "\n" + n.slice(-1), (n) => "file:///C:/n/" + n + ch(1), (n) => "file:///C:/n/" + n + "%20",
+    (n) => "file:///C:/n/" + n + ".", (n) => "file:///C:/n/" + n + "%2E", (n) => "file:///C:/n/sub/../" + n, (n) => "file:///C:\\n\\" + n,
+    (n) => "file://localhost/C:/n/" + n, (n) => "file:///C:/n/" + n + "/../" + n, (n) => "file:///C:/n/" + n + ":s", (n) => "file:///C%3A/n/" + n,
+    (n) => '"file:///C:/n/' + n + '"', (n) => " file:///C:/n/" + n + " ",
+  ];
+  const values = [];
+  for (const n of names) {
+    for (const d of dirs) for (const w of wraps) values.push(w(d + n));
+    for (const u of urls) values.push(u(n));
+  }
+  let compared = 0;
+  const wrong = [];
+  for (const v of values) {
+    const truth = writesScript(v);
+    if (truth === null) continue;
+    compared++;
+    if (fa.needsAsk(cfg, "write", allowed, "", [v]) !== truth) wrong.push(JSON.stringify(v) + (truth ? " (a script is written with no card)" : " (asks for a plain file)"));
+  }
+  assert.ok(compared > 500, "most spellings are readable by the main process: " + compared);
+  assert.deepEqual(wrong, []);
+});
+
+test("isScriptPath takes no longer for a long run of spaces or dots than for a short one", () => {
+  // The old tail-trimming regular expression was quadratic here, and a tool call's arguments have no size limit.
+  for (const run of [" ", ".", " ."]) {
+    const t0 = Date.now();
+    assert.equal(fa.isScriptPath("C:\\n\\a" + run.repeat(200000) + "b"), false);
+    assert.equal(fa.isScriptPath("C:\\n\\a.bat" + run.repeat(200000)), true);
+    assert.equal(fa.isScriptPath(run.repeat(200000) + "x"), false);
+    assert.ok(Date.now() - t0 < 1000, "took " + (Date.now() - t0) + " ms");
+  }
+});
+
+test("serializeMessage: a reply cut in a tool call is told to the model whether or not it has a (empty) list of calls", () => {
+  for (const extra of [{}, { toolCalls: [] }]) {
+    const cut = [{ role: "user", content: "write it" }, Object.assign({ role: "assistant", content: "", incomplete: "length", cutCalls: 1 }, extra), { role: "user", content: "again" }];
+    const x = fa.serializeMessage(cut, 1, cut.length, true, "openai");
+    assert.match(x.content, /cut off by the length limit/);
   }
 });

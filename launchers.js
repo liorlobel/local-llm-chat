@@ -132,7 +132,8 @@ function findPwsh() {
 
 // Whether the entry is there, without following it: the pwsh.exe of a Microsoft Store install is
 // an app-execution alias (a link in WindowsApps) that cannot be opened to be looked at, so
-// fs.existsSync says false for it, though it runs.
+// fs.existsSync says false for it, though it runs. The shell tool (shelltools.js findPwsh) asks
+// the same question through this function, so that both find the same pwsh.exe.
 function isThere(p) {
   try { fs.lstatSync(p); return true; } catch (e) { return false; }
 }
@@ -480,4 +481,4 @@ function createLaunchers(deps) {
   return { status, start, stop, openFile, getConfig, configFile };
 }
 
-module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, findPwsh, listenerFrom, defaultSys };
+module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, findPwsh, isThere, listenerFrom, defaultSys };

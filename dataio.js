@@ -31,24 +31,30 @@
   const isObj = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
   const isNum = (x) => typeof x === "number" && Number.isFinite(x);
   const stripBom = (s) => (s.charCodeAt(0) === 0xfeff ? s.slice(1) : s);
+  // A value of a file as text, without calling into it: String() of an object whose toString is
+  // not a function (a file can hold {"toString":0}) throws, and one chat must not stop the rest.
+  const safeStr = (s) => (typeof s === "string" ? s : typeof s === "number" || typeof s === "boolean" ? String(s) : "");
 
-  // A chat without its approvals (the object itself if it has none).
+  // A chat without its approvals (the object itself if it has none). A chat that was parsed from
+  // a file may also have an own "__proto__" key (JSON.parse makes one): copying it with
+  // Object.assign would set the copy's prototype, which could then hold the approvals. So the
+  // copy is built key by key, and that key is left out.
   function withoutApprovals(c) {
-    if (!isObj(c) || !("allow" in c || "filesAllowed" in c)) return c;
-    const o = Object.assign({}, c);
-    delete o.allow;
-    delete o.filesAllowed;
+    if (!isObj(c)) return c;
+    if (!("allow" in c || "filesAllowed" in c || Object.prototype.hasOwnProperty.call(c, "__proto__"))) return c;
+    const o = {};
+    for (const k of Object.keys(c)) if (k !== "allow" && k !== "filesAllowed" && k !== "__proto__") o[k] = c[k];
     return o;
   }
 
   // The text of an export: every chat and every saved prompt preset.
-  // `projects` (name and prompt of each project; chats name theirs by projectId) is optional.
+  // `projects` (name and system prompt of each project; chats name theirs by projectId) is optional.
   // The chats go out without their approvals: a file must not hand them to whoever reads it.
   function buildExport(conversations, presets, version, when, projects) {
     return JSON.stringify({
       format: FORMAT,
       version: 1,
-      app: String(version || ""),
+      app: safeStr(version),
       exportedAt: new Date(when || Date.now()).toISOString(),
       conversations: Array.isArray(conversations) ? conversations.map(withoutApprovals) : [],
       presets: Array.isArray(presets) ? presets : [],
@@ -105,13 +111,15 @@
       if (x.length) m.images = x; else delete m.images;
     }
     if ("files" in m) {
-      // The app stores the path of an attached file as `file`, and its readers look for `path`.
+      // An attached file keeps its path under `path` (with file: true); chats of 1.4.0 have it
+      // under `file`. Either is kept: the readers (filePathOf in renderer.js, fileLines in
+      // contextmeter.js) take both.
       const x = Array.isArray(m.files) ? m.files.filter((f) => isObj(f) && (typeof f.path === "string" || typeof f.file === "string")).map(named) : [];
       if (x.length) m.files = x; else delete m.files;
     }
     if ("toolCalls" in m) {
       const x = Array.isArray(m.toolCalls) ? m.toolCalls.filter((c) => isObj(c) && typeof c.id === "string" && c.id).map((c) => {
-        c.name = typeof c.name === "string" ? c.name : String(c.name || "");
+        c.name = safeStr(c.name);
         if (typeof c.arguments !== "string") c.arguments = JSON.stringify(c.arguments || {});
         return c;
       }) : [];
@@ -155,6 +163,11 @@
       messages.push(x);
     }
     out.messages = messages;
+    // A title or a message content that is absent stays absent here, but cleanConv in renderer.js
+    // (what the page makes of a stored chat) gives the chat title: "" and the message content: "".
+    // So a chat of another tool that has none of them is stored by an import without them, and
+    // after a restart it is held with them: a second import of the same file then finds it
+    // changed. Known and left as it is; changing it changes what the sanitizer writes.
     if ("title" in out) {
       if (typeof out.title === "number") out.title = String(out.title);
       else if (typeof out.title !== "string") delete out.title;
@@ -175,11 +188,12 @@
   const isPreset = (p) => isObj(p) && typeof p.name === "string" && typeof p.text === "string";
 
   // Reads the text of a file the user picked: an export of this app, a backup (a bare list of
-  // chats, or of presets) or a single chat object. Anything that is not a chat is counted in
-  // `skipped`. `opts.trusted` is for the app's own backups: their approvals are kept.
+  // chats, or of presets) or a single chat object. Anything that is not a chat, or is a chat
+  // that cannot be read, is counted in `skipped`. `opts.trusted` is for the app's own backups:
+  // their approvals are kept.
   function parseImport(text, opts) {
     let data;
-    try { data = JSON.parse(stripBom(String(text))); }
+    try { data = JSON.parse(stripBom(safeStr(text))); }
     catch (e) { return { ok: false, error: "This is not a JSON file." }; }
     let list = null;
     let presets = [];
@@ -198,7 +212,10 @@
     const good = presets.filter(isPreset).map((p) => ({ name: p.name, text: p.text }));
     let skipped = 0;
     for (const c of list) {
-      const clean = sanitizeConversation(c, opts);
+      // Whatever a file holds, one chat that cannot be read is skipped and counted like any
+      // other that is not a chat: it must not stop the rest of the file.
+      let clean = null;
+      try { clean = sanitizeConversation(c, opts); } catch (e) { clean = null; }
       if (clean) conversations.push(clean);
       // A bare list of {name, text} is the backup of the presets.
       else if (bare && isPreset(c)) good.push({ name: c.name, text: c.text });
@@ -213,7 +230,7 @@
   // A chat as text, with its id as text, so that 5 and "5" do not look like a change. The
   // approvals are not part of what a chat says.
   const sig = (c) => {
-    const o = Object.assign({}, c, { id: String(c.id) });
+    const o = Object.assign({}, c, { id: safeStr(c.id) });
     delete o.allow;
     delete o.filesAllowed;
     return JSON.stringify(o);
@@ -227,6 +244,18 @@
     return JSON.stringify(o);
   };
   const COPY_MARK = " (imported)";
+  // A chat that is already here, in the form the sanitizer gives a chat of a file. The file's chat
+  // went through it; the stored one was written by the app, which keeps some things the
+  // sanitizer drops (a picture that is not a data URL of a known type, a usage with no estimate,
+  // a message with a null content). When the two differ as they are, they are compared once more
+  // after both have been through it, so that the app's own export read back is not a "change".
+  // The stored chat is first written out and read back, as an export does it: a number that is
+  // not finite is a null in the file, and the sanitizer would drop it instead (so a chat with a
+  // NaN and something else it drops would still look changed). One that cannot be read is
+  // compared as it is.
+  function asImported(c) {
+    try { return sanitizeConversation(JSON.parse(JSON.stringify(c)), { trusted: true }) || c; } catch (e) { return c; }
+  }
 
   // Adds `incoming` to `existing` without touching what is there. `makeId` gives an unused id
   // for a copy. Returns the new list, in the order: the chats that were already there, then the
@@ -236,7 +265,7 @@
   function mergeConversations(existing, incoming, makeId, opts) {
     const trusted = !!(opts && opts.trusted);
     const have = new Map();
-    for (const c of existing) have.set(String(c.id), c);
+    for (const c of existing) have.set(safeStr(c.id), c);
     const out = existing.slice();
     let copied = null; // what the copies in the list hold, found when the first one is needed
     let added = 0;
@@ -244,23 +273,23 @@
     let copies = 0;
     for (const raw of incoming) {
       const c = trusted ? raw : withoutApprovals(raw);
-      const key = String(c.id);
+      const key = safeStr(c.id);
       const there = have.get(key);
       if (!there) {
         out.push(c);
         have.set(key, c);
         added++;
-      } else if (sig(there) === sig(c)) {
+      } else if (sig(there) === sig(c) || sig(asImported(there)) === sig(c)) {
         same++;
       } else {
-        const copy = Object.assign({}, c, { title: String(c.title || "Chat") + COPY_MARK });
+        const copy = Object.assign({}, c, { title: (safeStr(c.title) || "Chat") + COPY_MARK });
         if (!copied) copied = new Set(out.filter((x) => isObj(x) && typeof x.title === "string" && x.title.endsWith(COPY_MARK)).map(body));
         const text = body(copy);
         if (copied.has(text)) { same++; continue; }
         copied.add(text);
         copy.id = makeId();
         out.push(copy);
-        have.set(String(copy.id), copy);
+        have.set(safeStr(copy.id), copy);
         copies++;
       }
     }

@@ -3,7 +3,8 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
-const { Readable } = require("stream");
+const zlib = require("zlib");
+const { Readable, pipeline } = require("stream");
 
 // For tests and development: keep this run's chats and settings in another folder.
 if (process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") {
@@ -355,7 +356,10 @@ function toolsForTurn(id, baseUrl, model, send) {
 // conversation (tool results and pictures too) to whatever address the server names; here a
 // redirect is just an answer (status 3xx), which refuseRedirect turns into an error. It says who
 // it is (User-Agent) and what it takes (Accept) as fetch did, because a gateway that checks either
-// would take Connect (which still uses fetch) and then refuse every chat request.
+// would take Connect (which still uses fetch) and then refuse every chat request. fetch also
+// asked for gzip and decoded the answer; this asks for none (Accept-Encoding: identity, which a
+// token stream gains nothing from), and decodes it all the same when a server or proxy
+// compresses unasked (a gzip, deflate or br answer), so that its text is never read as bytes.
 function postChat(url, bodyText, signal) {
   return new Promise((resolve, reject) => {
     let u;
@@ -368,6 +372,7 @@ function postChat(url, bodyText, signal) {
         "Content-Type": "application/json",
         "Content-Length": data.length,
         "Accept": "text/event-stream, application/json, */*",
+        "Accept-Encoding": "identity",
         "User-Agent": "Local-LLM-Chat/" + (typeof app.getVersion === "function" ? app.getVersion() : "dev"),
       },
       agent: false, // a connection of its own: no reused one that the server closed meanwhile
@@ -379,12 +384,24 @@ function postChat(url, bodyText, signal) {
       for (const name of ["content-type", "location"]) if (typeof res.headers[name] === "string") headers.set(name, res.headers[name]);
       const empty = status === 204 || status === 205 || status === 304;
       if (empty) res.resume();
-      resolve(new Response(empty ? null : Readable.toWeb(res), { status, headers }));
+      resolve(new Response(empty ? null : Readable.toWeb(decodedBody(res)), { status, headers }));
     });
     req.on("error", reject);
     req.on("socket", (socket) => socket.setKeepAlive(true, 30000)); // a silent wait must not look dead to a router
     req.end(data);
   });
+}
+
+// The body of a response, decoded when it carries a content coding that was not asked for. A
+// stream made by pipeline() ends, errors and is destroyed together with the response, so the
+// user's Stop (which destroys the request) and a body that is cut or corrupt reach the reader as
+// before. A coding that is not known is left as it came.
+function decodedBody(res) {
+  const codings = String(res.headers["content-encoding"] || "").toLowerCase().split(",").map((c) => c.trim()).filter((c) => c && c !== "identity");
+  const make = new Map([["gzip", zlib.createGunzip], ["x-gzip", zlib.createGunzip], ["deflate", zlib.createInflate], ["br", zlib.createBrotliDecompress]]);
+  if (!codings.length || !codings.every((c) => make.has(c))) return res;
+  // The codings are listed in the order they were applied, so they are undone from the last.
+  return pipeline(res, ...codings.reverse().map((c) => make.get(c)()), () => {});
 }
 
 // A redirect on the chat request is not followed: the messages go only to the server the user
@@ -410,6 +427,10 @@ function describeError(err) {
 
 // The message of the error object a server sends (a string, or { message }).
 const errorText = (err) => (typeof err === "string" ? err : err && typeof err.message === "string" && err.message ? err.message : JSON.stringify(err));
+
+// What a body that is not text has in it: control characters other than tab and the line ends,
+// and U+FFFD (what decoding invalid UTF-8 leaves).
+const NOT_TEXT = new RegExp("[\\x00-\\x08\\x0e-\\x1f" + String.fromCharCode(0xfffd) + "]");
 
 // SAMPLING: what a server says when it does not take one of the extra settings.
 const SAMPLING_REFUSED = /top_k|top_p|min_p|presence_penalty|think|chat_template|unrecogni[sz]ed|unknown (field|param|arg)|extra inputs|additional properties/i;
@@ -658,7 +679,11 @@ async function streamChat(payload) {
           }
         }
       }
-      throw new Error("Unexpected response from the server: " + text.replace(/\s+/g, " ").trim().slice(0, 200));
+      // Bytes that are not text (a compressed answer that could not be decoded, a binary page) are
+      // not printed: control characters and U+FFFD, which is what decoding invalid UTF-8 leaves.
+      const shown = text.replace(/\s+/g, " ").trim();
+      throw new Error("Unexpected response from the server: " +
+        (NOT_TEXT.test(shown) ? "(" + text.length + " characters that are not text)" : shown.slice(0, 200)));
     };
 
     while (true) {
@@ -844,12 +869,22 @@ ipcMain.handle("storage:pick-import", async (event) => {
 
 // ---------- app lifecycle ----------
 
+// LIBRARY: the private copies of the Zotero database that a library call makes live in the temp
+// folder (librarytools.js). A call ended half way (Stop, the time limit) cannot remove its own, so
+// the app sweeps: at start-up (what an earlier run left), when a library worker has ended
+// (fileaccess-main.js) and at quit. Only folders with the app's own name are touched, and a
+// failure never reaches the app: whatever is left is removed by a later sweep.
+function sweepLibraryCopies(opts) {
+  try { require("./librarytools").sweepCopies(opts); } catch (e) { /* swept later */ }
+}
+
 app.whenReady().then(() => {
   if (alreadyRunning) return; // quitting
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+  setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
 });
 
 app.on("second-instance", () => {
@@ -869,8 +904,10 @@ app.on("window-all-closed", () => {
 // (closeAll), and no new request goes to the model (chat:start).
 let quitStage = "";  // "" -> "stopping" -> "go"
 app.on("before-quit", (e) => {
-  if (quitStage === "go") return;
-  if (quitStage === "" && !fileAccess.anyRunning()) return;
+  if (quitStage === "go" || (quitStage === "" && !fileAccess.anyRunning())) {
+    sweepLibraryCopies({ all: true }); // the quit goes ahead: no library call is left to need its copy
+    return;
+  }
   e.preventDefault();
   if (quitStage === "stopping") return;
   quitStage = "stopping";

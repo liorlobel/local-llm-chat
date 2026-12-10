@@ -164,3 +164,80 @@ test("an edit goes to the model that the boxes are labelled with, even if the pi
   assert.match(field(h, "smpText").textContent, /For m2/, "and after the edit the boxes follow the picked model");
   assert.equal(field(h, "smp_top_p").value, "");
 });
+
+// ---------------- a model started outside the app is not idle on arrival (F009) ----------------
+
+test("a model started from outside the app (the tray, a script) counts as activity from the moment it is seen", T, async () => {
+  let outside = null; // what the main process reports as running
+  const h = await load({ launchers: { status: () => status({ running: outside }) } });
+  await h.settle();
+  clock(h);
+  h.run("settings.idleUnloadMin = 30");
+  later(h, 45 * 60000); // nothing loaded, and nobody chatting, for 45 minutes
+  assert.equal(await h.run("idleCheck()"), false, "nothing is loaded");
+  outside = running({ pid: 4242 }); // started from the tray: this app was not asked
+  assert.equal(await h.run("idleCheck()"), false, "it came up after the last status: it is not idle at once");
+  assert.deepEqual(h.log.launcherStops, []);
+  later(h, 29 * 60000);
+  assert.equal(await h.run("idleCheck()"), false, "29 minutes after it was seen");
+  later(h, 2 * 60000);
+  assert.equal(await h.run("idleCheck()"), true, "31 minutes after it was seen, nobody has chatted");
+  assert.deepEqual(h.log.launcherStops, [{ auto: true }]);
+});
+
+test("a model that was already running when the app started, and one that was restarted outside it", T, async () => {
+  // Running at the start (seen by the first status): idle time counts from the start, as before.
+  const was = await load({ launchers: { status: status() } });
+  await was.settle();
+  clock(was);
+  was.run("settings.idleUnloadMin = 30");
+  later(was, 31 * 60000);
+  assert.equal(await was.run("idleCheck()"), true, "it was there from the start");
+
+  // A restart outside the app is another process: it counts as activity again.
+  let pid = 77;
+  const h = await load({ launchers: { status: () => status({ running: running({ pid }) }) } });
+  await h.settle();
+  clock(h);
+  h.run("settings.idleUnloadMin = 30");
+  later(h, 40 * 60000);
+  pid = 78;
+  assert.equal(await h.run("idleCheck()"), false, "a new process");
+  assert.deepEqual(h.log.launcherStops, []);
+});
+
+// ---------------- a name that starts with 127. is not this computer (F019) ----------------
+
+test("a failed launch does not let go of a server on a name that merely starts with 127., and does of one on 127.x.y.z", T, async () => {
+  const gone = async (baseUrl) => {
+    const h = await load({ server: { baseUrl, backend: "openai", models: ["m1"] }, launchers: { status: status({ running: null }) } });
+    await h.settle();
+    h.run("window.api.probe = async () => null");
+    h.cbs.launcherState({ phase: "failed", id: "inkling", name: "Inkling-2-Mini", message: "Not loaded", port: 8080 });
+    await h.settle();
+    await h.sleep(20);
+    return h.run("server") === null;
+  };
+  assert.equal(await gone("http://127.example.com:8080"), false, "a DNS name is another computer");
+  assert.equal(await gone("http://127.0.0.1:8080"), true);
+  assert.equal(await gone("http://127.0.0.5:8080"), true, "the whole 127.x.y.z range is this computer");
+});
+
+// ---------------- the Esc of an input method does not close the Models menu ----------------
+
+test("Esc that an input method handles leaves the Models menu open and the reply running", T, async () => {
+  const h = await load({ launchers: { status: status() } });
+  await h.settle();
+  await h.send("write a long story");
+  const menu = field(h, "loadMenu");
+  field(h, "loadBtn").click();
+  await h.settle();
+  await h.sleep(20);
+  assert.equal(menu.classList.contains("hidden"), false);
+  await h.escape(undefined, { isComposing: true });
+  await h.escape(undefined, { keyCode: 229 });
+  assert.equal(menu.classList.contains("hidden"), false, "still open");
+  assert.deepEqual(h.log.stopChat, []);
+  await h.escape();
+  assert.equal(menu.classList.contains("hidden"), true, "a plain Esc closes it");
+});

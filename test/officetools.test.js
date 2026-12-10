@@ -417,6 +417,34 @@ test("write_xlsx passes on the module's refusals, and takes rows sent as a list"
   assert.equal(r.ok, true, "another name for the content works: " + r.text);
 });
 
+test("write_xlsx: the description says how to write a formula, and a formula Excel cannot open is refused with the reason (F065, F074)", T, async () => {
+  // a quoted "=SUM(A1,B1)" is plain text by design, which the model must be told; and a function
+  // cannot be passed by name (the writer does not spell it _xleta.NAME)
+  const def = wt.WRITE_TOOL_DEFS.find((d) => d.function.name === "write_xlsx").function.description;
+  assert.match(def, /without quotes even when it holds commas, =SUM\(A1,B1\)/);
+  assert.match(def, /a quoted "=\.\.\." is plain text/);
+  assert.match(def, /cannot be passed by name: write =MAP\(A1:A3,LAMBDA\(x,ABS\(x\)\)\), not =MAP\(A1:A3,ABS\)/);
+  const cases = [
+    ["x\n=IF(A1>1,'big','small')", /single quotes that is not followed by !/],
+    ["x\n=BYROW(A2:A2,_xleta.WEBSERVICE)", /by hand/],
+    ["x\n=SUM(" + Array.from({ length: 256 }, () => "1").join(",") + ")", /more than 255 arguments/],
+    ["x\n=IF(A1>1 AND A1<5,1,0)", /a space stands between two values/],
+  ];
+  for (const [i, [content, re]] of cases.entries()) {
+    const p = path.join(root, "formula-bad" + i + ".xlsx");
+    const r = await wr("write_xlsx", { path: p, content });
+    assert.equal(r.ok, false, content);
+    assert.match(r.text, re);
+    assert.equal(fs.existsSync(p), false, "nothing is written for a refused formula");
+  }
+  // the formula as the description shows it is written, and read back as a formula
+  const p = path.join(root, "formula-good.xlsx");
+  const r = await wr("write_xlsx", { path: p, content: "a,b,total\n1,2,=SUM(A2,B2)\n3,4,=MAP(A3:B3,LAMBDA(x,ABS(x)))" });
+  assert.equal(r.ok, true, r.text);
+  const back = await rd("read_xlsx", { path: p, formulas: true });
+  assert.ok(back.text.includes("=SUM(A2,B2)") && back.text.includes("=MAP(A3:B3,LAMBDA(x,ABS(x)))"), back.text);
+});
+
 test("write_xlsx takes a list of sheets ({ name, rows }) under sheets, content or { sheets }", T, async () => {
   const sheets = [{ name: "A", rows: [["h"], [1]] }, { name: "B", rows: [["q"]] }];
   for (const [label, args] of [["sheets", { sheets }], ["content as a list", { content: sheets }], ["content.sheets", { content: { sheets } }]]) {

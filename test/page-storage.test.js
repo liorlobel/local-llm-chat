@@ -366,3 +366,294 @@ test("a stored chat whose id is not a number or text gets one, so it can be open
   h.run("conversations[0].id = null; currentId = null;");
   assert.equal(h.run("currentConv()"), null);
 });
+
+// ---------- stored chats of any shape, second pass (F254) ----------
+
+const chatFile = (...chats) => JSON.stringify(chats);
+const toastsOf = (h) => h.doc.querySelectorAll(".toast");
+const sawToast = (h) => (toastsOf(h).length ? toastsOf(h)[0].textContent : "");
+
+test("tool calls that are not objects, and ids, names and summaries that are not text, do not stop opening, the meter, the export or sending", T, async () => {
+  const P = JSON.parse(POISON);
+  const okCall = { id: "1", name: "read_file", arguments: "{}" };
+  const msgs = [
+    { role: "user", content: "read it" },
+    { role: "assistant", content: "ok", toolCalls: [null, 5, "x", [], okCall, { id: 7, name: P, arguments: "{}" }, { id: P, name: 12, arguments: "{}" }] },
+    { role: "tool", toolCallId: "1", name: "read_file", content: "result", summary: P, ok: true },
+    { role: "tool", toolCallId: P, name: P, content: "result 2", summary: "s", ok: true },
+    { role: "assistant", content: "only nulls", toolCalls: [null] },
+    { role: "user", content: "last" },
+  ];
+  const h = await load({ disk: { conversations: chatFile({ id: 1, title: "odd", createdAt: 1, messages: msgs }) } });
+  await h.settle();
+  assert.doesNotThrow(() => h.doc.querySelectorAll(".conv-item")[0].click(), "the row opens the chat");
+  await h.settle();
+  assert.match(h.doc.getElementById("ctxMeter").textContent, /^Context ~/, "the meter was worked out");
+  // What is kept is made of text, and only of objects.
+  const kept = h.conv().messages;
+  assert.deepEqual(kept[1].toolCalls, [okCall, { id: "7", name: "", arguments: "{}" }, { id: "", name: "12", arguments: "{}" }]);
+  assert.equal(kept[4].toolCalls, undefined, "a list of nothing but nulls is no list of calls");
+  assert.equal(kept[2].summary, undefined);
+  assert.deepEqual([kept[3].toolCallId, kept[3].name], [undefined, undefined]);
+  // Ctrl+E: the export is offered, with a line for each call that is left.
+  h.run("window.api.exportChat = async (x) => { (globalThis.exported = globalThis.exported || []).push(x); return { saved: true, path: 'x.md' }; }");
+  h.doc.dispatchEvent(makeEvent("keydown", { key: "e", ctrlKey: true }));
+  await h.settle();
+  const exported = JSON.parse(h.run("JSON.stringify(globalThis.exported || [])"));
+  assert.equal(exported.length, 1);
+  assert.match(exported[0].content, /Read \?/);
+  assert.match(toast(h), /Exported to x\.md/);
+  // And the next message goes out.
+  await h.send("next question");
+  assert.equal(h.log.startChat.length, 1, "the request went to the server");
+  assert.equal(h.generating(), true);
+  assert.ok(!h.conv().messages.some((x) => x.error), "no error on the new reply");
+});
+
+test("a failed export is said, not lost as an unhandled rejection", T, async () => {
+  const h = await load({ disk: { conversations: chatFile(chat(1)) } });
+  await openFirst(h);
+  h.run("window.api.exportChat = async () => { throw new Error('the disk went away'); }");
+  h.doc.dispatchEvent(makeEvent("keydown", { key: "e", ctrlKey: true }));
+  await h.settle();
+  assert.match(toast(h), /Export failed: the disk went away/);
+  h.run("convToMarkdown = () => { throw new Error('cannot be turned into text'); }");
+  h.doc.dispatchEvent(makeEvent("keydown", { key: "e", ctrlKey: true }));
+  await h.settle();
+  assert.match(toast(h), /Export failed: cannot be turned into text/, "a throw while the text is made is said too");
+});
+
+test("two stored chats with the same id are both kept, the later under a new id: its row opens it, and deleting it keeps the other", T, async () => {
+  const h = await load({ disk: { conversations: chatFile(chat(3, "text of FIRST"), chat(3, "text of SECOND"), chat(1, "third")) } });
+  await h.settle();
+  const ids = h.run("conversations.map((c) => c.id)");
+  assert.equal(ids.length, 3, "no chat is dropped or merged");
+  assert.deepEqual([ids[0], ids[2]], [3, 1], "the first of them keeps its id");
+  assert.ok(typeof ids[1] === "number" && ids[1] !== 3 && ids[1] !== 1, "the repeat has a new one: " + ids[1]);
+  const rows = () => h.doc.querySelectorAll(".conv-item");
+  rows()[1].click();
+  await h.settle();
+  const shown = h.doc.getElementById("messages").textContent;
+  assert.match(shown, /text of SECOND/);
+  assert.doesNotMatch(shown, /text of FIRST/, "the row opens its own chat, not the first one with that id");
+  rows()[1].querySelectorAll("button").find((b) => b.className === "conv-del").click();
+  await h.settle();
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(conversations.map((c) => c.messages[0].content))")), ["text of FIRST", "third"], "only the one chat went");
+});
+
+test("what the repair of stored chats changed is said once, with a count; chats that needed nothing say nothing", T, async () => {
+  const clean = await load({ disk: { conversations: chatFile(chat(1), chat(2)) } });
+  await clean.settle();
+  assert.equal(toastsOf(clean).length, 0, "nothing was repaired, nothing is said");
+
+  const file = chatFile(
+    { id: 1, title: 7, createdAt: 1, messages: [{ role: "user", content: "x" }] },    // a title that is no text
+    "a stray string",                                                                   // not a chat at all
+    chat(2),
+    { id: 2, title: "same id", createdAt: 3, messages: [{ role: "user", content: "y" }] }, // an id used before
+    { id: 3, title: "no list", createdAt: 4, messages: "one string" },                  // messages that are no list
+    chat(4)
+  );
+  const h = await load({ disk: { conversations: file } });
+  await h.settle();
+  assert.equal(h.run("conversations.length"), 5, "only the stray string went");
+  assert.equal(toastsOf(h).length, 1, "one toast");
+  assert.ok(toastsOf(h)[0].classList.contains("show"), "shown from the start");
+  assert.match(sawToast(h), /^4 chats were repaired when loading/);
+  assert.match(sawToast(h), /Settings > Your chats > Backups/);
+  // One chat is "1 chat was"; with no files (localStorage only) there are no backups to point to.
+  const one = await load({ storage: { [LS]: chatFile({ id: 1, title: 7, messages: [] }) } });
+  await one.settle();
+  assert.match(sawToast(one), /^1 chat was repaired when loading/);
+  assert.doesNotMatch(sawToast(one), /Backups/);
+  // A notice from the main process and the repair share the one toast.
+  const both = await load({ disk: { conversations: chatFile({ id: 1, title: 7, messages: [] }), notice: "A damaged file was set aside as x.json." } });
+  await both.sleep(900);
+  assert.match(sawToast(both), /A damaged file was set aside as x\.json\. 1 chat was repaired/);
+  assert.equal(toastsOf(both).length, 1);
+});
+
+test("a stored field nested deeper than a chat ever is, is left out and counted, so that saving still works", T, async () => {
+  const depth = 100000;
+  const deepText = '{"a":'.repeat(depth) + "1" + "}".repeat(depth);
+  const shallow = '{"a":{"b":{"c":[1,2,{"d":"kept"}]}}}';
+  const file = '[{"id":1,"title":"deep one","createdAt":1,"note":' + deepText + ',"keep":' + shallow + ',"messages":' +
+    '[{"role":"user","content":"hi","extra":' + deepText + ',"also":' + shallow + "}]}]";
+  const h = await load({ disk: { conversations: file } });
+  await h.settle();
+  assert.equal(h.run("conversations[0].note"), undefined, "the deep field is left out");
+  assert.equal(h.run("conversations[0].messages[0].extra"), undefined, "in a message too");
+  assert.equal(h.run("JSON.stringify(conversations[0].keep)"), shallow, "a field that nests as chats do is kept");
+  assert.equal(h.run("JSON.stringify(conversations[0].messages[0].also)"), shallow);
+  assert.match(sawToast(h), /^1 chat was repaired/, "and said");
+  await h.send("a new message");
+  await h.waitFor(() => h.log.saves.length > 0, "a write");
+  assert.ok(h.files().conversations.includes("a new message"), "the chats are written, the new message in them");
+  assert.doesNotMatch(sawToast(h), /Could not save/);
+});
+
+test("a title of megabytes is shown cut in the row and its tooltip; the stored title and the rename box keep all of it", T, async () => {
+  const big = "x".repeat(1000000);
+  const pair = String.fromCodePoint(0x1f600); // two UTF-16 units
+  const h = await load({ disk: { conversations: chatFile({ id: 1, title: big, createdAt: 1, messages: [] }, { id: 2, title: "a short one", createdAt: 2, messages: [] },
+    { id: 3, title: "y".repeat(199) + pair + "tail", createdAt: 3, messages: [] }) } });
+  await h.settle();
+  const rows = () => h.doc.querySelectorAll(".conv-item");
+  const titleOf = (i) => rows()[i].querySelectorAll(".conv-title")[0].textContent;
+  assert.ok(titleOf(0).length <= 210, "the row shows about 200 characters, not " + titleOf(0).length);
+  assert.ok(titleOf(0).startsWith("xxxx"));
+  assert.ok(rows()[0].title.length <= 260, "the tooltip too: " + rows()[0].title.length);
+  assert.equal(titleOf(1), "a short one", "a short title is whole");
+  const body = titleOf(2).replace(/\.\.\.$/, "");
+  const last = body.charCodeAt(body.length - 1);
+  assert.ok(!(last >= 0xd800 && last <= 0xdbff), "the cut is not between the two halves of a character");
+  assert.equal(h.run("conversations[0].title.length"), 1000000, "the stored title is whole");
+  rows()[0].dispatchEvent(makeEvent("dblclick"));
+  assert.equal(h.doc.querySelectorAll(".rename-input")[0].value.length, 1000000, "the rename box starts from all of it");
+});
+
+// ---------- saving: the wait of a change, the retry of a failed write (F219) ----------
+
+test("a reply that ends soon after it began streaming is written 0.4 s later, not when the slow timer of its tokens fires", T, async () => {
+  const h = await load({ disk: { conversations: JSON.stringify([chat(1)]) } });
+  await h.send("a short question");
+  await h.waitFor(() => h.log.saves.length > 0, "the first write");
+  h.token("The answer"); // asks for a write 4 s ahead
+  await h.done();       // the reply ends; its write is asked for 0.4 s ahead
+  const ended = Date.now();
+  await h.waitFor(() => h.log.saves.some((s) => s.text.includes("The answer") && !s.text.includes('"incomplete"')), "the finished reply", 2500);
+  const lag = Date.now() - ended;
+  assert.ok(lag < 1800, "written " + lag + " ms after the reply ended");
+});
+
+test("a rename or a delete while a reply streams is not left waiting for the reply's slow timer either", T, async () => {
+  const h = await load({ disk: { conversations: JSON.stringify([chat(1), chat(2)]) } });
+  h.run("STREAM_SAVE_MS = 4000");
+  await openFirst(h);
+  await h.send("question");
+  await h.waitFor(() => h.log.saves.length > 0, "the first write");
+  h.token("partial");
+  const before = h.log.saves.length;
+  h.run("saveConvs()"); // what an edit asks for
+  await h.waitFor(() => h.log.saves.length > before, "the write that was asked for", 2000);
+});
+
+test("an edit after a failed write is written 0.4 s later, not when the retry timer fires", T, async () => {
+  const opts = { disk: { conversations: JSON.stringify([chat(1)]) }, saveFails: "EBUSY: resource busy or locked" };
+  const h = await load(opts);
+  await h.send("first");
+  await h.waitFor(() => h.log.saves.length > 0, "the first try");
+  await h.settle();
+  assert.match(toast(h), /EBUSY/);
+  assert.ok(h.run("saveTimer !== null"), "a retry waits (5 s)");
+  opts.saveFails = ""; // the disk is back
+  h.token("answer one");
+  await h.done();      // a change of the person's: it asks for a write 0.4 s ahead
+  await h.waitFor(() => h.files().conversations.includes("answer one"), "the edit written", 2500);
+});
+
+test("a reply's periodic save does not pull the retry of a failed write forward: a failing disk is not tried at every token", T, async () => {
+  const opts = { disk: { conversations: JSON.stringify([chat(1)]) }, saveFails: "EBUSY: resource busy or locked" };
+  const h = await load(opts);
+  h.run("SAVE_RETRY_MS = 700; STREAM_SAVE_MS = 20");
+  await h.send("q");
+  await h.waitFor(() => h.log.saves.length > 0, "the first try");
+  await h.settle();
+  const tried = h.log.saves.length;
+  for (let i = 0; i < 5; i++) { h.token("word "); await h.sleep(30); }
+  assert.equal(h.log.saves.length, tried, "no write until the retry is due");
+  opts.saveFails = "";
+  await h.waitFor(() => h.log.saves.length > tried && h.files().conversations.includes("word word"), "the retry, which still comes", 3000);
+});
+
+// ---------- a reply saved while it streams is known as unfinished after a restart (F219, F049) ----------
+
+test("a reply saved while it streams is marked as cut off in the file only: after a restart it shows its note; a finished reply has no mark", T, async () => {
+  const h = await load({ disk: { conversations: JSON.stringify([chat(1)]) } });
+  await h.send("write an essay");
+  await h.waitFor(() => h.log.saves.length > 0, "the first write (the empty reply)");
+  h.token("half an ans");
+  assert.equal(h.run("streamMsg.incomplete"), undefined, "the live reply carries no mark");
+  assert.equal(h.doc.querySelectorAll(".cutoff").length, 0, "and the page shows no note while it streams");
+  h.fireWindow("beforeunload"); // the window is closed in the middle of the reply
+  const closing = JSON.parse(h.log.syncSaves[0].text)[0].messages;
+  assert.equal(closing[closing.length - 1].content, "half an ans");
+  assert.equal(closing[closing.length - 1].incomplete, "closed", "the saved copy says it is not finished");
+  assert.equal(h.run("streamMsg.incomplete"), undefined, "the mark was only in the copy");
+
+  // The next start finds the half reply, with its note.
+  const again = await load({ disk: { conversations: h.files().conversations } });
+  await again.settle();
+  await openFirst(again);
+  const last = again.conv().messages.slice(-1)[0];
+  assert.deepEqual([last.content, last.incomplete], ["half an ans", "closed"]);
+  assert.equal(again.doc.querySelectorAll(".cutoff").length, 1);
+  assert.match(again.doc.querySelectorAll(".cutoff")[0].textContent, /may be incomplete/);
+
+  // The first page goes on instead: the reply ends, and its save carries no mark.
+  h.token(" and the rest");
+  await h.done();
+  await h.waitFor(() => h.files().conversations.includes("and the rest"), "the finished reply");
+  const finished = JSON.parse(h.files().conversations)[0].messages.slice(-1)[0];
+  assert.equal(finished.content, "half an ans and the rest");
+  assert.equal(finished.incomplete, undefined);
+  assert.equal(h.doc.querySelectorAll(".cutoff").length, 0);
+});
+
+// ---------- tests for what mutation showed to be unguarded (F254, F219, F137, F127, F178) ----------
+
+test("closing the window writes the chats when the last write is still under way, or the retries have run out", T, async () => {
+  // A write that has not been answered yet.
+  const held = await load({ disk: { conversations: JSON.stringify([chat(1)]) } });
+  held.run("window.api.storage.save = () => new Promise(() => {})");
+  await held.send("on its way");
+  await held.waitFor(() => held.run("saveTimer === null && savedVersion < saveVersion"), "the write under way");
+  held.fireWindow("beforeunload");
+  assert.equal(held.log.syncSaves.length, 1, "written at once, the answer is not waited for");
+  assert.ok(held.log.syncSaves[0].text.includes("on its way"));
+
+  // Seven failures: the retries are used up, no timer is left to write it again.
+  const failing = await load({ disk: { conversations: JSON.stringify([chat(1)]) }, saveFails: "EBUSY: resource busy or locked" });
+  failing.run("SAVE_RETRY_MS = 2");
+  await failing.send("kept in the end");
+  await failing.waitFor(() => failing.log.saves.length >= 7, "seven tries", 5000);
+  await failing.sleep(100);
+  assert.equal(failing.log.saves.length, 7, "and no eighth");
+  assert.equal(failing.run("saveTimer"), null, "no timer is pending");
+  failing.fireWindow("beforeunload");
+  assert.equal(failing.log.syncSaves.length, 1, "closing is the last try");
+  assert.ok(failing.log.syncSaves[0].text.includes("kept in the end"));
+});
+
+test("a chat row that cannot be drawn, and a message that cannot be drawn, leave the rest of the list and the chat", T, async () => {
+  const msgs = [{ role: "user", content: "GOOD ONE" }, { role: "assistant", content: "BAD" }, { role: "user", content: "GOOD TWO" }];
+  const h = await load({ disk: { conversations: chatFile({ id: 1, title: "one", createdAt: 1, messages: msgs }, { id: 2, title: "two", createdAt: 2, messages: [] }, { id: 3, title: "three", createdAt: 3, messages: [] }) } });
+  await h.settle();
+  // The row of the chat made at 2 cannot be drawn (timeAgo throws for it).
+  h.run("const realTimeAgo = timeAgo; timeAgo = (ts) => { if (ts === 2) throw new Error('row broke'); return realTimeAgo(ts); }; renderConvList();");
+  const rows = h.doc.querySelectorAll(".conv-item");
+  assert.equal(rows.length, 3, "a row for every chat");
+  assert.deepEqual(rows.map((r) => r.querySelectorAll(".conv-title")[0].textContent), ["one", "(a chat that cannot be shown)", "three"]);
+  // Its x still deletes it, and only it.
+  rows[1].querySelectorAll("button").find((b) => b.className === "conv-del").click();
+  await h.settle();
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(conversations.map((c) => c.id))")), [1, 3]);
+  // One message of a chat cannot be drawn (messageEl throws for it).
+  h.run("const realEl = messageEl; messageEl = (m, s) => { if (m.content === 'BAD') throw new Error('message broke'); return realEl(m, s); };");
+  h.doc.querySelectorAll(".conv-item").find((r) => /one/.test(r.textContent)).click();
+  await h.settle();
+  const shown = h.doc.getElementById("messages").textContent;
+  assert.match(shown, /GOOD ONE/);
+  assert.match(shown, /\(this message cannot be shown\)/);
+  assert.match(shown, /GOOD TWO/, "the messages after it are drawn");
+});
+
+test("Import that fails while it merges changes nothing and says so", T, async () => {
+  const file = JSON.stringify({ format: "local-llm-chat-export", conversations: [chat(5, "five")], presets: [] });
+  const h = await load({ disk: { conversations: JSON.stringify([chat(1)]), presets: "[]" }, pick: { picked: true, ok: true, name: "x.json", text: file } });
+  h.run("DataIO.mergeConversations = () => { throw new Error('merge exploded'); }");
+  await click(h, "dataImport");
+  assert.match(toast(h), /could not be added \(merge exploded\)\. Nothing was changed\./);
+  assert.equal(h.run("conversations.length"), 1);
+  assert.equal(h.log.saves.length, 0);
+});

@@ -361,3 +361,12 @@ test("the request tells the model to read an attached file with its tools only w
   assert.match(without, /Attached file: C:\/att\/r\.docx \(r\.docx\)/, "the file is still named");
   assert.match(without, /cannot be read/);
 });
+
+test("a new chat is named after the first line of what was sent, not after all of it", T, async () => {
+  const h = await load({ disk: {} });
+  await h.send("\n\nfirst line\nsecond");
+  assert.equal(h.run("currentConv().title"), "first line");
+  const again = await load({ disk: {} });
+  await again.send("alpha\n\n\nbeta and more");
+  assert.equal(again.run("currentConv().title"), "alpha");
+});

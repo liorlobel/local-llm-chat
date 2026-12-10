@@ -276,3 +276,16 @@ test("when Connect finds nothing, it says that an address which redirects is not
   assert.match(toastOf(h), /address it (leads|points) to/i);
   assert.equal(h.run("server.baseUrl"), "http://127.0.0.1:8080", "the server that was connected stays");
 });
+
+test("a server that was cleared while the first scan was still running does not come back with the scan's answer", T, async () => {
+  const h = await load({});
+  assert.ok(h.run("server"), "a server was found at start");
+  h.run("window.api.detect = () => new Promise((r) => { window.finishDetect = r; });");
+  h.run("boot()");
+  await h.settle();
+  h.run("clearServer()"); // the model it served was unloaded from here while the scan ran
+  h.run("window.finishDetect({ baseUrl: 'http://127.0.0.1:8080', backend: 'openai', models: ['m1'] })");
+  await h.settle();
+  assert.equal(h.run("server"), null, "the scan's answer came too late");
+  assert.equal(h.doc.getElementById("statusText").textContent, "No server");
+});

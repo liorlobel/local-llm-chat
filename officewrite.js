@@ -40,9 +40,11 @@ function defs(fn, str) {
       "Create an Excel workbook (.xlsx) from text, or replace one, in a folder the user lets you write to. Missing folders on " +
         "the way are created. Write each sheet as a line \"## Sheet name\" followed by one line per row, with the cells separated by " +
         "commas (CSV) or by tabs; a single sheet needs no \"## \" line. Numbers, TRUE/FALSE and dates such as 2026-01-15 become " +
-        "real numbers, booleans and dates; a cell starting with = is a formula (it is calculated when the file is opened in Excel); " +
-        "start a cell with ' to keep it as plain text. The first row of each sheet is the header (bold). Formatting, charts and " +
-        "pictures cannot be written; to read a workbook, use read_xlsx.",
+        "real numbers, booleans and dates; a cell starting with = is a formula, calculated when the file is opened in Excel: write it " +
+        "without quotes even when it holds commas, =SUM(A1,B1), because a quoted \"=...\" is plain text. A function cannot be passed " +
+        "by name: write =MAP(A1:A3,LAMBDA(x,ABS(x))), not =MAP(A1:A3,ABS). Start a cell with ' to keep it as plain text. " +
+        "The first row of each sheet is the header (bold). Formatting, charts and pictures cannot be written; to read a workbook, " +
+        "use read_xlsx.",
       {
         path: str("The .xlsx file to write: a full path, or a path relative to the chosen folders (the first folder where it " +
           "already exists, otherwise the first writable folder)."),

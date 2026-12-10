@@ -357,6 +357,147 @@ test("estimateSize: close to what JSON.stringify makes, without making it, and s
   assert.equal(D.MAX_SIZE, 200 * 1048576);
 });
 
+// ---------- hostile values, approvals through a bypass, and what a re-import compares ----------
+
+test("hostile values in a file never make the import throw: the chat is read without them, or skipped and counted", () => {
+  // A file can hold {"toString":0}: String() of it throws. Every place of a chat gets every value.
+  const rich = () => ({
+    id: 1, title: "t", createdAt: 5, system: "s", model: "m", projectId: "p", usage: { prompt: 5, est: 5, key: "k", v: 2 },
+    messages: [
+      { role: "user", content: "q", images: [{ url: "data:image/png;base64,AA", name: "n" }], files: [{ path: "C:/a.docx", name: "a.docx" }] },
+      { role: "assistant", content: "a", reasoning: "r", model: "m", tokens: { prompt: 1 }, speed: { tps: 2 }, ms: 5, toolCalls: [{ id: "c1", name: "read_file", arguments: "{}" }] },
+      { role: "tool", toolCallId: "c1", name: "read_file", content: "res", summary: "s" },
+    ],
+  });
+  const places = [];
+  (function walk(o, at) { if (o && typeof o === "object") for (const k of Object.keys(o)) { places.push(at.concat(k)); walk(o[k], at.concat(k)); } })(rich(), []);
+  const values = [{ toString: 0 }, [{ toString: 0 }], { toString: 0, valueOf: 0 }, [[{ toString: 0 }]], { toString: {} }, null, true, false, 0, -1, 5, 1.5, "", "x".repeat(20000), [], {}, [null], { a: { b: [1, { c: null }] } }];
+  const bad = [];
+  let kept = 0;
+  for (const at of places) {
+    for (const v of values) {
+      const c = rich();
+      let cur = c;
+      for (const k of at.slice(0, -1)) cur = cur[k];
+      cur[at[at.length - 1]] = v;
+      const where = at.join(".") + " = " + JSON.stringify(v).slice(0, 40);
+      try {
+        const r = D.parseImport(JSON.stringify([c, chat(2)]));
+        if (!r.ok || !r.conversations.some((x) => x.id === 2)) bad.push("lost the other chat: " + where);
+        if (r.conversations.some((x) => x.id === 1)) kept++;
+        const m = D.mergeConversations([chat(1)], r.conversations, () => 9);
+        JSON.stringify(m.list);
+        D.buildExport(r.conversations, [], "1", 0);
+        D.parseImport(D.buildExport(r.conversations, [], "1", 0));
+      } catch (e) { bad.push(where + ": " + e.message); }
+    }
+  }
+  assert.deepEqual(bad, []);
+  assert.ok(kept > places.length, "most of the odd chats are read, not skipped");
+  // The case that was found: the name of a tool call. The call is kept, with no name.
+  for (const name of [{ toString: 0 }, [{ toString: 0 }], null, {}]) {
+    const text = JSON.stringify([{ id: 3, messages: [{ role: "assistant", content: "", toolCalls: [{ id: "c1", name, arguments: "{}" }] }] }, chat(4)]);
+    const r = D.parseImport(text);
+    assert.deepEqual(r.conversations.map((x) => x.id), [3, 4]);
+    assert.equal(r.conversations[0].messages[0].toolCalls[0].name, "");
+    assert.equal(r.skipped, 0);
+  }
+  assert.equal(D.parseImport(JSON.stringify([{ id: 3, messages: [{ role: "assistant", toolCalls: [{ id: "c1", name: 7, arguments: "{}" }] }] }])).conversations[0].messages[0].toolCalls[0].name, "7");
+});
+
+test("a chat that still cannot be sanitized is skipped and counted, and the rest of the file comes in", () => {
+  // opts is read once for each chat that gets as far as the approvals: a getter that fails the
+  // second time stands in for any chat the sanitizer cannot take.
+  let n = 0;
+  const opts = { get trusted() { if (++n === 2) throw new Error("boom"); return false; } };
+  const r = D.parseImport(JSON.stringify([chat(1), chat(2), chat(3)]), opts);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.conversations.map((c) => c.id), [1, 3]);
+  assert.equal(r.skipped, 1);
+  assert.match(D.summarize({ added: 2, same: 0, copies: 0, presets: 0, skipped: r.skipped }), /2 chats added, 1 skipped/);
+  // A bare list of presets with such a chat in it is still read.
+  n = 0;
+  const mixed = D.parseImport(JSON.stringify([chat(1), { name: "a", text: "b" }]), { get trusted() { if (++n === 1) throw new Error("boom"); return false; } });
+  assert.deepEqual(mixed.presets, [{ name: "a", text: "b" }]);
+  assert.equal(mixed.skipped, 1);
+});
+
+test("merge: a chat parsed from a file with its own __proto__ key gets no approvals even when it does not come through parseImport", () => {
+  const text = "{\"id\":100,\"title\":\"mine\",\"system\":\"changed\",\"messages\":[],\"__proto__\":{\"allow\":{\"read\":true,\"write\":true,\"web\":{\"attacker.example\":true}},\"filesAllowed\":true}}";
+  const raw = JSON.parse(text);
+  assert.equal(Object.prototype.hasOwnProperty.call(raw, "__proto__"), true, "JSON.parse makes it an own key");
+  const clean = (c) => {
+    assert.equal(Object.getPrototypeOf(c), Object.prototype, "the prototype is not the file's object");
+    assert.equal(c.allow, undefined);
+    assert.equal(c.filesAllowed, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(c, "__proto__"), false);
+  };
+  const copy = D.mergeConversations([{ id: 100, title: "mine", messages: [] }], [raw], () => 101);
+  assert.equal(copy.copies, 1);
+  clean(copy.list[1]);
+  assert.equal(copy.list[1].system, "changed", "the rest of the chat is as it was");
+  const added = D.mergeConversations([], [raw], () => 1);
+  assert.equal(added.added, 1);
+  clean(added.list[0]);
+  // An export does not write it either.
+  const out = D.buildExport([raw], [], "1", 0);
+  assert.equal(out.includes("__proto__"), false);
+  assert.equal(out.includes("attacker.example"), false);
+  assert.equal(raw.id, 100, "what was passed in is not changed");
+  // A chat with none of this is handed on as it is, not copied.
+  const plain = chat(5);
+  assert.equal(D.mergeConversations([], [plain], () => 1).list[0], plain);
+});
+
+test("merge: your own export read back is 'already there' even where the app keeps what the importer drops", () => {
+  const cases = {
+    "a picture of a type the importer does not take (the app keeps the original type)": { messages: [{ role: "user", content: "x", images: [{ url: "data:image/avif;base64,AAAA", name: "a.avif" }] }] },
+    "a usage with no estimate": { usage: { prompt: 5, key: "k", v: 2 } },
+    "a usage whose estimate was written as null": { usage: { prompt: 5, est: null, key: "k", v: 2 } },
+    "a file entry with neither path nor file": { messages: [{ role: "user", content: "x", files: [{ name: "r.docx" }] }] },
+    "tokens that are null": { messages: [{ role: "assistant", content: "a", tokens: null }] },
+    "a content that is null": { messages: [{ role: "assistant", content: null }] },
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    const mine = [Object.assign(chat(7), extra)];
+    const back = D.parseImport(D.buildExport(mine, [], "1", 0));
+    assert.equal(back.skipped, 0, name);
+    const r = D.mergeConversations(JSON.parse(JSON.stringify(mine)), back.conversations, () => 99);
+    assert.deepEqual({ same: r.same, copies: r.copies, added: r.added, size: r.list.length }, { same: 1, copies: 0, added: 0, size: 1 }, name);
+    // A chat that really changed is still a copy: only what the importer drops is not a change.
+    const changed = JSON.parse(JSON.stringify(mine));
+    changed[0].title = "T7, edited here";
+    const c = D.mergeConversations(changed, back.conversations, () => 99);
+    assert.deepEqual({ same: c.same, copies: c.copies }, { same: 0, copies: 1 }, name + " (changed)");
+  }
+  // And a stored chat the sanitizer cannot read is compared as it is.
+  const odd = [{ id: 8, title: "no role", messages: [{ content: "x" }] }];
+  const r = D.mergeConversations(odd, [chat(8)], () => 99);
+  assert.equal(r.copies, 1);
+});
+
+test("merge: a chat held in memory with a number that is not finite is still the same as its own export, where the importer also drops something", () => {
+  // The file has a null where the chat in memory has NaN or Infinity (JSON.stringify), so the stored
+  // chat is compared as the file would have it, not as the sanitizer would read the live object.
+  const avif = { url: "data:image/avif;base64,AAAA", name: "a.avif" };
+  const cases = {
+    "NaN and a picture of a type the importer does not take": { messages: [{ role: "assistant", content: "a", tokens: { n: NaN, t: 3 }, images: [avif] }] },
+    "Infinity and a content that is null": { messages: [{ role: "assistant", content: null, speed: { tps: Infinity } }] },
+    "NaN in a list and a usage with no estimate": { usage: { prompt: 5, key: "k", v: 2 }, messages: [{ role: "assistant", content: "a", tokens: { list: [1, NaN, 3] } }] },
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    const live = Object.assign(chat(9), extra);
+    const back = D.parseImport(D.buildExport([live], [], "1", 0));
+    assert.equal(back.skipped, 0, name);
+    const r = D.mergeConversations([live], back.conversations, () => 99);
+    assert.deepEqual({ same: r.same, copies: r.copies, added: r.added }, { same: 1, copies: 0, added: 0 }, name);
+    // Still a copy when the chat in memory really differs from the file.
+    const edited = Object.assign({}, live, { title: "edited here" });
+    const c = D.mergeConversations([edited], back.conversations, () => 99);
+    assert.deepEqual({ same: c.same, copies: c.copies }, { same: 0, copies: 1 }, name + " (changed)");
+  }
+});
+
 // ---------- the same, through the page: Settings > Your chats ----------
 
 const { load } = require("./helpers/page");
@@ -593,4 +734,30 @@ test("page: a list of file copies that says whether it left rows out is believed
   assert.deepEqual(await shown({ items: rows(3), truncated: false }), { rows: 3, notes: [] });
   const none = await shown({ items: [], truncated: false });
   assert.equal(none.rows, 0);
+  // The flag is believed whenever it is there, whatever the length: a short list can be cut (the
+  // main process may list fewer than it was asked for), and a bare list is the only one that
+  // is judged by its length (an older main process; the test above has it at 999 and 1000).
+  const cut = await shown({ items: rows(3), truncated: true });
+  assert.equal(cut.rows, 3);
+  assert.equal(cut.notes.length, 1);
+  assert.match(cut.notes[0], /^Showing the newest 3 copies; older ones are still on disk in /);
+  assert.equal((await shown(rows(1000))).notes.length, 1, "a bare list of 1000");
+  assert.deepEqual((await shown(rows(999))).notes, [], "a bare list of 999");
+});
+
+test("page: a file whose tool call has a name that is not text is imported, and one that cannot be read at all says so", T, async () => {
+  const poison = "{\"toString\":0}";
+  const text = "[{\"id\":901,\"title\":\"odd\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"toolCalls\":[{\"id\":\"c1\",\"name\":" + poison +
+    ",\"arguments\":\"{}\"},{\"id\":\"c2\",\"name\":[" + poison + "],\"arguments\":\"{}\"}]}]}," + JSON.stringify(pageChat(902)) + "]";
+  const h = await load({ disk: { conversations: JSON.stringify([pageChat(1)]) }, pick: { picked: true, ok: true, name: "x.json", text } });
+  h.run("openSettings()");
+  await click(h, "dataImport");
+  assert.match(toast(h), /^2 chats added$/, "both chats came in, with no skip and no error");
+  assert.equal(h.run("conversations.length"), 3);
+  assert.equal(h.run("conversations.find((c) => c.id === 901).messages[0].toolCalls.map((t) => t.name).join('|')"), "|");
+  // If the whole file cannot be read, the user is told and nothing is changed.
+  h.run("DataIO.parseImport = () => { throw new Error('boom'); }");
+  await click(h, "dataImport");
+  assert.match(toast(h), /^x\.json: could not be read \(boom\)\. Nothing was changed\.$/);
+  assert.equal(h.run("conversations.length"), 3);
 });

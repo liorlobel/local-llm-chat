@@ -4,7 +4,7 @@
 // approval card, and runCommand() only after a yes. Nothing in this file asks; it only runs.
 //
 // This runs in the Electron main process, so nothing here may block. The only synchronous
-// file-system work is a one-time, cached lookup of the shell (a few existsSync calls). The
+// file-system work is a one-time, cached lookup of the shell (a few lookups). The
 // start folder is looked at without blocking: a folder that looks local can still be slow (a
 // mapped network drive, a junction to a share, a USB disk waking up), and a blocking look
 // froze the whole app. checkCommand() waits for the answer at most opts.folderWaitMs (2 s)
@@ -86,16 +86,20 @@ const systemRoot = () => process.env.SystemRoot || process.env.windir || "C:\\Wi
 
 // pwsh.exe as the user would get it by typing pwsh: the first PATH folder that has it. Only
 // absolute folders count (a relative entry would mean the current folder), and network
-// folders are skipped so that an unreachable share cannot stall this lookup.
+// folders are skipped so that an unreachable share cannot stall this lookup. The pwsh.exe of a
+// Microsoft Store install is an app-execution alias (a link that fs.existsSync, which follows
+// it, says false for, though it runs), so the test is the launchers' (launchers.js isThere),
+// which does not follow it: a launcher script and a command then run under the same PowerShell.
 function findPwsh() {
+  const { isThere } = require("./launchers");
   for (const raw of String(process.env.PATH || "").split(path.delimiter)) {
     const dir = raw.trim().replace(/^"(.*)"$/, "$1");
     if (!dir || !path.win32.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) continue;
     const exe = path.win32.join(dir, "pwsh.exe");
-    if (fs.existsSync(exe)) return exe;
+    if (isThere(exe)) return exe;
   }
   const std = path.win32.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
-  return fs.existsSync(std) ? std : null;
+  return isThere(std) ? std : null;
 }
 
 let shellCache = null;
