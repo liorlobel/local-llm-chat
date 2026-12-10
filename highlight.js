@@ -72,6 +72,7 @@
     [/"[^"\n]*"/y, "tk-str"],
     [/'[^'\n]*'/y, "tk-str"],
     [/[A-Za-z_][\w:.-]*(?=\s*=)/y, "tk-att"],
+    [/[A-Za-z_][\w:.-]*/y, null], // a word is consumed whole, so the rules above run once per word
   ];
 
   const cssRules = [
@@ -95,6 +96,7 @@
     [/--[^\n]*/y, "tk-com"],
     [/\/\*[\s\S]*?(?:\*\/|$)/y, "tk-com"],
     [/'(?:''|\\[\s\S]|[^'\\])*(?:'|\n|$)/y, "tk-str"],
+    DQ, // a quoted name, or a string in MySQL: colored the same
     [kw("select|from|where|join|inner|left|right|outer|full|cross|on|using|group|by|order|having|limit|offset|distinct|as|and|or|not|null|is|in|like|between|exists|case|when|then|else|end|insert|into|values|update|set|delete|create|table|alter|drop|index|view|primary|key|foreign|references|default|unique|check|constraint|autoincrement|union|all|any|asc|desc|cascade|begin|commit|rollback|transaction|temporary","i"), "tk-kw"],
     [kw("count|sum|avg|min|max|length|substr|substring|replace|trim|upper|lower|cast|coalesce|nullif|round","i"), "tk-bi"],
     [/[A-Za-z_][\w$]*(?=\s*\()/y, "tk-fn"],
@@ -124,23 +126,39 @@
     NUM,
     [/[A-Za-z_][\w.%+-]*/y, null],
   ];
+  // What the generic rules and the "--" languages below have in common after their comments and strings.
+  const genericWords = [
+    [kw("if|else|elif|then|for|while|do|end|function|fn|def|class|struct|enum|interface|type|impl|trait|public|private|protected|static|final|void|int|float|double|char|bool|string|var|val|let|mut|const|return|yield|await|async|import|include|from|export|package|use|module|new|delete|this|null|none|nil|true|false|switch|case|default|break|continue|try|catch|except|finally|throw|raise|match|when|in|of|and|or|not|is|with|pass|lambda|global|extern|unsigned|signed|short|long|sizeof|typedef|define|ifdef|ifndef|endif|pragma","i"), "tk-kw"],
+    [/[A-Za-z_]\w*(?=\s*\()/y, "tk-fn"],
+    NUM,
+    [/[A-Za-z_]\w*/y, null], // a name is consumed whole: no digits of it colored as numbers, and one pass per word
+  ];
   const genericRules = [
     WS,
     [/\/\/[^\n]*/y, "tk-com"],
     [/#[^\n]*/y, "tk-com"],
-    [/--[^\n]*/y, "tk-com"],
+    [/(?<!\S)--(?=\s|$)[^\n]*/y, "tk-com"], // Lua, SQL, Haskell: "-- text"; not the decrement in "i--" or "--i"
     [/\/\*[\s\S]*?(?:\*\/|$)/y, "tk-com"],
     [/<!--[\s\S]*?(?:-->|$)/y, "tk-com"],
     [/`(?:\\[\s\S]|[^`\\])*(?:`|$)/y, "tk-str"],
     DQ, SQ,
-    [kw("if|else|elif|then|for|while|do|end|function|fn|def|class|struct|enum|interface|type|impl|trait|public|private|protected|static|final|void|int|float|double|char|bool|string|var|val|let|mut|const|return|yield|await|async|import|include|from|export|package|use|module|new|delete|this|null|none|nil|true|false|switch|case|default|break|continue|try|catch|except|finally|throw|raise|match|when|in|of|and|or|not|is|with|pass|lambda|global|extern|unsigned|signed|short|long|sizeof|typedef|define|ifdef|ifndef|endif|pragma","i"), "tk-kw"],
-    [/[A-Za-z_]\w*(?=\s*\()/y, "tk-fn"],
-    NUM,
+    ...genericWords,
+  ];
+  // Languages whose comment is "--" (and nothing else is: "#" is Lua's length operator, "//" its
+  // integer division). Here "--" is a comment wherever it stands, which the generic rules cannot
+  // say, because there "i--" and "--i" are decrements.
+  const dashRules = [
+    WS,
+    [/--\[(=*)\[[\s\S]*?(?:\]\1\]|$)/y, "tk-com"], // Lua: --[[ ... ]] and --[==[ ... ]==]
+    [/\{-[\s\S]*?(?:-\}|$)/y, "tk-com"], // Haskell: {- ... -}
+    [/--[^\n]*/y, "tk-com"],
+    DQ, SQ,
+    ...genericWords,
   ];
 
   const RULES = {
     js: jsRules, py: pyRules, json: jsonRules, bash: bashRules,
-    html: htmlRules, css: cssRules, sql: sqlRules, r: rRules, make: makeRules, generic: genericRules,
+    html: htmlRules, css: cssRules, sql: sqlRules, r: rRules, make: makeRules, dash: dashRules, generic: genericRules,
   };
 
   const ALIAS = {
@@ -150,14 +168,33 @@
     sh: "bash", bash: "bash", shell: "bash", zsh: "bash", console: "bash", "shell-session": "bash", terminal: "bash",
     html: "html", htm: "html", xml: "html", svg: "html",
     css: "css", scss: "css", less: "css",
-    sql: "sql", sqlite: "sql",
+    sql: "sql", sqlite: "sql", postgres: "sql", postgresql: "sql", pgsql: "sql", plpgsql: "sql", mysql: "sql", mariadb: "sql", tsql: "sql", plsql: "sql",
+    lua: "dash", luau: "dash", haskell: "dash", hs: "dash", elm: "dash", purescript: "dash",
     r: "r", rlang: "r", rscript: "r",
     make: "make", makefile: "make", gnumake: "make", mk: "make",
   };
 
+  // Beyond these sizes a block is shown as plain text: one line of 20,000 characters is a minified
+  // blob or a sequence, not code to read, and some rules take time in proportion to a line's length.
+  const MAX_CHARS = 250000;
+  const MAX_LINE = 20000;
+
+  function longestLine(text) {
+    let longest = 0;
+    let from = 0;
+    for (;;) {
+      const nl = text.indexOf("\n", from);
+      const end = nl < 0 ? text.length : nl;
+      if (end - from > longest) longest = end - from;
+      if (nl < 0) return longest;
+      from = nl + 1;
+    }
+  }
+
   function highlight(code, lang) {
     const rules = RULES[ALIAS[String(lang == null ? "" : lang).toLowerCase().trim()] || "generic"];
     const text = String(code == null ? "" : code);
+    if (text.length > MAX_CHARS || longestLine(text) > MAX_LINE) return esc(text);
     let out = "";
     let i = 0;
     while (i < text.length) {

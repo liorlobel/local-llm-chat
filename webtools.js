@@ -21,6 +21,10 @@
 //     a lookup function handed to http(s).request. A DNS answer that changes between the
 //     check and the connection (DNS rebinding) therefore cannot move the connection.
 //  3. Redirects are followed by hand, at most 5, and every hop goes through 1 and 2 again.
+//     Only within the site the call named: the user approved that host (the card, "allow this
+//     site for this chat"), so a redirect to another host is not followed. The model is told
+//     the new address and has to ask for it, which raises a card for that host. (www.x.com and
+//     x.com count as one site; http to https on the same host is no change.)
 //  4. GET only, with no cookies, Referer or credentials, the normal certificate checks
 //     (whatever NODE_TLS_REJECT_UNAUTHORIZED says) and no proxy; one deadline covers the
 //     whole fetch, and at most 5 MB of decompressed body is read, so a small compressed
@@ -1641,6 +1645,10 @@ function failure(e, why, ctx) {
   return fail("Error: the fetch failed: " + msg + (code && !msg.includes(code) ? " (" + code + ")" : "") + ".", "Failed" + (code ? " (" + code + ")" : ""));
 }
 
+// The host as the approval knows it: lower case, and without a leading "www.", so that a
+// redirect between example.com and www.example.com stays on the site that was approved.
+const siteOf = (hostname) => String(hostname).toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+
 // A refusal on a redirect hop says where the redirect came from.
 function fromRedirect(e, from, to) {
   if (from && e instanceof ToolError) e.message += " (" + from + " redirected to " + clip(to, 300) + ".)";
@@ -1653,6 +1661,7 @@ async function fetchOnce(a, ctx) {
   const start = args.start;
   let url = checkUrlWith(args.url, ctx.allowPrivate, ctx.own).url;
   const first = url.href;
+  const approved = siteOf(url.hostname); // the site the card named; redirects stay on it
   ctx.host = url.hostname;
   let redirectedFrom = null; // the address that redirected to url
   let res;
@@ -1687,6 +1696,13 @@ async function fetchOnce(a, ctx) {
       url = checkUrlWith(next.href, ctx.allowPrivate, ctx.own).url;
     } catch (e) {
       throw fromRedirect(e, redirectedFrom, next.href);
+    }
+    // Another site is not fetched on the approval of this one: not even looked up. The model
+    // gets the address and asks again, and the user is asked about the new host.
+    if (siteOf(url.hostname) !== approved) {
+      throw new ToolError(redirectedFrom + " redirected to " + clip(url.href, WEB_LIMITS.linkUrlChars) +
+        ", a different site, so it was not fetched. To read that page, call fetch_url again with that address.",
+      "Redirected to " + clip(url.hostname, 50));
     }
     ctx.host = url.hostname;
   }

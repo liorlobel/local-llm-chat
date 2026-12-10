@@ -1,317 +1,352 @@
 "use strict";
 // .docx reading and writing for the read_docx and write_docx tools. A .docx is a ZIP of XML
 // parts; the text is in word/document.xml (plus footnotes, endnotes, headers and footers).
-// This file is plain Node (no dependencies) and is tested without Electron:
+// This file is plain Node and is tested without Electron:
 //  - readDocx(buf): the document's text as Markdown-ish lines (headings get #, table rows are
 //    tab-separated), from the main part and, when they are there, the notes and headers/footers;
-//  - buildDocx(text): a minimal, valid .docx package from text (blank line = new paragraph,
-//    "#"/"##"/"###" headings, "- " bullets, "1. " numbered lines);
+//  - buildDocx(text): a minimal, valid .docx package from text (every line is a paragraph, a
+//    blank line an empty one; "#"/"##"/"###" headings, "- " bullets, "1. " numbered lines);
 //  - isDocx(buf): whether bytes start with a ZIP local file header (PK\x03\x04).
-// Only the ZIP features a .docx needs are handled: stored and deflated entries, no data
-// descriptors, no encryption, no ZIP64. Anything else is refused with a clear message.
+// The ZIP container is read and written by zip.js (parts are inflated when asked for, and
+// checked against their size and CRC) and the XML is scanned with xml.js, so what holds for
+// those holds here: linear time, no entity expansion, any namespace prefix.
 
-const zlib = require("zlib");
+const X = require("./xml");
+const { readZip, writeZip, isZip, ZipError } = require("./zip");
 
-const MAX_ENTRIES = 4096;        // entries a package may hold
-const MAX_ENTRY_BYTES = 200 << 20; // the largest single part that is inflated
-const MAX_TOTAL_BYTES = 400 << 20; // the size of all inflated parts together
-const MAX_PARAGRAPHS = 20000;    // lines one read produces
+const MAX_PARAGRAPHS = 20000;    // lines one part produces
 const MAX_XML_CHARS = 4000000;   // the most XML one part may hold
 const MAX_TEXT = 400000;         // the most text readDocx returns
+const MAX_LISTS = 1000;          // numbered lists buildDocx starts afresh (more continue the last)
 
-const BAD_ZIP = "That file is not a readable .docx package (the ZIP container is damaged or uses a format this tool does not read).";
 const NOT_WORD = "That .docx file is not a Word document (word/document.xml is missing). It may be damaged, or not made by Word.";
+const TOO_MUCH_XML = "That document is too large to read (too much XML).";
+const TOO_DEEP = "That document is nested more deeply than this tool reads.";
+const CUT_NOTE = "[... the document is longer than this tool reads ...]";
 
 class DocxError extends Error {}
 
-// ---------- ZIP ----------
-
-// The entries of a ZIP, by name (the last of a repeated name wins): { name, method, data }.
-function readZip(buf) {
-  if (buf.length < 22) throw new DocxError(BAD_ZIP);
-  // The end-of-central-directory record, searched from the end (a ZIP may hold a comment).
-  let eocd = -1;
-  const from = Math.max(0, buf.length - 66000);
-  for (let i = buf.length - 22; i >= from; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new DocxError(BAD_ZIP);
-  const count = buf.readUInt16LE(eocd + 10);
-  let off = buf.readUInt32LE(eocd + 16);
-  if (count === 0xffff || off === 0xffffffff) throw new DocxError("That .docx file is a ZIP64 archive, which this tool does not read.");
-  const entries = new Map();
-  let total = 0;
-  for (let n = 0; n < count; n++) {
-    if (off + 46 > buf.length || buf.readUInt32LE(off) !== 0x02014b50) throw new DocxError(BAD_ZIP);
-    const flags = buf.readUInt16LE(off + 8);
-    const method = buf.readUInt16LE(off + 10);
-    const compSize = buf.readUInt32LE(off + 20);
-    const nameLen = buf.readUInt16LE(off + 28);
-    const extraLen = buf.readUInt16LE(off + 30);
-    const commentLen = buf.readUInt16LE(off + 32);
-    const localOff = buf.readUInt32LE(off + 42);
-    const name = buf.subarray(off + 46, off + 46 + nameLen).toString("utf8");
-    if (entries.size >= MAX_ENTRIES && !entries.has(name)) throw new DocxError(BAD_ZIP);
-    if (flags & 0x1) throw new DocxError("That .docx file is encrypted (password-protected), which this tool does not read.");
-    if (method !== 0 && method !== 8) throw new DocxError(BAD_ZIP);
-    // The local header holds the same name and extra fields; the data starts after them.
-    if (localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) throw new DocxError(BAD_ZIP);
-    const dataOff = localOff + 30 + buf.readUInt16LE(localOff + 26) + buf.readUInt16LE(localOff + 28);
-    const comp = buf.subarray(dataOff, dataOff + compSize);
-    if (comp.length !== compSize) throw new DocxError(BAD_ZIP);
-    let data;
-    if (method === 0) {
-      data = comp;
-    } else {
-      try { data = zlib.inflateRawSync(comp, { maxOutputLength: MAX_ENTRY_BYTES }); } catch (e) { throw new DocxError(BAD_ZIP); }
-    }
-    total += data.length;
-    if (total > MAX_TOTAL_BYTES) throw new DocxError(BAD_ZIP);
-    entries.set(name, { name, method, data });
-    off += 46 + nameLen + extraLen + commentLen;
-  }
-  return entries;
-}
-
-// A ZIP of the given entries, each stored or deflated. Entries: { name, data }.
-function writeZip(entries) {
-  const locals = [];
-  const centrals = [];
-  let offset = 0;
-  for (const e of entries) {
-    const name = Buffer.from(e.name, "utf8");
-    const comp = zlib.deflateRawSync(e.data, { level: 9 });
-    const useComp = comp.length < e.data.length ? comp : e.data;
-    const method = useComp === e.data ? 0 : 8;
-    const crc = crc32(e.data);
-    const head = Buffer.alloc(30);
-    head.writeUInt32LE(0x04034b50, 0);
-    head.writeUInt16LE(20, 4);            // version needed: 2.0
-    head.writeUInt16LE(0, 6);             // flags: UTF-8 names are marked in the central header
-    head.writeUInt16LE(method, 8);
-    head.writeUInt16LE(0, 10);            // time (fixed: the bytes must be the same each build)
-    head.writeUInt16LE(0x2821, 12);       // date: 1996-01-01
-    head.writeUInt32LE(crc, 14);
-    head.writeUInt32LE(useComp.length, 18);
-    head.writeUInt32LE(e.data.length, 22);
-    head.writeUInt16LE(name.length, 26);
-    head.writeUInt16LE(0, 28);
-    locals.push(head, name, useComp);
-    const cent = Buffer.alloc(46);
-    cent.writeUInt32LE(0x02014b50, 0);
-    cent.writeUInt16LE(20, 4);            // version made by
-    cent.writeUInt16LE(20, 6);            // version needed
-    cent.writeUInt16LE(0x800, 8);         // flags: the name is UTF-8
-    cent.writeUInt16LE(method, 10);
-    cent.writeUInt16LE(0, 12);
-    cent.writeUInt16LE(0x2821, 14);
-    cent.writeUInt32LE(crc, 16);
-    cent.writeUInt32LE(useComp.length, 20);
-    cent.writeUInt32LE(e.data.length, 24);
-    cent.writeUInt16LE(name.length, 28);
-    cent.writeUInt32LE(0, 38);            // external attributes: a plain file
-    cent.writeUInt32LE(offset, 42);
-    centrals.push(cent, name);
-    offset += head.length + name.length + useComp.length;
-  }
-  const central = Buffer.concat(centrals);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(entries.length, 8);
-  end.writeUInt16LE(entries.length, 10);
-  end.writeUInt32LE(central.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, central, end]);
-}
-
-// CRC-32 (the ZIP variant), table built on first use.
-let crcTable = null;
-function crc32(buf) {
-  if (!crcTable) {
-    crcTable = new Int32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      crcTable[n] = c;
-    }
-  }
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-const isDocx = (buf) => buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+const isDocx = isZip;
 
 // ---------- reading ----------
 
-// The text of a .docx package's bytes: { text, paragraphs, tables }. Throws a DocxError for a
-// file that is not a readable Word document.
+// The text of a .docx package's bytes: { text, paragraphs, tables, cut }. `cut` is true when
+// part of the document is not in the text (it has more lines or characters than are read); the
+// text then ends with a note that says so. Throws a DocxError for a file that is not a
+// readable Word document.
 function readDocx(buf) {
-  const entries = readZip(buf);
-  const main = entries.get("word/document.xml");
-  if (!main) throw new DocxError(NOT_WORD);
-  const parts = [main];
-  for (const part of ["word/footnotes.xml", "word/endnotes.xml"]) {
-    const e = entries.get(part);
-    if (e) parts.push(e);
+  try {
+    return readParts(readZip(buf, ".docx"));
+  } catch (e) {
+    // zip.js and xml.js have errors of their own; the tools know this one
+    if (e instanceof ZipError || e instanceof X.XmlError) throw new DocxError(e.message);
+    throw e;
   }
-  const hf = [...entries.keys()].filter((n) => /^word\/(header|footer)\d*\.xml$/.test(n)).sort();
-  for (const n of hf) parts.push(entries.get(n));
+}
 
+function readParts(zip) {
+  if (!zip.has("word/document.xml")) throw new DocxError(NOT_WORD);
+  const names = ["word/document.xml"];
+  for (const part of ["word/footnotes.xml", "word/endnotes.xml"]) if (zip.has(part)) names.push(part);
+  names.push(...zip.names.filter((n) => /^word\/(header|footer)\d*\.xml$/i.test(n)).sort());
+
+  const headingOf = headingResolver(zip);
   const out = [];
   let paragraphs = 0;
   let tables = 0;
-  for (const part of parts) {
-    const r = parseDocumentXml(part.data.toString("utf8"));
+  let cut = false;
+  for (const name of names) {
+    // more bytes than three times the characters allowed is more characters than allowed
+    if (zip.get(name).length > 3 * MAX_XML_CHARS) throw new DocxError(TOO_MUCH_XML);
+    const r = parseDocumentXml(zip.text(name), headingOf);
     paragraphs += r.paragraphs;
     tables += r.tables;
+    if (r.cut) cut = true;
     if (r.text) out.push(r.text);
   }
   let text = out.join("\n");
-  if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + "\n[... the document is longer than this tool reads ...]";
-  return { text, paragraphs, tables };
+  if (text.length > MAX_TEXT) {
+    text = text.slice(0, MAX_TEXT) + "\n" + CUT_NOTE;
+    cut = true;
+  }
+  return { text, paragraphs, tables, cut };
+}
+
+// The attribute of a token that is written with a prefix (w:val), or without one.
+const valueOf = (t, local) => {
+  const v = X.relAttr(t, local);
+  return v !== undefined ? v : X.attr(t, local);
+};
+
+// A function from a paragraph style's id to the heading level (1 to 6) it stands for, 0 for a
+// style that is not a heading. Word keeps the English name of its built-in styles in styles.xml
+// ("heading 1") whatever the language of the program, and gives the style an id of its own
+// language, so the id is looked up there: by that name, by an outline level, and through the
+// style it is based on. The English ids (Heading1) work without a styles.xml too. A styles part
+// that cannot be read leaves the ids as the only guide; it does not stop the text being read.
+function headingResolver(zip) {
+  const styles = new Map(); // style id -> { name, outline (null: none), based }
+  try {
+    if (zip.has("word/styles.xml") && zip.get("word/styles.xml").length <= 3 * MAX_XML_CHARS) {
+      let cur = null;
+      for (const t of X.tokens(zip.text("word/styles.xml"))) {
+        if (t.type === "close") {
+          if (t.local === "style") cur = null;
+        } else if (t.type === "open") {
+          if (t.local === "style") {
+            const id = t.self ? undefined : valueOf(t, "styleId");
+            cur = id === undefined ? null : { name: "", outline: null, based: "" };
+            if (cur) styles.set(id, cur);
+          } else if (cur && t.local === "name") {
+            cur.name = valueOf(t, "val") || "";
+          } else if (cur && t.local === "basedOn") {
+            cur.based = valueOf(t, "val") || "";
+          } else if (cur && t.local === "outlineLvl") {
+            const n = parseInt(valueOf(t, "val"), 10);
+            if (n >= 0) cur.outline = n;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (!(e instanceof ZipError || e instanceof X.XmlError)) throw e;
+    styles.clear();
+  }
+  const levelOf = (id) => {
+    for (let s = styles.get(id), hops = 0; s && hops < 20; s = styles.get(s.based), hops++) {
+      const m = /^heading\s*([1-9])$/i.exec(s.name.trim());
+      if (m) return Number(m[1]);
+      if (s.outline !== null) return s.outline < 9 ? s.outline + 1 : 0; // 9 is body text
+    }
+    const e = /^Heading([1-9])$/i.exec(id);
+    return e ? Number(e[1]) : 0;
+  };
+  const known = new Map();
+  return (id) => {
+    let level = known.get(id);
+    if (level === undefined) {
+      level = Math.min(6, levelOf(id));
+      known.set(id, level);
+    }
+    return level;
+  };
 }
 
 // One WordprocessingML part as lines. A paragraph is one line (its runs joined; w:br and w:cr
-// become \n, w:tab a tab); a table makes a line per row with its cells tab-separated; nested
-// tables are flattened. Empty paragraphs between blocks are left out, so the text has no blank
-// lines. The XML is parsed with a small scanner (no dependencies).
-function parseDocumentXml(xml) {
-  if (xml.length > MAX_XML_CHARS) throw new DocxError("That document is too large to read (too much XML).");
+// become \n, w:tab a tab); a table makes a line per row with its cells tab-separated, and a
+// table inside a cell is flattened into the words of that cell. Empty paragraphs between blocks
+// are left out, so the text has no blank lines. Only the text of w:t is text: field
+// instructions (w:instrText), deleted text (everything inside w:del and w:moveFrom) and the
+// fallback copy Word writes beside a drawing (mc:Fallback) are skipped, and so is the space
+// between tags. A text box in a paragraph (w:txbxContent holds paragraphs of its own) is read
+// after that paragraph's own text. Elements are matched by local name, so any namespace prefix
+// will do. headingOf(styleId) is the heading level of a paragraph style (0: none). After
+// MAX_PARAGRAPHS lines the rest of the part is dropped, with a note at the end (`cut`).
+function parseDocumentXml(xml, headingOf) {
+  if (xml.length > MAX_XML_CHARS) throw new DocxError(TOO_MUCH_XML);
   const lines = [];
-  let cur = null;          // the paragraph being read (null: not in one)
-  let curStyle = null;     // the w:pStyle of the paragraph being read
-  let cell = null;         // the words of the table cell being read (null outside a cell)
-  let row = null;          // the table row being read
-  let depth = 0;           // table depth: > 0 inside a table
+  const paras = [];        // the paragraphs being read, outermost first: { text, style, grids, after }
+  const grids = [];        // the tables being read, outermost first: { row, cell }
+  const stack = [];        // the local names of the open elements
+  let skipFrom = -1;       // when >= 0: the stack index of the element whose content is skipped
+  let textOn = false;      // inside a w:t
+  let inChange = 0;        // inside a w:pPrChange (the old properties of a paragraph)
   let paragraphs = 0;
   let tables = 0;
-  let elements = 0;
+  let cut = false;
 
-  const endPara = () => {
-    if (cur === null) return;
-    const text = cur.trim();
-    const style = curStyle;
-    cur = null;
-    curStyle = null;
-    if (!text) return; // an empty paragraph is left out
-    paragraphs++;
-    if (depth > 0) {
-      if (cell !== null) cell.push(text);
+  const addLine = (s) => {
+    if (lines.length < MAX_PARAGRAPHS) lines.push(s);
+    else cut = true;
+  };
+  // A finished paragraph: a table cell takes it as words, otherwise it is a line (with # for a heading).
+  const emit = (text, style) => {
+    if (grids.length) {
+      const g = grids[grids.length - 1];
+      if (g.cell !== null) g.cell.push(text);
       return;
     }
-    if (lines.length >= MAX_PARAGRAPHS) return;
-    const m = /^Heading(\d)$/.exec(style || "");
-    lines.push(m ? "#".repeat(Math.min(6, Number(m[1]))) + " " + text : text);
+    const level = style ? headingOf(style) : 0;
+    addLine(level ? "#".repeat(level) + " " + text : text);
+  };
+  const endPara = () => {
+    const p = paras.pop();
+    if (!p) return;
+    const text = p.text.trim();
+    if (text) paragraphs++; // an empty paragraph is left out
+    const outer = paras.length ? paras[paras.length - 1] : null;
+    if (outer && outer.grids === p.grids) {
+      // in a text box inside a paragraph: it comes after that paragraph's own text
+      if (text) outer.after.push({ text, style: p.style });
+      for (const a of p.after) outer.after.push(a);
+    } else {
+      if (text) emit(text, p.style);
+      for (const a of p.after) emit(a.text, a.style);
+    }
+  };
+  const addText = (s) => {
+    if (!s) return;
+    const p = paras[paras.length - 1];
+    if (p) {
+      p.text += s;
+    } else if (grids.length && grids[grids.length - 1].cell !== null) {
+      grids[grids.length - 1].cell.push(s); // text in a cell with no paragraph around it
+    }
+  };
+  const closeCell = (g) => {
+    if (g.cell === null) return;
+    g.row.push(g.cell.join(" ").trim());
+    g.cell = null;
   };
   const endRow = () => {
-    if (!row) return;
-    if (lines.length < MAX_PARAGRAPHS) lines.push(row.join("\t"));
-    row = null;
-    cell = null;
+    const g = grids[grids.length - 1];
+    if (!g || g.row === null) return;
+    closeCell(g);
+    const cells = g.row;
+    g.row = null;
+    if (grids.length === 1) {
+      addLine(cells.join("\t"));
+    } else {
+      // a table inside a table: its row is words of the cell around it
+      const outer = grids[grids.length - 2];
+      const words = cells.filter(Boolean).join(" ");
+      if (outer.cell !== null && words) outer.cell.push(words);
+    }
   };
 
-  const re = /<(\/?)([\w:.-]+)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>|([^<]+)/g;
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    if (m[5] !== undefined) {
-      // Text between tags.
-      if (cur !== null) {
-        const t = decodeXml(m[5]);
-        if (t) cur += t;
-      } else if (cell !== null) {
-        const t = decodeXml(m[5]);
-        if (t) cell.push(t);
-      }
-      continue;
+  const push = (name) => {
+    if (stack.length >= X.LIMITS.depth) throw new DocxError(TOO_DEEP);
+    stack.push(name);
+  };
+  const open = (t) => {
+    const name = t.local;
+    if (skipFrom >= 0) { // inside what is skipped: only the nesting is followed
+      if (!t.self) push(name);
+      return;
     }
-    elements++;
-    if (elements > 4000000) throw new DocxError("That document is too large to read (too much XML).");
-    const close = m[1] === "/";
-    const tag = m[2];
-    const attrs = m[3] || "";
-    if (close) {
-      if (tag === "w:p") endPara();
-      else if (tag === "w:tc") {
-        if (cell !== null) { endPara(); row.push(cell.join(" ").trim()); }
-        cell = null;
-      } else if (tag === "w:tr") endRow();
-      else if (tag === "w:tbl") {
-        if (row) endRow();
-        depth--;
-      }
-      continue;
+    const p = paras[paras.length - 1];
+    const g = grids[grids.length - 1];
+    switch (name) {
+      case "Fallback": case "del": case "moveFrom":
+        if (!t.self) { push(name); skipFrom = stack.length - 1; }
+        return;
+      case "p":
+        if (!t.self) {
+          push(name);
+          paras.push({ text: "", style: null, grids: grids.length, after: [] });
+        }
+        return;
+      case "t":
+        if (!t.self) { push(name); textOn = true; }
+        return;
+      case "br": case "cr": case "tab": // in a run (w:tab is also a tab stop, in w:tabs)
+        if (p && stack[stack.length - 1] === "r") p.text += name === "tab" ? "\t" : "\n";
+        break;
+      case "pStyle":
+        if (p && !inChange && stack[stack.length - 1] === "pPr") {
+          const v = valueOf(t, "val");
+          if (v !== undefined) p.style = v;
+        }
+        break;
+      case "pPrChange":
+        if (!t.self) { push(name); inChange++; }
+        return;
+      case "tbl":
+        if (!t.self) { push(name); grids.push({ row: null, cell: null }); tables++; }
+        return;
+      case "tr":
+        if (!t.self) {
+          push(name);
+          if (g) { endRow(); g.row = []; } // a row left open is closed here
+        }
+        return;
+      case "tc":
+        if (!t.self) {
+          push(name);
+          if (g && g.row !== null) { closeCell(g); g.cell = []; }
+        }
+        return;
+      default:
     }
-    if (m[4] === "/") {
-      // A self-closing tag.
-      if (tag === "w:br" || tag === "w:cr") {
-        if (cur !== null) cur += "\n";
-      } else if (tag === "w:tab") {
-        if (cur !== null) cur += "\t";
-      } else if (tag === "w:t" && cur !== null) {
-        cur += decodeXml(attrs);
-      } else if (tag === "w:pStyle") {
-        const v = /w:val="([^"]*)"/.exec(attrs);
-        if (v && cur !== null) curStyle = v[1];
-      }
-      continue;
+    if (!t.self) push(name);
+  };
+  // What closing an element does (the one in the middle of the stack is closed with those
+  // inside it, innermost first, so an element left open does not hold up the rest).
+  const onClose = (name) => {
+    switch (name) {
+      case "t": textOn = false; break;
+      case "pPrChange": inChange--; break;
+      case "p": endPara(); break;
+      case "tc": if (grids.length) closeCell(grids[grids.length - 1]); break;
+      case "tr": endRow(); break;
+      case "tbl": endRow(); grids.pop(); break;
+      default:
     }
-    if (tag === "w:p") {
-      cur = "";
-      curStyle = null;
-    } else if (tag === "w:pStyle") {
-      const v = /w:val="([^"]*)"/.exec(attrs);
-      if (v && cur !== null) curStyle = v[1];
-    } else if (tag === "w:tbl") {
-      depth++;
-      tables++;
-    } else if (tag === "w:tr") {
-      row = [];
-      cell = null;
-    } else if (tag === "w:tc") {
-      cell = [];
+  };
+  const popTo = (k) => {
+    while (stack.length > k) {
+      const name = stack.pop();
+      if (skipFrom >= 0 && stack.length >= skipFrom) { // inside what is skipped, or its start
+        if (stack.length === skipFrom) skipFrom = -1;
+        continue;
+      }
+      onClose(name);
+    }
+  };
+
+  for (const t of X.tokens(xml)) {
+    if (t.type === "text") {
+      if (textOn && skipFrom < 0) addText(t.text);
+    } else if (t.type === "open") {
+      open(t);
+    } else {
+      const k = stack.lastIndexOf(t.local);
+      if (k >= 0) popTo(k);
     }
   }
-  endPara();
-  endRow();
-  return { text: lines.join("\n"), paragraphs, tables };
+  popTo(0); // elements left open at the end
+  if (cut) lines.push(CUT_NOTE);
+  return { text: lines.join("\n"), paragraphs, tables, cut };
 }
-
-// XML entities and numeric references, in text and in attribute values.
-function decodeXml(s) {
-  return s
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => codePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => codePoint(Number(d)))
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, "\"")
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, "&");
-}
-
-const codePoint = (n) => {
-  if (!Number.isFinite(n) || n < 0 || n > 0x10ffff) return "";
-  try { return String.fromCodePoint(n); } catch (e) { return ""; }
-};
 
 // ---------- writing ----------
 
-// Text as a minimal .docx package: blank lines end paragraphs, "#"/"##"/"###" make Heading 1
-// to 3, "- " makes a bullet, "1. " a numbered line; everything else is a plain paragraph.
+// Text as a minimal .docx package: every line is a paragraph (a blank line an empty one),
+// "#"/"##"/"###" make Heading 1 to 3, "- " makes a bullet, "1. " a numbered line; everything else
+// is a plain paragraph. A vertical tab or a form feed (a line break or a page break in text from
+// Word or a PDF) ends a line like a line feed; the other characters XML cannot hold are dropped
+// before a line is looked at ("# " and a backspace is the plain paragraph "#", not an empty
+// heading). The patterns below end in (.*)$ with the s flag: U+2028 and U+2029 are text, and
+// without it a long run of spaces before one would be tried again from every position.
+// Numbered lines in a row are one list, and a list starts again when something else comes
+// between them or the numbers start over, at the number the first line has.
 function buildDocx(text) {
   const paras = [];
-  for (const raw of String(text).replace(/\r\n?/g, "\n").split("\n")) {
-    const line = raw.replace(/\s+$/, "");
+  const starts = []; // the number each numbered list begins at: list k is w:num 2 + k
+  let list = -1;     // the numbered list the last line was in (-1: none)
+  let last = 0;      // the number that line had
+  for (const raw of X.clean(String(text).replace(/\r\n?|[\v\f]/g, "\n")).split("\n")) {
+    const line = raw.trimEnd();
     if (!line.trim()) {
       paras.push({ type: "p" });
       continue;
     }
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    const n = /^(\d+)[.)]\s+(.*)$/s.exec(line);
+    if (n) {
+      const num = Number(n[1]);
+      if (list < 0 || num < last) {
+        if (starts.length < MAX_LISTS) starts.push(num <= 99999 ? num : 1);
+        list = starts.length - 1; // past MAX_LISTS the last list goes on
+      }
+      last = num;
+      paras.push({ type: "p", style: "ListParagraph", numId: 2 + list, text: n[2] });
+      continue;
+    }
+    list = -1;
+    const h = /^(#{1,3})\s+(.*)$/s.exec(line);
     if (h) { paras.push({ type: "p", style: "Heading" + h[1].length, text: h[2] }); continue; }
-    const b = /^-\s+(.*)$/.exec(line);
+    const b = /^-\s+(.*)$/s.exec(line);
     if (b) { paras.push({ type: "p", style: "ListParagraph", bullet: true, text: b[1] }); continue; }
-    const n = /^(\d+)[.)]\s+(.*)$/.exec(line);
-    if (n) { paras.push({ type: "p", style: "ListParagraph", numbered: true, text: n[2] }); continue; }
     paras.push({ type: "p", text: line });
   }
   const body = paras.map((p) => paraXml(p)).join("");
@@ -327,7 +362,7 @@ function buildDocx(text) {
     { name: "word/_rels/document.xml.rels", data: Buffer.from(docRels(), "utf8") },
     { name: "word/document.xml", data: Buffer.from(document, "utf8") },
     { name: "word/styles.xml", data: Buffer.from(stylesXml(), "utf8") },
-    { name: "word/numbering.xml", data: Buffer.from(numberingXml(), "utf8") },
+    { name: "word/numbering.xml", data: Buffer.from(numberingXml(starts.length ? starts : [1]), "utf8") },
     { name: "docProps/core.xml", data: Buffer.from(coreXml(), "utf8") },
     { name: "docProps/app.xml", data: Buffer.from(appXml(), "utf8") },
   ]);
@@ -335,23 +370,28 @@ function buildDocx(text) {
 
 const xmlHeader = () => '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
 
+// Whether text starts (by its first letter) in a right-to-left script, as pptx.js decides it.
+const FIRST_LETTER = /\p{L}/u;
+const RTL_LETTER = /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u;
+function isRtl(text) {
+  const m = FIRST_LETTER.exec(text);
+  return !!m && RTL_LETTER.test(m[0]);
+}
+
+// One paragraph: w:pPr holds its style, its list (numbering) and its direction, in the order
+// the schema asks for. The text is one run; a paragraph that starts in a right-to-left script
+// is marked right-to-left (w:bidi, which also puts it against the right margin, and w:rtl on
+// the run), so punctuation, Latin words and list numbers fall on the right side of it.
 function paraXml(p) {
+  const text = p.text || "";
+  const rtl = isRtl(text);
   const props = [];
   if (p.style) props.push('<w:pStyle w:val="' + p.style + '"/>');
   if (p.bullet) props.push('<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>');
-  if (p.numbered) props.push('<w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>');
-  const runs = (p.text || "").split("\n").map((part, i) =>
-    (i > 0 ? "<w:br/>" : "") + "<w:t xml:space=\"preserve\">" + escapeXml(part) + "</w:t>"
-  ).join("");
-  return "<w:p>" + (props.length ? "<w:pPr>" + props.join("") + "</w:pPr>" : "") + "<w:r>" + runs + "</w:r></w:p>";
-}
-
-function escapeXml(s) {
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  if (p.numId) props.push('<w:numPr><w:ilvl w:val="0"/><w:numId w:val="' + p.numId + '"/></w:numPr>');
+  if (rtl) props.push("<w:bidi/>");
+  return "<w:p>" + (props.length ? "<w:pPr>" + props.join("") + "</w:pPr>" : "") +
+    "<w:r>" + (rtl ? "<w:rPr><w:rtl/></w:rPr>" : "") + '<w:t xml:space="preserve">' + X.escape(text) + "</w:t></w:r></w:p>";
 }
 
 const contentTypes = () => xmlHeader() +
@@ -380,25 +420,29 @@ const docRels = () => xmlHeader() +
 
 const stylesXml = () => xmlHeader() +
   '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
-  '<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>' +
+  // w:cs and w:szCs (and w:bCs) are the font, size and bold of right-to-left and other complex scripts
+  '<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>' +
   '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
   '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>' +
-  '<w:pPr><w:spacing w:before="240" w:after="80"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>' +
+  '<w:pPr><w:spacing w:before="240" w:after="80"/></w:pPr><w:rPr><w:b/><w:bCs/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:style>' +
   '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/>' +
-  '<w:pPr><w:spacing w:before="200" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style>' +
+  '<w:pPr><w:spacing w:before="200" w:after="60"/></w:pPr><w:rPr><w:b/><w:bCs/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>' +
   '<w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/>' +
-  '<w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style>' +
+  '<w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:bCs/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style>' +
   '<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/></w:style>' +
   "</w:styles>";
 
-const numberingXml = () => xmlHeader() +
+// The numbering part: numId 1 is the bullet list; each numbered list is a num of its own (2, 3,
+// ...) that starts at its own number, so a second list does not carry on from the first.
+const numberingXml = (starts) => xmlHeader() +
   '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
   '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/>' +
   '<w:lvlText w:val="\u2022"/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum>' +
   '<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>' +
   '<w:lvlText w:val="%1."/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum>' +
   '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>' +
-  '<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>' +
+  starts.map((s, i) => '<w:num w:numId="' + (2 + i) + '"><w:abstractNumId w:val="1"/>' +
+    '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="' + s + '"/></w:lvlOverride></w:num>').join("") +
   "</w:numbering>";
 
 const coreXml = () => xmlHeader() +
@@ -410,4 +454,4 @@ const appXml = () => xmlHeader() +
   '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">' +
   "<Application>Local LLM Chat</Application></Properties>";
 
-module.exports = { readDocx, buildDocx, isDocx, readZip, writeZip, DocxError };
+module.exports = { readDocx, buildDocx, isDocx, DocxError };

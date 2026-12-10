@@ -68,10 +68,22 @@ function kindOf(name) {
 const configPath = () => path.join(app.getPath("userData"), "file-access.json");
 const backupDir = () => path.join(app.getPath("userData"), "backups");
 
+// The settings, with defaults for what is missing. A file that is not there (the first run) gives
+// the defaults. So does a file that could not be used, and then the result says why in c.unreadable
+// (not listed in what it holds): "io" when it could not be read (a scanner holds it: it may be
+// fine a moment later), "damaged" when what was read is not settings. save() never writes over
+// such a file as if it were nothing: the folder list and the "Can write" marks are in it.
 function load() {
   const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true, library: false };
   let raw = null;
-  try { raw = JSON.parse(fs.readFileSync(configPath(), "utf8")); } catch (e) { /* first run, or unreadable */ }
+  let unreadable = null;
+  try {
+    raw = JSON.parse(fs.readFileSync(configPath(), "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) unreadable = "damaged";
+  } catch (e) {
+    if (e && e.code === "ENOENT") { /* first run */ } else unreadable = e instanceof SyntaxError ? "damaged" : "io";
+  }
+  if (unreadable) Object.defineProperty(c, "unreadable", { value: unreadable });
   if (raw && typeof raw === "object") {
     for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
       if (typeof raw[k] === "boolean") c[k] = raw[k];
@@ -90,12 +102,28 @@ function load() {
 
 function save(c) {
   const file = configPath();
+  if (c.unreadable === "io") {
+    throw new Error("The settings file could not be read just now (another program may hold it), so this setting was not saved: " +
+      "saving would have replaced the folder list in it. Try again in a moment.");
+  }
+  if (c.unreadable === "damaged") {
+    // Kept next to it, so that the folders in it can be found again.
+    try {
+      fs.renameSync(file, file + ".bad");
+    } catch (e) {
+      if (!e || e.code !== "ENOENT") throw new Error("The settings file is damaged and could not be set aside (" + (e && e.code) + "), so this setting was not saved.");
+    }
+  }
   const tmp = file + ".tmp";
   const keep = {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots: c.roots, writable: c.writable.filter((r) => c.roots.includes(r)),
     askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell, library: c.library,
   };
-  fs.writeFileSync(tmp, JSON.stringify(keep, null, 2));
+  // Flushed to disk before the rename, so that a power cut cannot leave the settings name on an
+  // empty file (the same as store.js).
+  const fd = fs.openSync(tmp, "w");
+  try { fs.writeFileSync(fd, JSON.stringify(keep, null, 2), "utf8"); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
 }
 
@@ -115,7 +143,15 @@ async function publicState(c) {
   ]);
   // exists: true, false (missing), or null when the folder did not answer in time (an
   // offline share): Settings says which, and does not wait half a minute for it.
-  const roots = c.roots.map((p, i) => ({ path: p, exists: there[i], writable: c.writable.includes(p) }));
+  // private: the name of the private folder (.ssh, gcloud...) that a chosen folder is or is inside,
+  // by its name as chosen (the tools leave such a folder out of every call and say so to the model:
+  // filetools.js prepareContext). Only there when it applies.
+  const roots = c.roots.map((p, i) => {
+    const r = { path: p, exists: there[i], writable: c.writable.includes(p) };
+    const priv = ft.privateRootName(p);
+    if (priv) r.private = priv;
+    return r;
+  });
   return {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots, askWrite: c.askWrite,
     web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
@@ -130,14 +166,32 @@ async function publicState(c) {
 // Whether p is a folder. Looked at without blocking the main process, and at most one look
 // per folder at a time: on a share that does not answer, a look can take half a minute.
 const looking = new Map(); // folder -> the look under way
+const lookingSince = new Map(); // folder -> when that look began
 function isFolder(p) {
   let pending = looking.get(p);
   if (!pending) {
     pending = fs.promises.stat(p).then((s) => s.isDirectory(), () => false);
     looking.set(p, pending);
-    pending.then(() => { if (looking.get(p) === pending) looking.delete(p); });
+    lookingSince.set(p, Date.now());
+    pending.then(() => { if (looking.get(p) === pending) { looking.delete(p); lookingSince.delete(p); } });
   }
   return pending;
+}
+
+// The chosen folders that do not answer (an offline drive or share): those whose look has not
+// ended FOLDER_WAIT_MS after it began. A tool's worker is a new thread for every call, so it
+// cannot remember that, and its own look at such a folder would hold one more thread of the
+// process's pool (four, shared with the file system, DNS and zlib) until the system gives up,
+// for every call, until they are all taken. So the look is made here, once per folder (isFolder),
+// before any worker starts, and the workers get the late ones as opts.lateFolders and pass them
+// over without a look: a call that comes while a look is under way waits for the rest of its
+// FOLDER_WAIT_MS, never for more, and a worker never looks at a folder that has not answered.
+async function lateFolders(roots) {
+  const answers = await Promise.all(roots.map((p) => {
+    isFolder(p); // starts the look when none is under way
+    return isFolderSoon(p, Math.max(0, FOLDER_WAIT_MS - (Date.now() - lookingSince.get(p))));
+  }));
+  return roots.filter((p, i) => answers[i] === null);
 }
 
 // The same, but waiting at most waitMs: null when the folder has not answered by then.
@@ -199,6 +253,13 @@ ipcMain.handle("tools:add-root", async (event) => {
   let ownReal = own;
   try { ownReal = await fs.promises.realpath(own); } catch (e) { /* not created yet */ }
   if (ft.isInside(real, own) || ft.isInside(real, ownReal)) return unchanged("That is this app's own data folder.");
+  // The tools leave such a folder out of every call (filetools.js prepareContext), so adding it
+  // would only look as if it worked: the user is told here.
+  const priv = ft.privateRootName(real);
+  if (priv) {
+    return unchanged("This folder is or is inside " + priv + ", a folder of keys or credentials, which the file tools will not use, " +
+      "so it was not added.");
+  }
   const realOf = async (p) => { try { return await fs.promises.realpath(p); } catch (e) { return null; } };
   const before = load();
   for (const p of before.roots) {
@@ -270,6 +331,14 @@ function track(id, stop, ended) {
 function anyRunning() {
   return running.size > 0;
 }
+
+// Restores under way (Settings > Replaced files > Restore). A restore is registered as a run, so
+// that quitting and updating wait for it, and a write that would start meanwhile is refused:
+// the restore takes a backup of the file as it is, copies the old version beside it and renames
+// that over it, and a write in between would be lost with no backup that holds it.
+let restoring = 0;
+const FILE_BEING_RESTORED = "Error: the user is putting back an earlier version of a file right now, so nothing was written. " +
+  "Try again in a moment.";
 
 // Stops every check and run: the page that started them is gone (reloaded or crashed), or
 // the app is quitting. Each one answers as interrupted (endedByApp), not as stopped by the
@@ -371,6 +440,30 @@ function interrupted(target, why) {
 
 const LATE_STOP = "Stop came after the write had started, so it was finished.";
 
+// A tool in a worker thread. A call on the chosen folders (opts.roots) first finds out which of
+// them do not answer (lateFolders), so that its worker never has a look of its own at one; the
+// worker starts with those as opts.lateFolders. Stop and stopAll() end the call at once while it
+// waits for that, as they would a worker (nothing has started, so nothing was written). Never
+// rejects.
+function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimitMs = COMMIT_LIMIT_MS) {
+  if (!opts || !Array.isArray(opts.roots) || !opts.roots.length) return startWorker(runId, name, args, opts, timeoutMs, commitLimitMs);
+  let stoppedBy = ""; // "user" (Stop) or BY_APP (stopAll), once it is stopped
+  let wake = () => {};
+  const woken = new Promise((resolve) => { wake = resolve; });
+  const ended = (async () => {
+    const late = await Promise.race([lateFolders(opts.roots).catch(() => []), woken]);
+    if (stoppedBy === BY_APP) return endedByApp();
+    if (stoppedBy) {
+      const writes = WRITE_TOOL_NAMES.includes(name) && opts.mode !== "check";
+      return { ok: false, text: writes ? "Stopped by the user. Nothing was written." : "Stopped by the user.", summary: "Stopped", stopped: true };
+    }
+    return startWorker(runId, name, args, Object.assign({}, opts, { lateFolders: late }), timeoutMs, commitLimitMs);
+  })();
+  // Once the worker runs, its own entry (startWorker) stops it; this one only ends the wait.
+  track(runId, (why) => { if (!stoppedBy) stoppedBy = why === BY_APP ? BY_APP : "user"; wake(); }, ended);
+  return ended;
+}
+
 // Never rejects: every way a run can end is a result. Registered in running (see there).
 //
 // A write (write_file or edit_file, run mode) posts { type: "commit", path } just before it
@@ -385,7 +478,7 @@ const LATE_STOP = "Stop came after the write had started, so it was finished.";
 // finished rather than cut off. And a write that is ended is answered once its thread has
 // exited (or after EXIT_WAIT_MS): Node still delivers what the thread posted until then, so a
 // commit sent at the last moment still counts, and the answer says the file may be incomplete.
-function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimitMs = COMMIT_LIMIT_MS) {
+function startWorker(runId, name, args, opts, timeoutMs, commitLimitMs) {
   const writes = WRITE_TOOL_NAMES.includes(name) && !(opts && opts.mode === "check");
   let stop = () => {};
   const ended = new Promise((resolve) => {
@@ -462,6 +555,10 @@ function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimi
       answer({ ok: false, text: "Error: the tool could not start (" + e.message + ").", summary: "Failed" });
       return;
     }
+    // A library call makes a private copy of the Zotero database that only its own end removes;
+    // a thread that is stopped half way cannot, so once it has exited the copy is swept here.
+    // The number is noted now: worker.threadId is -1 after the exit.
+    const libraryThread = kindOf(name) === "library" ? worker.threadId : -1;
     timer = setTimeout(() => endSoon("time", {
       ok: false,
       text: "Error: the tool took longer than " + timeoutMs / 1000 + " seconds and was stopped. " +
@@ -501,6 +598,12 @@ function runInWorker(runId, name, args, opts, timeoutMs = TIMEOUT_MS, commitLimi
       finish(committed ? interrupted(target, why) : { ok: false, text: "Error: " + why, summary: "Failed" });
     });
     worker.on("exit", (code) => {
+      // Before the answer is looked at: a library call ended by Stop or the time limit has
+      // answered already, and it is then that its copy is left behind. Nothing else of the
+      // thread's is touched, and nothing of a thread that is still running (the id is its own).
+      if (libraryThread > 0) {
+        try { library().sweepCopies({ thread: libraryThread }); } catch (e) { /* swept by the next call */ }
+      }
       if (settled) return;
       if (ending) {
         answer(ending);
@@ -770,6 +873,7 @@ async function runCall(req) {
   const expect = r.expect && typeof r.expect === "object" && !Array.isArray(r.expect) ? r.expect : null;
   if (kind === "read") return cleanResult(await runRead(runId, name, args, c, expect));
   if (kind === "write") {
+    if (restoring) return { ok: false, text: FILE_BEING_RESTORED, summary: "Busy", stopped: false };
     pruneBackups();
     return cleanResult(await runInWorker(runId, name, args, Object.assign(writeOpts(c), { mode: "run", expect })));
   }
@@ -803,12 +907,16 @@ const attachmentsDir = () => path.join(app.getPath("userData"), "attachments");
 
 // The name the copy gets: a safe version of the file's own name, with its extension.
 // Returns null when the name is not an Office file at all. Separators of either kind are
-// cut off, so a name that carries a path keeps only its last name on every platform.
+// cut off, so a name that carries a path keeps only its last name on every platform (the
+// name is split at the separators, whatever characters are around them: a newline in it
+// hides nothing). The name is at most IMPORT_NAME_MAX characters, and it is the stem that is
+// shortened, so a long name keeps the extension that says what the file is.
+const IMPORT_NAME_MAX = 120;
 function importName(name) {
-  let base = String(name || "").replace(/^.*[\\/]/, "").replace(/[\x00-\x1f<>:"|?*]/g, "_").slice(0, 120);
+  const base = String(name || "").split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f<>:"|?*]/g, "_");
   const ext = path.extname(base).slice(1).toLowerCase();
   if (!IMPORT_EXTENSIONS.has(ext)) return null;
-  let stem = base.slice(0, base.length - ext.length - 1).replace(/^\.+/, "").trim();
+  let stem = ft.cutAt(base.slice(0, base.length - ext.length - 1), IMPORT_NAME_MAX - ext.length - 1).replace(/^\.+/, "").trim();
   if (!stem) stem = "attachment";
   // A name that is only dots or spaces would not survive Windows; the stem check above
   // cannot catch "..." (its extension is not one of the Office ones), so this does.
@@ -834,14 +942,32 @@ ipcMain.handle("tools:import-file", async (_e, req) => {
   const dir = attachmentsDir();
   await fs.promises.mkdir(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-  let target = path.join(dir, stamp + "-" + name);
-  // Two imports in the same second get two files, not one over the other.
-  for (let n = 2; fs.existsSync(target); n++) target = path.join(dir, stamp + "-" + n + "-" + name);
+  // The name is taken by creating an empty file with it, which fails when it exists: two
+  // imports of the same name in the same second (they overlap while the file is written) get
+  // two files, never one over the other. The copy is then written beside it and renamed over
+  // the empty file.
+  let target = "";
+  for (let n = 1; ; n++) {
+    target = path.join(dir, stamp + (n > 1 ? "-" + n : "") + "-" + name);
+    // Whatever the name held, the copy goes into the attachments folder and nowhere else.
+    if (path.dirname(path.resolve(target)) !== path.resolve(dir)) return { ok: false, text: "Error: that name cannot be used for a copy." };
+    try {
+      await (await fs.promises.open(target, "wx")).close();
+      break;
+    } catch (e) {
+      if (e && e.code === "EEXIST" && n < 10000) continue;
+      return { ok: false, text: "Error: the file could not be copied (" + ((e && (e.code || e.message)) || "unknown") + ")." };
+    }
+  }
+  const tmp = target + ".tmp";
   try {
-    const tmp = target + ".tmp";
     await fs.promises.writeFile(tmp, buf);
     await fs.promises.rename(tmp, target);
   } catch (e) {
+    // Nothing of this copy stays: not the temporary file (up to 200 MB, and the list below
+    // never shows it), not the empty file that held the name.
+    await fs.promises.unlink(tmp).catch(() => {});
+    await fs.promises.unlink(target).catch(() => {});
     return { ok: false, text: "Error: the file could not be copied (" + (e.code || e.message) + ")." };
   }
   return { ok: true, path: target, name };
@@ -857,9 +983,16 @@ const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.
 
 // The copies made before a file was replaced or edited, newest first. The page gets an id (the
 // copy's path), a name and a time; it can only ask for an id that is in this list.
+// More rows than one session makes (each edit or replace is a row, and a model may edit a file
+// many times): the first copy of a file is the oldest, so a short list loses exactly the
+// versions the user may want most.
+const BACKUP_LIST_MAX = 1000;
+// The answer is { items, truncated }: one row more than is returned is asked for, so that
+// truncated is true only when copies were really left out (a list of exactly the most is whole).
 ipcMain.handle("tools:backups", async () => {
-  const rows = await require("./writetools").listBackups(backupDir(), 100);
-  return rows.map((r) => ({ id: r.backup, original: r.original, name: path.basename(r.original), t: r.t, size: r.size }));
+  const rows = await require("./writetools").listBackups(backupDir(), BACKUP_LIST_MAX + 1);
+  const items = rows.slice(0, BACKUP_LIST_MAX).map((r) => ({ id: r.backup, original: r.original, name: path.basename(r.original), t: r.t, size: r.size }));
+  return { items, truncated: rows.length > BACKUP_LIST_MAX };
 });
 
 ipcMain.handle("tools:restore-backup", async (event, id) => {
@@ -879,11 +1012,21 @@ ipcMain.handle("tools:restore-backup", async (event, id) => {
       "). The version there now is saved as another backup first, so this can be undone the same way.",
   });
   if (answer.response !== 0) return { ok: false, cancelled: true };
+  // The dialog took time: a tool may have started meanwhile (it is not stopped by the dialog).
+  if (anyRunning()) return { ok: false, text: "A tool started while you were deciding. Try again when it has finished." };
+  // From here to the end of the restore nothing else writes (see restoring).
+  let done = () => {};
+  const ended = new Promise((resolve) => { done = resolve; });
+  track(null, () => {}, ended);
+  restoring++;
   try {
     const r = await wt.restoreBackup(backupDir(), row.backup);
     return { ok: true, restored: r.restored, previous: r.previous };
   } catch (e) {
     return { ok: false, text: String((e && e.message) || e) };
+  } finally {
+    restoring--;
+    done();
   }
 });
 
@@ -900,13 +1043,24 @@ ipcMain.handle("tools:attachments", async () => {
   let names = [];
   try { names = await fs.promises.readdir(dir); } catch (e) { return []; }
   const out = [];
+  const sweeps = [];
   for (const name of names) {
-    if (name.endsWith(".tmp")) continue;
+    if (name.endsWith(".tmp")) {
+      // A copy that was cut off (a crash, the app killed) leaves its temporary file. A day-old
+      // one is not in use any more.
+      sweeps.push(fs.promises.stat(path.join(dir, name)).then((st) => {
+        if (st.isFile() && Date.now() - st.mtimeMs > 86400000) return fs.promises.unlink(path.join(dir, name));
+        return null;
+      }).catch(() => {}));
+      continue;
+    }
     try {
       const st = await fs.promises.stat(path.join(dir, name));
       if (st.isFile()) out.push({ name, size: st.size, t: st.mtimeMs });
     } catch (e) { /* gone meanwhile */ }
   }
+  // The reply says the sweep is done, so a caller that lists again does not race it.
+  await Promise.all(sweeps);
   return out;
 });
 
@@ -1076,12 +1230,29 @@ function joinMessages(a, b) {
 }
 
 // OpenAI-compatible servers stream a call in pieces: the first piece of each call has its
-// index, id and name, and later pieces add to its arguments string.
+// index, id and name, and later pieces add to its arguments string. Some gateways number every
+// call 0 (parallel calls from the Gemini compatibility endpoint, some proxies): a piece that
+// brings a new id and a name for an index whose call has a name already starts a new call,
+// and the pieces after it that carry that index go to it. Where each index lands is kept per
+// list of calls (callSlots).
+const callSlots = new WeakMap(); // the list of calls being collected -> Map: the index a server used -> the place of its call in the list
 function addOpenAICallDeltas(acc, deltas) {
+  let slots = callSlots.get(acc);
+  if (!slots) callSlots.set(acc, (slots = new Map()));
   for (const d of deltas) {
     if (!d || typeof d !== "object") continue;
     const f = d.function && typeof d.function === "object" ? d.function : {};
-    let idx = Number.isInteger(d.index) ? d.index : (f.name ? acc.length : acc.length - 1);
+    let idx;
+    if (Number.isInteger(d.index)) {
+      idx = slots.has(d.index) ? slots.get(d.index) : d.index;
+      const had = idx >= 0 && idx <= 64 ? acc[idx] : null;
+      if (had && had.name && had.id && typeof d.id === "string" && d.id && d.id !== had.id && typeof f.name === "string" && f.name) {
+        idx = acc.length;
+        slots.set(d.index, idx);
+      }
+    } else {
+      idx = f.name ? acc.length : acc.length - 1;
+    }
     if (idx < 0) idx = 0;
     if (idx > 64) continue;
     const c = acc[idx] || (acc[idx] = { id: "", name: "", arguments: "" });

@@ -7,7 +7,7 @@
 // document cannot make it expand more text than it holds ("billion laughs" needs entities
 // that it never defines). Limits turn a pathological part into an XmlError.
 //  - tokens(xml): the text as tokens, in order, without building a tree. For big parts, such
-//    as a worksheet with a million cells.
+//    as a worksheet with a million cells. An open token has `nattrs`, the attributes it read.
 //  - parse(xml): a tree of elements { name, local, attrs, children, text }. `local` is the
 //    name without its prefix (a generator may write x:c where another writes c); `text` is the
 //    text directly inside the element (not in its children).
@@ -17,9 +17,17 @@
 
 class XmlError extends Error {}
 
+// parse() charges each element 4 plus its number of attributes against `cost`: an element is
+// about 300 bytes of heap and each attribute about 65 more, and the tool workers have 1 GB. So
+// `cost` stops a part of attribute-heavy elements (1.5 million of them with none, 750,000 with
+// four each, 500,000 with eight each) long before the heap is gone, which `nodes` alone did not.
+// That is charged when an element has been read, so `attrs` caps one element's own table, which
+// tokens() builds before it yields: one element with millions of attributes cannot fill the heap.
 const LIMITS = {
   tokens: 60000000,
-  nodes: 3000000,
+  nodes: 1500000,
+  cost: 6000000,
+  attrs: 10000, // the attributes of one element (a real one has a few dozen at most)
   depth: 256,
 };
 const TOO_MUCH = "That part of the file holds more XML than this tool reads.";
@@ -87,6 +95,7 @@ function* tokens(xml, opts) {
   xml = String(xml);
   const n = xml.length;
   const max = (opts && opts.maxTokens) || LIMITS.tokens;
+  const maxAttrs = (opts && opts.maxAttrs) || LIMITS.attrs;
   let i = 0;
   let count = 0;
   while (i < n) {
@@ -149,6 +158,7 @@ function* tokens(xml, opts) {
     const name = xml.slice(i + 1, j);
     const attrs = Object.create(null);
     let self = false;
+    let nattrs = 0;
     for (;;) {
       while (j < n && isSpace(xml.charCodeAt(j))) j++;
       if (j >= n) break;
@@ -182,10 +192,13 @@ function* tokens(xml, opts) {
           value = xml.slice(v, j);
         }
       }
-      if (key) attrs[key] = decode(value);
+      if (key) {
+        if (++nattrs > maxAttrs) throw new XmlError(TOO_MUCH);
+        attrs[key] = decode(value);
+      }
       if (j === a) j++; // never stand still
     }
-    yield { type: "open", name, local: localName(name), attrs, self };
+    yield { type: "open", name, local: localName(name), attrs, self, nattrs };
     i = j;
   }
 }
@@ -194,18 +207,22 @@ function* tokens(xml, opts) {
 
 // The root element of xml, as { name, local, attrs, children, text }. Closing tags that match
 // nothing are ignored and elements left open at the end are closed there. Throws an XmlError
-// for text with no element in it, or one nested or large past the limits.
+// for text with no element in it, or one nested or large past the limits (opts.maxNodes
+// elements, opts.maxCost, opts.maxAttrs for one element: see LIMITS; tokens() takes the last).
 function parse(xml, opts) {
   const maxDepth = (opts && opts.maxDepth) || LIMITS.depth;
   const maxNodes = (opts && opts.maxNodes) || LIMITS.nodes;
+  const maxCost = (opts && opts.maxCost) || LIMITS.cost;
   let root = null;
   const stack = [];
   let nodes = 0;
+  let cost = 0;
   for (const t of tokens(xml, opts)) {
     if (t.type === "text") {
       if (stack.length) stack[stack.length - 1].text += t.text;
     } else if (t.type === "open") {
-      if (++nodes > maxNodes) throw new XmlError(TOO_MUCH);
+      cost += 4 + t.nattrs;
+      if (++nodes > maxNodes || cost > maxCost) throw new XmlError(TOO_MUCH);
       const el = { name: t.name, local: t.local, attrs: t.attrs, children: [], text: "" };
       if (stack.length) stack[stack.length - 1].children.push(el);
       else if (!root) root = el;

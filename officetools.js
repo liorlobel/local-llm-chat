@@ -218,8 +218,18 @@ async function readPptxTool(args, ctx) {
   const endArg = ft.intArg(ft.arg(args, "end_line"), "end_line");
   let end = endArg && endArg > 0 ? endArg : 0;
   if (slideArg !== undefined) {
-    const s = r.slides[slideArg - 1];
-    if (!s) throw new ft.ToolError("The presentation has " + ft.plural(r.slideCount, "slide") + "; there is no slide " + slideArg + ".");
+    // By the slide's own number: r.slides holds only the slides that were read, so a slide
+    // that could not be read, or is past a cut, shifts every later one if it is looked up by position.
+    const s = r.slides.find((x) => x.index === slideArg);
+    if (!s) {
+      const has = "The presentation has " + ft.plural(r.slideCount, "slide");
+      if (!(slideArg >= 1 && slideArg <= r.slideCount)) throw new ft.ToolError(has + "; there is no slide " + slideArg + ".");
+      const lastRead = r.slides.length ? r.slides[r.slides.length - 1].index : 0;
+      if (r.truncated && r.truncated.message && slideArg > lastRead) {
+        throw new ft.ToolError("Slide " + slideArg + " was not read. " + r.truncated.message);
+      }
+      throw new ft.ToolError("Slide " + slideArg + " could not be read (its part is missing or damaged), so there is no text for it.");
+    }
     start = s.firstLine;
     end = s.lastLine;
   }
@@ -235,7 +245,8 @@ async function readPptxTool(args, ctx) {
   let next = null;
   const to = end ? Math.min(all.length, end) : all.length;
   for (let i = start - 1; i < to; i++) {
-    const text = ft.cutAt(all[i], ft.LIMITS.lineChars);
+    // A line over the limit is cut, and says so, as in read_file and read_xlsx.
+    const text = ft.cutAt(all[i], ft.LIMITS.lineChars) + (all[i].length > ft.LIMITS.lineChars ? " ... [line cut]" : "");
     if (out.length && (out.length >= ft.LIMITS.readLines || chars + text.length > ft.LIMITS.readChars)) { next = i + 1; break; }
     out.push([i + 1, text]);
     chars += text.length + 8;

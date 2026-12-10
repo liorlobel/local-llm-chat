@@ -54,6 +54,8 @@ process.once("exit", () => {
 });
 
 // opts.app: extra properties for the stand-in app (isPackaged, requestSingleInstanceLock).
+// opts.displays: the connected displays (each with a workArea). opts.windowState: what
+// window-state.json holds when main.js starts.
 function loadMain(opts) {
   const sent = [];            // every webContents.send(channel, data), in order
   const handlers = new Map(); // ipcMain.handle registrations
@@ -80,26 +82,47 @@ function loadMain(opts) {
   };
 
   let window = null;
+  let windowOpenHandler = null; // what main.js gave setWindowOpenHandler
+  const reloads = [];           // each webContents.reload() main.js asked for
+  const externalLinks = [];     // each URL main.js handed to shell.openExternal
+  // The connected displays (what screen.getAllDisplays answers); a test can pass its own.
+  const displays = (opts && opts.displays) || [{
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+  }];
+  // What window-state.json holds before main.js starts, for a test of the saved position.
+  if (opts && opts.windowState) fs.writeFileSync(path.join(paths.userData, "window-state.json"), JSON.stringify(opts.windowState));
   class BrowserWindow {
-    constructor() {
+    constructor(options) {
       window = this;
+      // What main.js asked for (size, position, webPreferences), and the window's own state,
+      // which a test can change: bounds, normalBounds (the restored size while maximized),
+      // maximized.
+      this.options = options || {};
+      this.bounds = { x: 0, y: 0, width: 1100, height: 750 };
+      this.normalBounds = null;
+      this.maximized = false;
       this.webContents = {
-        setWindowOpenHandler() {},
+        // The handler main.js sets for window.open() and target=_blank links.
+        setWindowOpenHandler(fn) { windowOpenHandler = fn; },
+        reload() { reloads.push("reload"); },
         on: (name, fn) => listen("webContents", name, fn),
         // JSON round trip: IPC hands the renderer a copy, never a shared object.
         send: (channel, data) => sent.push({ channel, data: JSON.parse(JSON.stringify(data)) }),
       };
     }
-    maximize() {}
+    maximize() { this.maximizeCalls = (this.maximizeCalls || 0) + 1; }
     loadFile() {}
     on(name, fn) { listen("window", name, fn); }
     isDestroyed() { return false; }
-    isMaximized() { return false; }
+    isMaximized() { return this.maximized === true; }
     // A second start of the installed app brings the window forward.
     isMinimized() { return this.minimized === true; }
     restore() { this.minimized = false; }
     focus() { this.focused = (this.focused || 0) + 1; }
-    getBounds() { return { x: 0, y: 0, width: 1100, height: 750 }; }
+    getBounds() { return this.bounds; }
+    // Electron: the restored size, whatever the window is doing now (maximized, minimized).
+    getNormalBounds() { return this.normalBounds || this.bounds; }
     static getAllWindows() { return window ? [window] : []; }
     static getFocusedWindow() { return window; }
     static fromWebContents(webContents) { return window && window.webContents === webContents ? window : null; }
@@ -156,7 +179,9 @@ function loadMain(opts) {
     dialog,
     // on() is for the synchronous calls (storage:load); the tests have no use for them.
     ipcMain: { handle: (channel, fn) => handlers.set(channel, fn), on() {} },
-    shell: { openExternal() {}, openPath: async () => "", showItemInFolder() {} },
+    shell: { openExternal(url) { externalLinks.push(url); }, openPath: async () => "", showItemInFolder() {} },
+    // The displays: getAllDisplays and getPrimaryDisplay, each with a workArea.
+    screen: { getAllDisplays: () => displays, getPrimaryDisplay: () => displays[0] },
   };
 
   const realLoad = Module._load;
@@ -183,6 +208,13 @@ function loadMain(opts) {
     quitLog,
     emitApp: (name, ...args) => emit("app", name, ...args),
     window: () => window,
+    // The window's creation options, what the page's links do (windowOpen answers like
+    // setWindowOpenHandler's callback: { action }), and the reloads and external links so far.
+    windowOptions: () => (window ? window.options : null),
+    windowOpen: (url) => (windowOpenHandler ? windowOpenHandler({ url }) : null),
+    reloads,
+    externalLinks,
+    displays,
     emitWebContents: (name, ...args) => emit("webContents", name, ...args),
     emitWindow: (name, ...args) => emit("window", name, ...args),
     invoke(channel, ...args) {

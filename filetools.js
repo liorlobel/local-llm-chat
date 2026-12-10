@@ -15,7 +15,8 @@
 //     path is therefore never connected to unless a chosen folder is on that share.
 //  2. The real path, with links, junctions and 8.3 short names resolved by the OS, must
 //     still be inside one of the folders, and must not be a private file (keys, password
-//     stores, .env files: see isPrivateName) or inside the app's own data folder.
+//     stores, .env files: see isPrivateName) or inside the app's own data folder. A chosen
+//     folder that is or is inside a private folder (.ssh, .kube, ...) is not used at all.
 // Walking folders (find_files, search_text) never follows links or junctions, and checks
 // the real path of every folder it opens and every file it reads.
 
@@ -42,6 +43,9 @@ const LIMITS = {
   walkEntries: 50000,          // directory entries one find or search looks at
   walkDepth: 30,
   softMs: 20000,               // find, search and long reads stop here and say so
+  folderWaitMs: 2000,          // a chosen folder that has not answered by then is left out of the call
+  lateRememberMs: 30000,       // ...and not waited for again for this long (the look at it is still under way)
+  utf8ScanBytes: 256 << 20,    // read_file checks a larger file's encoding as a whole up to this size
   pathChars: 2048,
   argChars: 1000,              // patterns and search text
 };
@@ -250,11 +254,18 @@ function checkShape(abs) {
 
 // Private files and folders: never listed, searched or read, even inside a chosen folder.
 // This is a safety net for the usual places; the folders the user picks are the real limit.
+// The dot-named folders are private wherever they are. Windows and Linux also keep some of
+// them without the dot, straight in AppData\Roaming, AppData\Local, AppData\LocalLow or .config
+// (%APPDATA%\gcloud, \gnupg, \terraform.d, ~/.config/gcloud): those names are private only
+// there (credentialParent), because elsewhere they are ordinary words: a project folder called
+// gnupg, or a terraform.d in a Terraform project, is read like any other.
 const PRIVATE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude",
-  ".password-store", "gcloud", ".terraform.d"]);
+  ".password-store", ".terraform.d"]);
+const PRIVATE_PLAIN_DIRS = new Set(["gcloud", "gnupg", "terraform.d"]);
 const PRIVATE_FILES = new Set([".env", ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials",
   ".pgpass", ".vault-token", "credentials", "credentials.json", "secrets.json", "wallet.dat",
-  "login data", "login data for account", "cookies", "web data", "key3.db", "key4.db", "logins.json"]);
+  "login data", "login data for account", "cookies", "web data", "key3.db", "key4.db", "logins.json",
+  "credentials.tfrc.json", "terraform.rc", ".terraformrc"]);
 const PRIVATE_PATTERNS = [
   /^id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)/,       // SSH private keys (public .pub keys are fine)
   /\.(pem|key|pfx|p12|kdbx|kdb|keystore|jks|ppk)$/,  // keys, certificates with keys, password databases
@@ -262,12 +273,150 @@ const PRIVATE_PATTERNS = [
 ];
 const PRIVATE_MSG = "That is a private file or folder (keys, passwords or credentials), which these tools do not open.";
 
-// isDir: true for a folder, false for a file, undefined when it could be either.
-function isPrivateName(name, isDir) {
+// Whether the folder with these names (lower case, from the drive down) is one that keeps
+// credentials in plain-named folders: .config, or AppData\Roaming, \Local or \LocalLow.
+function credentialParent(names) {
+  const last = names[names.length - 1];
+  return last === ".config" || (names.length > 1 && names[names.length - 2] === "appdata" && /^(roaming|local|locallow)$/.test(last || ""));
+}
+
+// isDir: true for a folder, false for a file, undefined when it could be either. above: the
+// path of the folder that holds the name, when it is known; the plain-named credential folders
+// (gcloud, gnupg, terraform.d) are private only straight inside .config or AppData\Roaming, \Local,
+// \LocalLow, so without it they are ordinary names.
+function isPrivateName(name, isDir, above) {
   const n = String(name).toLowerCase();
   if (isDir !== false && PRIVATE_DIRS.has(n)) return true;
+  if (isDir !== false && above && PRIVATE_PLAIN_DIRS.has(n) && credentialParent(namesOf(String(above)).map((x) => x.toLowerCase()))) return true;
   if (isDir !== true && (PRIVATE_FILES.has(n) || PRIVATE_PATTERNS.some((re) => re.test(n)))) return true;
   return false;
+}
+
+// Files that make something run later, which a write tool should treat apart from text:
+// codeBearing(path) is null for an ordinary file, else { kind, reason }.
+//  - "autorun": configuration that runs by itself and is not part of what a review sees: a
+//    Git hook (also in the folders hooks are kept in: .husky, .githooks) or Git's own config
+//    (core.fsmonitor, aliases and sshCommand run commands), a .git file that points git at
+//    another folder, the user's .gitconfig, VS Code's tasks.json, settings.json and launch.json
+//    and a dev container's devcontainer.json (workspace settings can name programs to run),
+//    shell and PowerShell profiles, autorun.inf and anything in a Startup folder;
+//  - "script": a file that runs when it is opened or called by name (.bat, .cmd, .ps1, .vbs,
+//    .hta, .reg, .sh, ...). Source files of programming languages (.js, .py, package.json) are
+//    deliberately not here: writing code is what a write grant is for.
+// Policy is the caller's (writetools.js, fileaccess.js); this only says what a name is.
+// SCRIPT_EXTS (exported) is the list of extensions; the page keeps a copy (fileaccess.js).
+const SCRIPT_EXTS = ["bat", "cmd", "com", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "jse", "wsf", "wsh", "hta",
+  "reg", "scr", "pif", "lnk", "url", "msc", "cpl", "sh", "bash", "zsh", "fish", "csh", "command", "desktop"];
+const SCRIPT_EXT_SET = new Set(SCRIPT_EXTS);
+const SHELL_PROFILES = new Set([".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zprofile",
+  ".zshenv", ".zlogin", ".cshrc", ".tcshrc", ".kshrc", "profile.ps1", "autorun.inf", ".gitconfig"]);
+const gitHook = () => ({ kind: "autorun", reason: "a Git hook, which runs whenever git does" });
+const gitConfig = () => ({ kind: "autorun", reason: "Git's own configuration, which can run commands whenever git does" });
+
+function codeBearing(p) {
+  const parts = String(p).replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean);
+  const base = parts[parts.length - 1] || "";
+  const dirs = parts.slice(0, -1);
+  // A file called .git is a link that points git at another folder (a worktree, a submodule,
+  // --separate-git-dir): the hooks and configuration there run whenever git does in this one.
+  if (base === ".git") return { kind: "autorun", reason: "a Git link file, which points git at another folder whose hooks and configuration run whenever git does" };
+  // The folders a repository's hooks are kept in outside .git (core.hooksPath, Husky).
+  if (dirs.includes(".husky") || dirs.includes(".githooks")) return gitHook();
+  // Git's own folder: .git, or a bare repository (name.git). Below the first one are the hooks
+  // and the configuration of the repository itself and, in .git/modules/<name> (the name may
+  // hold slashes) and .git/worktrees/<name>, those of its submodules and worktrees.
+  const git = dirs.findIndex((d) => d.endsWith(".git"));
+  if (git >= 0) {
+    const below = dirs.slice(git + 1);
+    if (below.includes("hooks")) return gitHook();
+    // refs, objects and logs hold names the user chose (a branch called config)
+    if ((base === "config" || base === "config.worktree") && !below.some((d) => d === "refs" || d === "objects" || d === "logs")) return gitConfig();
+  }
+  // The user's Git configuration and hooks in the XDG place (~/.config/git), besides ~/.gitconfig.
+  const xdg = dirs.lastIndexOf("git");
+  if (xdg > 0 && dirs[xdg - 1] === ".config") {
+    if (xdg === dirs.length - 1 && base === "config") return { kind: "autorun", reason: "the Git configuration of the user, which can run commands whenever git does" };
+    if (dirs.slice(xdg + 1).includes("hooks")) return gitHook();
+  }
+  if (base === ".gitconfig") return { kind: "autorun", reason: "the Git configuration of the user, which can run commands whenever git does" };
+  const folder = dirs[dirs.length - 1];
+  if (folder === ".vscode" && base === "tasks.json") return { kind: "autorun", reason: "a VS Code task file, which can run commands when the folder is opened" };
+  // The workspace's settings and launch configurations name programs VS Code runs (a terminal
+  // shell, a linter, a debugger), and a dev container's file has commands it runs on creation.
+  if (folder === ".vscode" && (base === "settings.json" || base === "launch.json")) {
+    return { kind: "autorun", reason: "a VS Code workspace file, whose settings can name programs that run when the folder is opened or debugged" };
+  }
+  // (.devcontainer/devcontainer.json, .devcontainer/<name>/devcontainer.json, .devcontainer.json)
+  if ((base === "devcontainer.json" && (folder === ".devcontainer" || dirs[dirs.length - 2] === ".devcontainer")) || base === ".devcontainer.json") {
+    return { kind: "autorun", reason: "a dev container file, which can run commands when the folder is opened in a container" };
+  }
+  if (SHELL_PROFILES.has(base) || /_profile\.ps1$/.test(base) || (dirs[dirs.length - 1] === "fish" && base === "config.fish")) {
+    return { kind: "autorun", reason: "a shell or PowerShell profile, which runs every time a shell starts" };
+  }
+  const startup = dirs.lastIndexOf("startup");
+  if (startup > 0 && dirs[startup - 1] === "programs") return { kind: "autorun", reason: "a file in a Startup folder, which runs when the user signs in" };
+  // Windows drops the dots and spaces at the end of a name and reads run.bat:x or run.bat::$DATA as
+  // run.bat, so the name is looked at as it is and without those (cut with a loop: a regular
+  // expression over a long run of spaces is slow). The page does the same (fileaccess.js).
+  const bare = base.split(":")[0];
+  let end = bare.length;
+  while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
+  for (const name of [base, bare.slice(0, end)]) {
+    const dot = name.lastIndexOf(".");
+    if (dot > 0 && SCRIPT_EXT_SET.has(name.slice(dot + 1))) return { kind: "script", reason: "a script, which runs when it is opened or called by name" };
+  }
+  return null;
+}
+
+// What codeBearing cannot know from a name: a Git folder with another name. A "gitdir:" link
+// file (a worktree, a submodule, --separate-git-dir) or a copied repository gives one, and its
+// hooks and configuration run whenever git does in the folder that points at it. A folder is
+// one when it holds HEAD and objects/. Asked only of a path that is below a hooks folder or is
+// a file called config or config.worktree, for the few folders above it, one stat each. Each
+// of paths is judged (the name as typed, and where it really is); the first inside such a
+// folder gives the answer, else null.
+const GIT_DIR_CLIMB = 12;
+async function gitDirCode(...paths) {
+  for (const p of paths) {
+    const abs = path.resolve(String(p));
+    const hook = namesOf(path.dirname(abs)).some((n) => n.toLowerCase() === "hooks");
+    const conf = /^config(\.worktree)?$/i.test(path.basename(abs));
+    if (!hook && !conf) continue;
+    const below = []; // the names between the folder looked at and the file
+    for (let dir = path.dirname(abs), up = 0; up < GIT_DIR_CLIMB; up++) {
+      const isGit = await Promise.all([fsp.stat(path.join(dir, "HEAD")), fsp.stat(path.join(dir, "objects"))])
+        .then(([head, objects]) => head.isFile() && objects.isDirectory(), () => false);
+      if (isGit) {
+        if (hook && below.includes("hooks")) return gitHook();
+        if (conf && !below.some((d) => d === "refs" || d === "objects" || d === "logs")) return gitConfig();
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      below.unshift(path.basename(dir).toLowerCase());
+      dir = parent;
+    }
+  }
+  return null;
+}
+
+// The private name that makes a chosen folder one these tools do not serve, or null. The names
+// below a chosen folder are refused one by one (resolveInside, walk), but a folder chosen
+// from inside a private one has the private name above it, where nothing looks: .kube chosen
+// as a folder would be read freely. So a chosen folder is not used when a dot-named private
+// folder (.ssh, .aws, ...) is anywhere on its path, or when it is itself a plain-named one
+// (gcloud, gnupg, terraform.d). Those plain names are also private as an ancestor where they
+// are what Windows and Linux keep the credentials in, straight below AppData\Roaming,
+// AppData\Local, AppData\LocalLow or .config (AppData\Roaming\gcloud\legacy_credentials);
+// elsewhere they are ordinary words, such as a project called gnupg in C:\src\gnupg\doc. Below
+// a chosen folder the plain names are private in the same places only (isPrivateName's above).
+function privateRootName(real) {
+  const all = namesOf(real);
+  const names = all.map((n) => n.toLowerCase());
+  for (let i = 0; i < names.length; i++) {
+    if (PRIVATE_DIRS.has(names[i])) return all[i];
+    if (PRIVATE_PLAIN_DIRS.has(names[i]) && (i === names.length - 1 || credentialParent(names.slice(0, i)))) return all[i];
+  }
+  return null;
 }
 
 // Folders that find_files and search_text do not walk into (they can still be listed and read).
@@ -293,6 +442,56 @@ function cleanPath(input) {
   return expandHome(p);
 }
 
+const absStrings = (list) => (Array.isArray(list) ? list : []).filter((p) => typeof p === "string" && path.isAbsolute(p));
+
+// The outcome of a promise within ms: { value }, { error } or { late: true }.
+function within(promise, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ late: true }), ms);
+    promise.then((value) => { clearTimeout(timer); resolve({ value }); }, (error) => { clearTimeout(timer); resolve({ error }); });
+  });
+}
+
+// A look at a folder (realpath, stat) cannot be cancelled: one that stalls (an offline drive or
+// share) keeps a thread of the process's pool (four by default, shared by the file system, DNS,
+// zlib and crypto) until the system gives up. A new look at the same folder for each call would
+// take another thread each time and, after a few calls, all of them. So the look at a path is
+// made once and shared by every call that asks while it is under way, and a look that was late
+// is not waited for again for lateRememberMs: the call passes the folder over at once and says
+// so as before. Kept per thread, which is the whole process for a caller that stays (the tests,
+// the main process); a tool's worker thread lives for one call, so the app's main process
+// also tells it which chosen folders to pass over (opts.lateFolders, fileaccess-main.js).
+const looks = new Map(); // "kind|path" -> { promise, lateAt }
+const lookKey = (p) => sameCase(path.resolve(p));
+
+function look(kind, p, make, wait, rememberMs) {
+  const key = kind + "|" + lookKey(p);
+  let entry = looks.get(key);
+  if (!entry) {
+    entry = { promise: make(), lateAt: 0 };
+    looks.set(key, entry);
+    const forget = () => { if (looks.get(key) === entry) looks.delete(key); };
+    entry.promise.then(forget, forget);
+  }
+  const e = entry;
+  if (e.lateAt && Date.now() - e.lateAt < rememberMs) return Promise.resolve({ late: true });
+  return within(e.promise, wait).then((r) => {
+    if (r.late) e.lateAt = Date.now();
+    return r;
+  });
+}
+
+async function realPaths(list, wait, rememberMs) {
+  const dirs = absStrings(list);
+  const found = await Promise.all(dirs.map((d) => look("real", d, () => fsp.realpath(d), wait, rememberMs)));
+  const out = [];
+  dirs.forEach((d, i) => {
+    out.push(path.resolve(d));
+    if (found[i].value) out.push(found[i].value);
+  });
+  return out;
+}
+
 // The folders as given, with their real paths. Folders that are gone are left out, and so
 // is a folder that turns out to be inside the app's own data (a hand-edited settings file,
 // or a folder later replaced by a junction): those are refused when they are added, but
@@ -301,31 +500,65 @@ function cleanPath(input) {
 // the attachments folder, where files the user attached are copied (fileaccess-main.js).
 // Only exact matches are allowed: a folder inside one of these is not, so nothing else in
 // the app's data becomes reachable.
+//
+// The folders are looked at all at once, and one that has not answered within
+// opts.folderWaitMs (an offline drive or network share can take half a minute) is left out of
+// this call instead of holding up every call. Folders left out for a reason the model and the
+// user can use (no answer in time, unreadable, a private folder) are listed in ctx.skipped as
+// { path, why }, and the tools say so (skippedNote). A look at a folder cannot be cancelled, so
+// a stalled one keeps a thread of the pool until the system gives up: see look, which shares
+// one look among the calls and remembers (opts.lateRememberMs, 30 s) that it was late.
+// opts.lateFolders: chosen folders the caller already knows do not answer; they are passed
+// over without a look.
 async function prepareContext(opts) {
   const o = opts || {};
-  const denyDirs = [];
-  for (const d of Array.isArray(o.denyDirs) ? o.denyDirs : []) {
-    if (typeof d !== "string" || !path.isAbsolute(d)) continue;
-    denyDirs.push(path.resolve(d));
-    try { denyDirs.push(await fsp.realpath(d)); } catch (e) { /* not there */ }
-  }
-  const allowDirs = [];
-  for (const d of Array.isArray(o.allowDirs) ? o.allowDirs : []) {
-    if (typeof d !== "string" || !path.isAbsolute(d)) continue;
-    allowDirs.push(path.resolve(d));
-    try { allowDirs.push(await fsp.realpath(d)); } catch (e) { /* not there */ }
-  }
+  const wait = o.folderWaitMs > 0 ? o.folderWaitMs : LIMITS.folderWaitMs;
+  const remember = o.lateRememberMs >= 0 ? o.lateRememberMs : LIMITS.lateRememberMs;
+  const [denyDirs, allowDirs] = await Promise.all([realPaths(o.denyDirs, wait, remember), realPaths(o.allowDirs, wait, remember)]);
+  const given = absStrings(o.roots);
+  const known = new Set(absStrings(o.lateFolders).map(lookKey));
+  const found = await Promise.all(given.map((p) => (known.has(lookKey(p)) ? Promise.resolve({ late: true }) : look("root", p, async () => {
+    const real = await fsp.realpath(p);
+    return (await fsp.stat(real)).isDirectory() ? real : null;
+  }, wait, remember))));
   const roots = [];
-  for (const p of Array.isArray(o.roots) ? o.roots : []) {
-    if (typeof p !== "string" || !path.isAbsolute(p)) continue;
-    try {
-      const real = await fsp.realpath(p);
-      if (!(await fsp.stat(real)).isDirectory()) continue;
-      if (denyDirs.some((d) => isInside(real, d))) continue;
-      if (!roots.some((r) => r.real === real)) roots.push({ path: path.resolve(p), real });
-    } catch (e) { /* missing or unreadable */ }
-  }
-  return { roots, denyDirs, allowDirs, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
+  const skipped = [];
+  given.forEach((p, i) => {
+    const f = found[i];
+    if (f.late) {
+      skipped.push({ path: p, why: "did not answer within " + wait / 1000 + " seconds; an offline drive or network share, perhaps" });
+      return;
+    }
+    if (f.error) {
+      // A folder that is gone is not news (the Settings list shows it); one that is there but cannot be opened is.
+      if (f.error.code !== "ENOENT" && f.error.code !== "ENOTDIR") skipped.push({ path: p, why: "cannot be opened (" + codeOf(f.error) + ")" });
+      return;
+    }
+    const real = f.value;
+    if (!real || denyDirs.some((d) => isInside(real, d))) return;
+    const priv = privateRootName(real);
+    if (priv) {
+      skipped.push({ path: p, why: "is or is inside a private folder (" + priv + ": keys, passwords or credentials), so it is not used" });
+      return;
+    }
+    if (!roots.some((r) => r.real === real)) roots.push({ path: path.resolve(p), real });
+  });
+  // A chosen folder inside another one, below a private folder of it, is only reached by the
+  // outer folder through that private name, which the outer folder refuses: so it is not used
+  // either, and the answer does not depend on which of the two comes first.
+  const kept = roots.filter((r) => {
+    const outer = roots.find((x) => x !== r && isInsideReal(r.real, x.real) &&
+      path.relative(x.real, r.real).split(path.sep).some((n, i, all) => isPrivateName(n, true, path.join(x.real, ...all.slice(0, i)))));
+    if (outer) skipped.push({ path: r.path, why: "is inside a private folder of " + outer.path + ", so it is not used" });
+    return !outer;
+  });
+  return { roots: kept, skipped, denyDirs, allowDirs, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
+}
+
+// What was left out of a call, for the end of a reply ("" when nothing was).
+function skippedNote(ctx) {
+  if (!ctx || !ctx.skipped || !ctx.skipped.length) return "";
+  return "Chosen folders not used in this call: " + ctx.skipped.map((s) => s.path + " (" + s.why + ")").join("; ") + ".";
 }
 
 const rootList = (ctx) => ctx.roots.map((r) => r.path).join("; ");
@@ -462,13 +695,18 @@ async function resolveInside(input, ctx) {
   }
   let stat;
   try { stat = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")."); }
-  const rel = allowed ? path.relative(allowed, real) : path.relative(root.real, real);
+  // The names are judged below the outermost chosen folder that holds the path, not the first
+  // one in the list: a private folder between two chosen folders is private whichever comes first.
+  let top = root;
+  if (!allowed) for (const r of ctx.roots) if (r.real.length < top.real.length && isInsideReal(real, r.real)) top = r;
+  const from = allowed || top.real;
+  const rel = path.relative(from, real);
   if (rel) {
     const parts = rel.split(path.sep);
     for (let i = 0; i < parts.length; i++) {
       // The last name is checked as what it is: a virtual environment called .env is a
       // folder, which list_directory shows and find and search walk into.
-      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory())) throw new ToolError(PRIVATE_MSG);
+      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory(), path.join(from, ...parts.slice(0, i)))) throw new ToolError(PRIVATE_MSG);
     }
   }
   return { real, root, stat };
@@ -479,7 +717,7 @@ async function resolveInside(input, ctx) {
 const KIND_BY_EXT = {};
 function addKind(kind, exts) { for (const e of exts.split(" ")) KIND_BY_EXT[e] = kind; }
 addKind("pdf", "pdf");
-addKind("office", "doc docx docm dot dotx xls xlsx xlsm xlsb ppt pptx pptm odt ods odp pages numbers");
+addKind("office", "doc docx docm dot dotx dotm xls xlsx xlsm xlsb ppt pptx pptm odt ods odp pages numbers");
 addKind("image", "png jpg jpeg gif bmp webp tif tiff ico heic heif avif psd cr2 nef dng");
 addKind("media", "mp3 wav flac ogg opus m4a aac wma mid midi mp4 m4v mkv avi mov wmv webm flv");
 addKind("archive", "zip 7z rar gz tgz bz2 xz zst lz4 tar cab iso img vhd vhdx vmdk dmg eds omv jar apk");
@@ -496,7 +734,8 @@ function kindMessage(kind, name) {
       return name + " is a PDF, and these tools read only text files. If it is a paper in Zotero, " +
         "its extracted text is in the .zotero-ft-cache file in the same storage folder.";
     case "office": {
-      const tool = { xlsx: "read_xlsx", xlsm: "read_xlsx", pptx: "read_pptx", pptm: "read_pptx" }[path.extname(name).slice(1).toLowerCase()];
+      const tool = { xlsx: "read_xlsx", xlsm: "read_xlsx", pptx: "read_pptx", pptm: "read_pptx",
+        docx: "read_docx", docm: "read_docx", dotx: "read_docx", dotm: "read_docx" }[path.extname(name).slice(1).toLowerCase()];
       if (tool) return name + " is an Office document, which read_file cannot open. Use " + tool + " to read it.";
       return name + " is an Office document, which these tools cannot open. Saved as .txt, .md or .csv, it could be read.";
     }
@@ -580,7 +819,42 @@ function fmtDate(ms) {
 
 const fmtNum = (n) => n.toLocaleString("en-US");
 const plural = (n, one, many) => fmtNum(n) + " " + (n === 1 ? one : many || one + "s");
-const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
+// One collator for every comparison: localeCompare builds its own each time, which made
+// sorting a folder of 100,000 names take seconds.
+const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+const byName = (a, b) => collator.compare(a.name, b.name);
+
+// The n first of items by cmp, in order (the sort is stable, names that compare equal keep
+// their order), without sorting all of them when there are many more than n: a folder of
+// hundreds of thousands of names is shown 500 of, or looked at 50,000 of.
+function firstSorted(items, n, cmp) {
+  if (n <= 0) return [];
+  if (items.length <= 2 * n) return items.slice().sort(cmp).slice(0, n);
+  const less = (a, b) => cmp(a.e, b.e) < 0 || (cmp(a.e, b.e) === 0 && a.i < b.i); // a before b
+  const heap = []; // the n first so far, the last of them (the one to drop next) on top
+  const up = (k) => {
+    while (k > 0) {
+      const p = (k - 1) >> 1;
+      if (!less(heap[p], heap[k])) break;
+      [heap[p], heap[k]] = [heap[k], heap[p]];
+      k = p;
+    }
+  };
+  const down = (k) => {
+    for (;;) {
+      let m = k;
+      for (const c of [2 * k + 1, 2 * k + 2]) if (c < heap.length && less(heap[m], heap[c])) m = c;
+      if (m === k) break;
+      [heap[m], heap[k]] = [heap[k], heap[m]];
+      k = m;
+    }
+  };
+  for (let i = 0; i < items.length; i++) {
+    const x = { e: items[i], i };
+    if (heap.length < n) { heap.push(x); up(heap.length - 1); } else if (less(x, heap[0])) { heap[0] = x; down(0); }
+  }
+  return heap.sort((a, b) => cmp(a.e, b.e) || a.i - b.i).map((x) => x.e);
+}
 
 function stopNote(kind) {
   switch (kind) {
@@ -667,42 +941,58 @@ function includeGlob(raw) {
 }
 
 // Breadth-first walk below base.real. visit(full, rel, name, isDir) returns true to stop.
-// Links and junctions are not followed; private and skipped folders are not entered.
+// Links and junctions are not followed; private and skipped folders are not entered. The
+// result is { stop, folders, unopened: { count, names } }: the folders that could not be
+// opened are counted (and the first few named), so that a search that could not look into
+// one does not report that nothing is there.
 async function walk(base, ctx, visit) {
   const queue = [{ dir: base.real, depth: 0 }];
   let qi = 0;
   let seen = 0;
   let folders = 0;
+  const unopened = { count: 0, names: [] };
+  const lost = (dir) => {
+    unopened.count++;
+    if (unopened.names.length < 5) unopened.names.push(dir);
+  };
   while (qi < queue.length) {
     const { dir, depth } = queue[qi++];
     if (depth > 0) {
       // Not needed while readdir reports every link as one; kept so that one it does not
       // report still cannot lead outside the folder.
       let real;
-      try { real = await fsp.realpath(dir); } catch (e) { continue; }
+      try { real = await fsp.realpath(dir); } catch (e) { lost(dir); continue; }
       if (!(await insideRoot(real, base.root))) continue;
     }
     let ents;
-    try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { continue; }
+    try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { lost(dir); continue; }
     folders++;
-    ents.sort(byName);
+    // Only as many names as may still be looked at need putting in order.
+    ents = firstSorted(ents, LIMITS.walkEntries - seen + 1, byName);
     for (const e of ents) {
-      if (++seen > LIMITS.walkEntries) return { stop: "entries", folders };
-      if ((seen & 255) === 0 && Date.now() > ctx.deadline) return { stop: "time", folders };
+      if (++seen > LIMITS.walkEntries) return { stop: "entries", folders, unopened };
+      if ((seen & 255) === 0 && Date.now() > ctx.deadline) return { stop: "time", folders, unopened };
       if (e.isSymbolicLink()) continue;
       const isDir = e.isDirectory();
       if (!isDir && !e.isFile()) continue;
-      if (isPrivateName(e.name, isDir)) continue;
+      if (isPrivateName(e.name, isDir, dir)) continue;
       const full = path.join(dir, e.name);
       if (isDir && ctx.denyDirs.some((d) => isInside(full, d))) continue;
       const rel = path.relative(base.real, full).split(path.sep).join("/");
-      if (await visit(full, rel, e.name, isDir)) return { stop: "results", folders };
+      if (await visit(full, rel, e.name, isDir)) return { stop: "results", folders, unopened };
       if (isDir && depth + 1 < LIMITS.walkDepth && !SKIP_DIRS.has(e.name.toLowerCase())) {
         queue.push({ dir: full, depth: depth + 1 });
       }
     }
   }
-  return { stop: null, folders };
+  return { stop: null, folders, unopened };
+}
+
+// The line that says a find or search could not look into some folders ("" when none).
+function unopenedNote(count, names) {
+  if (!count) return "";
+  return plural(count, "folder") + " could not be opened and " + (count === 1 ? "was" : "were") + " not searched (" +
+    names.join(", ") + (count > names.length ? ", ..." : "") + "), so " + (count === 1 ? "it" : "they") + " may hold more.";
 }
 
 // The folders a find or search covers: the one given, or all of them.
@@ -749,18 +1039,17 @@ async function listDirectory(args, ctx) {
     const isLink = e.isSymbolicLink();
     const isDir = !isLink && e.isDirectory();
     const full = path.join(target.real, e.name);
-    if (isPrivateName(e.name, isLink ? undefined : isDir) ||
+    if (isPrivateName(e.name, isLink ? undefined : isDir, target.real) ||
         (isDir && ctx.denyDirs.some((d) => isInside(full, d)))) {
       hidden++;
       continue;
     }
     (isLink ? links : isDir ? dirs : files).push(e);
   }
-  dirs.sort(byName);
-  files.sort(byName);
-  links.sort(byName);
-  const all = dirs.concat(files, links);
-  const shown = all.slice(0, LIMITS.listEntries);
+  // Only the first listEntries of each kind can be shown, so no more than that is put in order.
+  const cap = LIMITS.listEntries;
+  const total = dirs.length + files.length + links.length;
+  const shown = firstSorted(dirs, cap, byName).concat(firstSorted(files, cap, byName), firstSorted(links, cap, byName)).slice(0, cap);
   const lines = [];
   for (const e of shown) {
     if (e.isSymbolicLink()) { lines.push(e.name + "  (link or junction, not followed)"); continue; }
@@ -775,8 +1064,8 @@ async function listDirectory(args, ctx) {
   let head = "Folder " + target.real + ": " + plural(dirs.length, "folder") + ", " + plural(files.length, "file");
   if (links.length) head += ", " + plural(links.length, "link");
   if (hidden) head += " (" + plural(hidden, "private item") + " not shown)";
-  if (all.length > shown.length) head += ". Showing the first " + fmtNum(shown.length) + ".";
-  return ok([head].concat(lines).join("\n"), "Listed " + (path.basename(target.real) || target.real) + ": " + plural(all.length, "item"));
+  if (total > shown.length) head += ". Showing the first " + fmtNum(shown.length) + ".";
+  return ok([head].concat(lines).join("\n"), "Listed " + (path.basename(target.real) || target.real) + ": " + plural(total, "item"));
 }
 
 async function findFiles(args, ctx) {
@@ -807,6 +1096,7 @@ async function findFiles(args, ctx) {
   const results = [];
   let stop = null;
   let folders = 0;
+  const unopened = { count: 0, names: [] };
   for (const b of bases) {
     const r = await walk(b, ctx, async (full, rel, name, isDir) => {
       if (!test(rel, name)) return false;
@@ -821,25 +1111,29 @@ async function findFiles(args, ctx) {
       return results.length >= LIMITS.findResults;
     });
     folders += r.folders;
+    unopened.count += r.unopened.count;
+    unopened.names.push(...r.unopened.names.slice(0, 5 - unopened.names.length));
     if (r.stop) { stop = r.stop; break; }
   }
   const where = bases.map((b) => b.real).join("; ");
   const lines = results.length
     ? ["Found " + plural(results.length, "match", "matches") + " for \"" + pattern + "\" in " + where + ":"].concat(results)
     : ["Nothing matches \"" + pattern + "\" in " + where + " (" + plural(folders, "folder") + " searched)."];
+  if (unopened.count) lines.push(unopenedNote(unopened.count, unopened.names));
   if (stop) lines.push(stopNote(stop));
   const summary = (results.length ? "Found " + plural(results.length, "match", "matches") : "Found nothing") +
-    " for \"" + pattern + "\"" + (stop && stop !== "results" ? " (stopped early)" : "");
+    " for \"" + pattern + "\"" + (stop && stop !== "results" ? " (stopped early)" : "") + (unopened.count ? " (some folders not opened)" : "");
   return ok(lines.join("\n"), summary);
 }
 
+// The part of a matching line to show: all of a short one, else 300 characters around the
+// match. Only that part is touched, as the line may be a whole minified file.
 function excerpt(line, re) {
-  const t = line.replace(/\t/g, " ");
-  if (t.length <= 300) return t.trim();
-  const at = Math.max(0, t.search(re));
-  const start = safeStart(t, Math.max(0, at - 100));
-  const piece = cutAt(t.slice(start), 300);
-  return (start > 0 ? "..." : "") + piece + (start + piece.length < t.length ? "..." : "");
+  if (line.length <= 300) return line.replace(/\t/g, " ").trim();
+  const at = Math.max(0, line.search(re));
+  const start = safeStart(line, Math.max(0, at - 100));
+  const piece = cutAt(line.slice(start, start + 301), 300);
+  return (start > 0 ? "..." : "") + piece.replace(/\t/g, " ") + (start + piece.length < line.length ? "..." : "");
 }
 
 async function searchText(args, ctx) {
@@ -861,6 +1155,7 @@ async function searchText(args, ctx) {
 
   const bases = await basesFor(arg(args, "path"), ctx, true);
   const stats = { files: 0, big: 0, online: 0, binary: 0, unreadable: 0, bytes: 0 };
+  const unopened = { count: 0, names: [] };
   const groups = [];
   let matches = 0;
   let stop = null;
@@ -888,7 +1183,9 @@ async function searchText(args, ctx) {
     const hits = [];
     let more = 0;
     for (let i = 0; i < lines.length; i++) {
-      const line = cutAt(lines[i], 10000);
+      // The whole line: a minified file is one line, and a match far along it is a match.
+      // (A pattern that never ends is stopped by the worker's time limit, not by cutting lines.)
+      const line = lines[i];
       if (!re.test(line)) continue;
       if (hits.length >= LIMITS.matchesPerFile || matches >= LIMITS.searchMatches) { more++; continue; }
       hits.push("  " + (i + 1) + ": " + excerpt(line, re));
@@ -912,6 +1209,8 @@ async function searchText(args, ctx) {
         return false;
       });
       if (w.stop && !stop) stop = w.stop;
+      unopened.count += w.unopened.count;
+      unopened.names.push(...w.unopened.names.slice(0, 5 - unopened.names.length));
     }
     if (stop) break;
   }
@@ -927,10 +1226,11 @@ async function searchText(args, ctx) {
   if (stats.binary) skipped.push(plural(stats.binary, "PDF, Office or other binary file"));
   if (stats.unreadable) skipped.push(plural(stats.unreadable, "unreadable file"));
   if (skipped.length) lines.push("Not searched: " + skipped.join(", ") + ".");
+  if (unopened.count) lines.push(unopenedNote(unopened.count, unopened.names));
   if (stop) lines.push(stopNote(stop));
   const summary = "Searched for " + q + ": " +
     (matches ? plural(matches, "match", "matches") + " in " + plural(groups.length, "file") : "no matches") +
-    (stop && stop !== "results" ? " (stopped early)" : "");
+    (stop && stop !== "results" ? " (stopped early)" : "") + (unopened.count ? " (some folders not opened)" : "");
   return ok(lines.join("\n"), summary);
 }
 
@@ -953,9 +1253,35 @@ async function readWhole(real, start, end) {
   return { out, total: all.length, label: dec.label, next: i < last ? i + 1 : null, timedOut: false };
 }
 
+// Whether the whole file is valid UTF-8, read through once before anything is shown, so that
+// the encoding is the file's and does not depend on which lines are asked for (a stray
+// Latin-1 byte far down must not turn only the pages after it into mojibake). null when that
+// is not known: the file is larger than LIMITS.utf8ScanBytes, or the time ran out.
+async function isUtf8File(fh, size, ctx) {
+  if (size > LIMITS.utf8ScanBytes) return null;
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  const chunk = Buffer.alloc(1 << 20);
+  let pos = 0;
+  try {
+    for (;;) {
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, pos);
+      if (!bytesRead) break;
+      pos += bytesRead;
+      dec.decode(chunk.subarray(0, bytesRead), { stream: true });
+      if (Date.now() > ctx.deadline) return null;
+    }
+    dec.decode(); // a sequence cut off at the end is an error too
+  } catch (e) {
+    if (e instanceof TypeError) return false;
+    throw e;
+  }
+  return true;
+}
+
 // The same for a large file, reading 1 MB at a time and stopping once the reply is full.
-// Like decodeWhole, text that is not valid UTF-8 is read as Windows-1252: the strict UTF-8
-// decoder throws at the first bad byte, and the file is read again from the start.
+// Like decodeWhole, text that is not valid UTF-8 is read as Windows-1252, and that is decided
+// for the file as a whole (isUtf8File). When it could not be checked, the strict UTF-8 decoder
+// throws at the first bad byte it reaches and the file is read again from the start.
 async function readStreamed(real, size, start, end, ctx) {
   const fh = await fsp.open(real, "r");
   try {
@@ -967,10 +1293,12 @@ async function readStreamed(real, size, start, end, ctx) {
       return await scanStreamed(fh, bom.skip, dec, bom.label, start, end, ctx);
     }
     if (looksBinary(head)) return { binary: true };
-    try {
-      return await scanStreamed(fh, 0, new TextDecoder("utf-8", { fatal: true }), "UTF-8", start, end, ctx);
-    } catch (e) {
-      if (!(e instanceof TypeError)) throw e;
+    if ((await isUtf8File(fh, size, ctx)) !== false) {
+      try {
+        return await scanStreamed(fh, 0, new TextDecoder("utf-8", { fatal: true }), "UTF-8", start, end, ctx);
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+      }
     }
     const cp1252 = makeDecoder("windows-1252") ||
       { decode: (b) => (b ? Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("latin1") : "") };
@@ -1022,23 +1350,39 @@ async function scanStreamed(fh, pos0, dec, label, start, end, ctx) {
   return { out, total: eof && !done ? lineNo : null, label, next, timedOut };
 }
 
-async function readFile(args, ctx) {
-  const target = await resolveInside(arg(args, "path"), ctx);
-  const st = await fsp.stat(target.real);
-  const name = path.basename(target.real);
-  if (st.isDirectory()) throw new ToolError(target.real + " is a folder. Use list_directory to see what is in it.");
-  if (!st.isFile()) throw new ToolError(target.real + " is not a regular file.");
+// What is certain to stop read_file from reading a file (a folder, a PDF, an image, an
+// online-only file too large to download), as a ToolError, or null. checkTool asks the same
+// question before the user is asked about the call.
+function readFileProblem(real, st) {
+  const name = path.basename(real);
+  if (st.isDirectory()) return new ToolError(real + " is a folder. Use list_directory to see what is in it.");
+  if (!st.isFile()) return new ToolError(real + " is not a regular file.");
   const kind = kindOf(name);
-  if (kind) throw new ToolError(kindMessage(kind, name));
+  if (kind) return new ToolError(kindMessage(kind, name));
+  if (isOnlineOnly(st) && st.size > LIMITS.onlineReadBytes) {
+    return new ToolError(name + " is online-only in OneDrive (" + fmtSize(st.size) + "), and reading it would download all of it. " +
+      "The user can make it available offline first (right-click > Always keep on this device).");
+  }
+  return null;
+}
+
+// start_line and end_line as { start, end } (end 0: as many as fit), or a ToolError.
+function lineRange(args) {
   const start = Math.max(1, intArg(arg(args, "start_line"), "start_line") || 1);
   const endArg = intArg(arg(args, "end_line"), "end_line");
   const end = endArg && endArg > 0 ? endArg : 0;
   if (end && end < start) throw new ToolError("end_line (" + end + ") is before start_line (" + start + ").");
+  return { start, end };
+}
+
+async function readFile(args, ctx) {
+  const target = await resolveInside(arg(args, "path"), ctx);
+  const st = await fsp.stat(target.real);
+  const name = path.basename(target.real);
+  const bad = readFileProblem(target.real, st);
+  if (bad) throw bad;
+  const { start, end } = lineRange(args);
   const online = isOnlineOnly(st);
-  if (online && st.size > LIMITS.onlineReadBytes) {
-    throw new ToolError(name + " is online-only in OneDrive (" + fmtSize(st.size) + "), and reading it would download all of it. " +
-      "The user can make it available offline first (right-click > Always keep on this device).");
-  }
 
   const r = st.size <= LIMITS.wholeFileBytes
     ? await readWhole(target.real, start, end)
@@ -1075,28 +1419,59 @@ const DOCX_LIMITS = {
   readBytes: 200 << 20, // a .docx larger than this is not read
 };
 
+// A Word package: the document, its macro-enabled form and the two templates.
+const DOCX_RE = /\.(docx|docm|dotx|dotm)$/i;
+
+// What is certain to stop read_docx from reading a file, as a ToolError, or null (checkTool
+// asks the same question before the user is asked about the call).
+function docxProblem(real, st) {
+  const name = path.basename(real);
+  if (st.isDirectory()) return new ToolError(real + " is a folder. Use list_directory to see what is in it.");
+  if (!st.isFile()) return new ToolError(real + " is not a regular file.");
+  if (!DOCX_RE.test(name)) {
+    if (kindOf(name) === "office") {
+      return new ToolError(name + " is not a .docx file. read_docx reads .docx, .docm, .dotx and .dotm (Word 2007 and newer); " +
+        "a .doc or other Office format has to be saved as .docx first, or read with read_file when it is text.");
+    }
+    return new ToolError(name + " is not a .docx file; read_docx reads .docx documents (and .docm, .dotx and .dotm) only.");
+  }
+  if (st.size > DOCX_LIMITS.readBytes) {
+    return new ToolError(name + " is " + fmtSize(st.size) + ", too large for read_docx (the limit is " + fmtSize(DOCX_LIMITS.readBytes) + ").");
+  }
+  if (isOnlineOnly(st)) {
+    return new ToolError(name + " is online-only in OneDrive, and reading it would download all of it. " +
+      "The user can make it available offline first (right-click > Always keep on this device).");
+  }
+  return null;
+}
+
+// A paragraph longer than n characters as pieces of at most n, broken at a space when there
+// is one near the end of the piece. (read_docx numbers paragraphs as lines, and a line is cut
+// at LIMITS.lineChars, which would lose the rest of a long paragraph without a word.)
+function wrapLong(s, n) {
+  const parts = [];
+  while (s.length > n) {
+    const sp = s.lastIndexOf(" ", n);
+    if (sp > n * 0.6) {
+      parts.push(s.slice(0, sp));
+      s = s.slice(sp + 1);
+    } else {
+      const cut = isHighSurrogate(s.charCodeAt(n - 1)) ? n - 1 : n;
+      parts.push(s.slice(0, cut));
+      s = s.slice(cut);
+    }
+  }
+  parts.push(s);
+  return parts;
+}
+
 async function readDocxTool(args, ctx) {
   const docx = require("./docx");
   const target = await resolveInside(arg(args, "path"), ctx);
   const st = await fsp.stat(target.real);
   const name = path.basename(target.real);
-  if (st.isDirectory()) throw new ToolError(target.real + " is a folder. Use list_directory to see what is in it.");
-  if (!st.isFile()) throw new ToolError(target.real + " is not a regular file.");
-  if (!/\.docx$/i.test(name)) {
-    const kind = kindOf(name);
-    if (kind === "office") {
-      throw new ToolError(name + " is not a .docx file. read_docx reads .docx (Word 2007 and newer); " +
-        "a .doc or other Office format has to be saved as .docx first, or read with read_file when it is text.");
-    }
-    throw new ToolError(name + " is not a .docx file; read_docx reads .docx documents only.");
-  }
-  if (st.size > DOCX_LIMITS.readBytes) {
-    throw new ToolError(name + " is " + fmtSize(st.size) + ", too large for read_docx (the limit is " + fmtSize(DOCX_LIMITS.readBytes) + ").");
-  }
-  if (isOnlineOnly(st)) {
-    throw new ToolError(name + " is online-only in OneDrive, and reading it would download all of it. " +
-      "The user can make it available offline first (right-click > Always keep on this device).");
-  }
+  const bad = docxProblem(target.real, st);
+  if (bad) throw bad;
   let buf;
   try { buf = await fsp.readFile(target.real); } catch (e) { throw new ToolError("Cannot read " + target.real + " (" + codeOf(e) + ")."); }
   if (!docx.isDocx(buf)) {
@@ -1108,36 +1483,50 @@ async function readDocxTool(args, ctx) {
     if (e instanceof docx.DocxError) throw new ToolError(e.message);
     throw new ToolError("Reading " + name + " failed: " + String((e && e.message) || e));
   }
-  const lines = r.text.trim() ? splitLines(r.text) : [];
-  if (!lines.length) {
+  const paragraphs = r.text.trim() ? splitLines(r.text) : [];
+  if (!paragraphs.length) {
     return ok("The document " + target.real + " has no text (only images or other objects, perhaps).", "Read " + name + ": no text");
   }
-  const start = Math.max(1, intArg(arg(args, "start_line"), "start_line") || 1);
-  const endArg = intArg(arg(args, "end_line"), "end_line");
-  const end = endArg && endArg > 0 ? endArg : 0;
-  if (end && end < start) throw new ToolError("end_line (" + end + ") is before start_line (" + start + ").");
+  // One line per paragraph, except that a long one is shown as several: nothing is cut.
+  const lines = [];
+  let wrapped = 0;
+  for (const p of paragraphs) {
+    if (p.length <= LIMITS.lineChars) { lines.push(p); continue; }
+    wrapped++;
+    lines.push(...wrapLong(p, LIMITS.lineChars));
+  }
+  const { start, end } = lineRange(args);
   if (start > lines.length) {
     throw new ToolError("start_line " + start + " is past the end: the document has " + plural(lines.length, "line") + ".");
   }
   const from = start - 1;
   const to = end ? Math.min(lines.length, end) : lines.length;
-  let out = [];
+  const out = [];
   let chars = 0;
-  let next = null;
   for (let i = from; i < to; i++) {
-    const text = cutAt(lines[i], LIMITS.lineChars);
-    if (out.length && (out.length >= LIMITS.readLines || chars + text.length > LIMITS.readChars)) { next = i + 1; break; }
+    const text = lines[i]; // none is longer than LIMITS.lineChars: see above
+    if (out.length && (out.length >= LIMITS.readLines || chars + text.length > LIMITS.readChars)) break;
     out.push([i + 1, text]);
     chars += text.length + 8;
   }
   const first = out[0][0];
   const last = out[out.length - 1][0];
-  const what = plural(r.paragraphs, "paragraph") + (r.tables ? " and " + plural(r.tables, "table") : "");
+  const what = plural(r.paragraphs, "paragraph") + (r.tables ? " and " + plural(r.tables, "table") : "") +
+    (wrapped ? "; " + plural(wrapped, "paragraph") + " longer than " + fmtNum(LIMITS.lineChars) + " characters " + (wrapped === 1 ? "is" : "are") + " shown as several lines" : "");
   const head = "Document " + target.real + " (" + fmtSize(st.size) + ", " + what + ")";
+  // Said from what was shown, not from what was asked: a read that starts late or stops at end_line is not the whole.
+  const of = " of " + fmtNum(lines.length);
+  // r.cut: the reader dropped the end of a very long document (its last line is a note that says
+  // so), so the end of the text it returned is not the end of the document.
+  const whole = first === 1 && last === lines.length;
+  const past = " The document goes on past what this tool reads, and the rest cannot be read with it.";
   let tail;
-  if (next) tail = "[Lines " + first + "-" + last + " of " + fmtNum(lines.length) + ". More follows: call read_docx with start_line=" + next + ".]";
-  else tail = "[The whole document, " + fmtNum(lines.length) + " lines.]";
-  const summary = "Read " + name + (next ? ", lines " + first + "-" + last : " (whole document)");
+  if (whole && r.cut) tail = "[All " + fmtNum(lines.length) + " lines this tool reads." + past + "]";
+  else if (whole) tail = "[The whole document, " + fmtNum(lines.length) + " lines.]";
+  else if (last < lines.length) tail = "[Lines " + first + "-" + last + of + ". More follows: call read_docx with start_line=" + (last + 1) + ".]";
+  else if (r.cut) tail = "[Lines " + first + "-" + last + of + ", the last this tool reads." + past + "]";
+  else tail = "[Lines " + first + "-" + last + of + ".]";
+  const summary = "Read " + name + (whole ? (r.cut ? "" : " (whole document)") : ", lines " + first + "-" + last + of);
   return ok(head + "\n" + out.map(([n, t]) => n + ": " + t).join("\n") + "\n" + tail, summary);
 }
 
@@ -1148,25 +1537,38 @@ async function runTool(name, args, opts) {
   return { ok: r.ok, text: wellFormed(String(r.text)), summary: wellFormed(String(r.summary || "")) };
 }
 
+// A result with the note about the chosen folders that were left out of this call (a folder
+// that did not answer, one that is private) at its end, whatever the outcome: "Not found" may
+// be because the folder it is in was not looked at.
+function withSkipped(r, ctx) {
+  const note = skippedNote(ctx);
+  return note ? Object.assign({}, r, { text: String(r.text) + "\n[" + note + "]" }) : r;
+}
+
 async function runToolRaw(name, args, opts) {
   const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  let ctx;
+  try { ctx = await prepareContext(opts); } catch (e) { return failure(e); }
+  let r;
   try {
-    const ctx = await prepareContext(opts);
     if (!ctx.roots.length) {
-      return fail("Error: none of the allowed folders can be opened. The user can check them in Settings.", "No folders available");
-    }
-    if (officeTools.OFFICE_READ_NAMES.includes(name)) return await officeTools.runReadTool(name, a, ctx);
-    switch (name) {
-      case "list_directory": return await listDirectory(a, ctx);
-      case "find_files": return await findFiles(a, ctx);
-      case "search_text": return await searchText(a, ctx);
-      case "read_file": return await readFile(a, ctx);
-      case "read_docx": return await readDocxTool(a, ctx);
-      default: return fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
+      r = fail("Error: none of the allowed folders can be opened. The user can check them in Settings.", "No folders available");
+    } else if (officeTools.OFFICE_READ_NAMES.includes(name)) {
+      r = await officeTools.runReadTool(name, a, ctx);
+    } else {
+      switch (name) {
+        case "list_directory": r = await listDirectory(a, ctx); break;
+        case "find_files": r = await findFiles(a, ctx); break;
+        case "search_text": r = await searchText(a, ctx); break;
+        case "read_file": r = await readFile(a, ctx); break;
+        case "read_docx": r = await readDocxTool(a, ctx); break;
+        default: r = fail("Error: there is no tool named " + JSON.stringify(String(name)) + ".", "Unknown tool");
+      }
     }
   } catch (e) {
-    return failure(e);
+    r = failure(e);
   }
+  return withSkipped(r, ctx);
 }
 
 // What a call will look at, for the approval card: the path resolved the way the tool will
@@ -1175,8 +1577,9 @@ async function runToolRaw(name, args, opts) {
 async function checkTool(name, args, opts) {
   const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
   let r;
+  let ctx = null;
   try {
-    const ctx = await prepareContext(opts);
+    ctx = await prepareContext(opts);
     if (!ctx.roots.length) throw new ToolError("none of the allowed folders can be opened. The user can check them in Settings.");
     if (!TOOL_NAMES.includes(name)) throw new ToolError("there is no tool named " + JSON.stringify(String(name)) + ".");
     const card = { tool: name, path: null, folders: null };
@@ -1185,10 +1588,12 @@ async function checkTool(name, args, opts) {
       const t = await resolveInside(given, ctx);
       card.path = t.real;
       if (officeTools.OFFICE_READ_NAMES.includes(name)) Object.assign(card, officeTools.checkCard(name, a, t, module.exports));
-      if (name === "read_file" && t.stat.isDirectory()) throw new ToolError(t.real + " is a folder. Use list_directory to see what is in it.");
+      // The refusals the run would make for this file, so that the user is not asked about a call that cannot work.
+      const bad = name === "read_file" ? readFileProblem(t.real, t.stat) : name === "read_docx" ? docxProblem(t.real, t.stat) : null;
+      if (bad) throw bad;
       if (name === "list_directory" && !t.stat.isDirectory()) throw new ToolError(t.real + " is a file, not a folder. Use read_file to read it.");
       if (name === "find_files" && !t.stat.isDirectory()) throw new ToolError(t.real + " is not a folder.");
-    } else if (name === "read_file" || officeTools.OFFICE_READ_NAMES.includes(name)) {
+    } else if (name === "read_file" || name === "read_docx" || officeTools.OFFICE_READ_NAMES.includes(name)) {
       throw new ToolError("A path is needed.");
     } else {
       card.folders = ctx.roots.map((x) => x.path);
@@ -1204,6 +1609,7 @@ async function checkTool(name, args, opts) {
       if (inc !== undefined && String(inc).trim()) card.include = includeGlob(inc);
     }
     if (name === "read_file" || name === "read_docx") {
+      lineRange(a); // an end before the start fails the run, so it is refused here
       card.start = intArg(arg(a, "start_line"), "start_line") || null;
       card.end = intArg(arg(a, "end_line"), "end_line") || null;
     }
@@ -1211,6 +1617,7 @@ async function checkTool(name, args, opts) {
   } catch (e) {
     r = failure(e);
   }
+  if (!r.ok && ctx) r = withSkipped(r, ctx);
   const res = { ok: r.ok, text: wellFormed(String(r.text)), summary: wellFormed(String(r.summary || "")) };
   if (r.card) res.card = JSON.parse(JSON.stringify(r.card, (k, v) => (typeof v === "string" ? wellFormed(v) : v)));
   return res;
@@ -1224,7 +1631,8 @@ function failure(e) {
 
 module.exports = {
   TOOL_DEFS, TOOL_NAMES, LIMITS, ToolError,
-  runTool, checkTool, prepareContext, resolveInside, isInside, isInsideReal, insideRoot, rootOf, isPrivateName, isOnlineOnly,
+  runTool, checkTool, prepareContext, skippedNote, resolveInside, isInside, isInsideReal, insideRoot, rootOf, isPrivateName,
+  privateRootName, codeBearing, gitDirCode, SCRIPT_EXTS, isOnlineOnly, firstSorted,
   globToRegExp, includeGlob, decodeWhole, splitLines, kindOf, kindMessage, bomOf, looksBinary, makeDecoder,
   // shared with writetools.js
   fn, str, arg, textArg, intArg, boolArg, cleanPath, checkShape, textBase, walkLinks, namesOf, rootList, codeOf,

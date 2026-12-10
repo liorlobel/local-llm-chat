@@ -1,6 +1,10 @@
-const { app, BrowserWindow, ipcMain, shell, dialog } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, dialog, screen } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const http = require("http");
+const https = require("https");
+const zlib = require("zlib");
+const { Readable, pipeline } = require("stream");
 
 // For tests and development: keep this run's chats and settings in another folder.
 if (process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") {
@@ -49,7 +53,9 @@ function loadState() {
 function saveState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try {
-    const b = mainWindow.getBounds();
+    // The restored size and place, not the window's own now: maximized, it covers the screen (and
+    // minimized, Windows puts it at -32000), and that is not where "restore down" should go.
+    const b = (mainWindow.getNormalBounds || mainWindow.getBounds).call(mainWindow);
     fs.writeFileSync(
       stateFile(),
       JSON.stringify({
@@ -58,6 +64,64 @@ function saveState() {
       })
     );
   } catch (e) { /* ignore */ }
+}
+
+const MIN_WIDTH = 720;
+const MIN_HEIGHT = 520;
+
+// The work areas (the screen without the taskbar) of the displays connected now; none when they
+// cannot be asked.
+function workAreas() {
+  try {
+    return screen.getAllDisplays().map((d) => d && d.workArea)
+      .filter((a) => a && [a.x, a.y, a.width, a.height].every(Number.isFinite) && a.width > 0 && a.height > 0);
+  } catch (e) {
+    return [];
+  }
+}
+
+function primaryWorkArea() {
+  try {
+    const a = screen.getPrimaryDisplay().workArea;
+    return a && a.width > 0 && a.height > 0 ? a : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// The size and place the window opens with, from what window-state.json holds. The place is used
+// only when a part of the window that can be grabbed is on a display that is connected now, and
+// then the window is moved and shrunk to fit that display's work area: a monitor that was
+// unplugged since leaves a saved place outside every screen, and the app then looks as if it did
+// not start. A window that was maximized and covers the whole work area is the rectangle an
+// earlier version saved for it, not a real size: it opens at the default size.
+function windowPlacement(saved) {
+  const out = {};
+  if (typeof saved.width !== "number" || saved.width < MIN_WIDTH) return out;
+  let width = saved.width;
+  let height = Math.max(MIN_HEIGHT, saved.height || 750);
+  let area = null;
+  if (typeof saved.x === "number" && typeof saved.y === "number") {
+    let most = 0;
+    for (const a of workAreas()) {
+      const w = Math.min(saved.x + width, a.x + a.width) - Math.max(saved.x, a.x);
+      const h = Math.min(saved.y + height, a.y + a.height) - Math.max(saved.y, a.y);
+      if (w >= 100 && h >= 50 && w * h > most) { area = a; most = w * h; }
+    }
+  }
+  const fit = area || primaryWorkArea();
+  if (fit) {
+    if (saved.maximized && width >= fit.width && height >= fit.height) return out;
+    width = Math.max(MIN_WIDTH, Math.min(width, fit.width));
+    height = Math.max(MIN_HEIGHT, Math.min(height, fit.height));
+  }
+  if (area) {
+    out.x = Math.max(area.x, Math.min(saved.x, area.x + area.width - width));
+    out.y = Math.max(area.y, Math.min(saved.y, area.y + area.height - height));
+  }
+  out.width = width;
+  out.height = height;
+  return out;
 }
 
 function createWindow() {
@@ -75,14 +139,7 @@ function createWindow() {
       nodeIntegration: false,
     },
   };
-  if (typeof saved.width === "number" && saved.width >= 720) {
-    opts.width = saved.width;
-    opts.height = Math.max(520, saved.height || 750);
-    if (typeof saved.x === "number" && typeof saved.y === "number") {
-      opts.x = saved.x;
-      opts.y = saved.y;
-    }
-  }
+  Object.assign(opts, windowPlacement(saved));
 
   mainWindow = new BrowserWindow(opts);
   if (saved.maximized) mainWindow.maximize();
@@ -104,7 +161,10 @@ function createWindow() {
     if (details && details.isMainFrame && !details.isSameDocument && !details.initiator) stopEverything();
   });
   wc.on("did-navigate", () => { stopEverything(); });
-  wc.on("render-process-gone", () => { stopEverything(); });
+  wc.on("render-process-gone", (_e, details) => {
+    stopEverything();
+    recoverPage(details);
+  });
 
   mainWindow.loadFile("index.html");
   mainWindow.on("close", saveState);
@@ -114,6 +174,32 @@ function createWindow() {
     mainWindow = null;
     stopEverything();
   });
+}
+
+// A page whose process crashed (out of memory, killed) stays blank, and the reply that was being
+// written is lost. The page is loaded again, and the user is told what happened. A fourth crash
+// within a minute (a chat that crashes the page each time it opens, say) is not loaded again, so
+// that this cannot loop.
+const crashTimes = [];
+function recoverPage(details) {
+  if ((details && details.reason === "clean-exit") || quitStage) return;
+  const now = Date.now();
+  while (crashTimes.length && now - crashTimes[0] > 60 * 1000) crashTimes.shift();
+  crashTimes.push(now);
+  const again = crashTimes.length <= 3;
+  try {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    if (again && win) win.webContents.reload();
+    const options = {
+      type: "warning",
+      title: "Local LLM Chat",
+      message: again ? "The window stopped working and was loaded again." : "The window keeps stopping.",
+      detail: again
+        ? "Your chats are saved (the last second may be lost). A reply that was being written is lost: send the message again."
+        : "It stopped more than 3 times within a minute, so it was not loaded again. Close the app and start it again.",
+    };
+    dialog.showMessageBox.apply(dialog, win ? [win, options] : [options]).catch(() => {});
+  } catch (e) { /* the window is gone */ }
 }
 
 // FILE-ACCESS: stops every chat reply, and every tool check and run (stopAll in
@@ -153,10 +239,14 @@ async function probe(baseUrl) {
   // A 200 on its own does not identify the backend: some servers answer unknown paths
   // with "200 OK" and an error object (LM Studio has done this), so the body has to
   // have the expected shape as well.
+  //
+  // A redirect is never followed (redirect: "manual", so a 3xx is not ok): the chat request does
+  // not follow one either (see postChat), so a server that is only reachable through a redirect
+  // must not be reported as connected. The address to type is the one the redirect leads to.
 
   // Ollama
   try {
-    const res = await fetch(base + "/api/tags", { signal: AbortSignal.timeout(1500) });
+    const res = await fetch(base + "/api/tags", { redirect: "manual", signal: AbortSignal.timeout(1500) });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.models)) {
@@ -167,7 +257,7 @@ async function probe(baseUrl) {
 
   // OpenAI-compatible (LM Studio, llama.cpp, Jan, vLLM, LocalAI, ...)
   try {
-    const res = await fetch(base + "/v1/models", { signal: AbortSignal.timeout(1500) });
+    const res = await fetch(base + "/v1/models", { redirect: "manual", signal: AbortSignal.timeout(1500) });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.data)) {
@@ -211,7 +301,7 @@ async function contextWindow(baseUrl, backend, model) {
   if (!base) return 0;
   const get = async (route) => {
     try {
-      const res = await fetch(base + route, { signal: AbortSignal.timeout(2000) });
+      const res = await fetch(base + route, { redirect: "manual", signal: AbortSignal.timeout(2000) });
       return res.ok ? await res.json() : null;
     } catch (e) {
       return null;
@@ -259,6 +349,92 @@ function toolsForTurn(id, baseUrl, model, send) {
   }
 }
 
+// POSTs a chat request and answers like fetch does (a Response), without two things fetch does.
+// Node's fetch gives up when the response headers have not come within 5 minutes, which a long
+// prompt on a slow graphics card can take to prefill, and when the body is idle that long; here
+// the user's Stop (signal) is the only limit. And fetch follows redirects, re-sending the whole
+// conversation (tool results and pictures too) to whatever address the server names; here a
+// redirect is just an answer (status 3xx), which refuseRedirect turns into an error. It says who
+// it is (User-Agent) and what it takes (Accept) as fetch did, because a gateway that checks either
+// would take Connect (which still uses fetch) and then refuse every chat request. fetch also
+// asked for gzip and decoded the answer; this asks for none (Accept-Encoding: identity, which a
+// token stream gains nothing from), and decodes it all the same when a server or proxy
+// compresses unasked (a gzip, deflate or br answer), so that its text is never read as bytes.
+function postChat(url, bodyText, signal) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(new Error("The server address is not valid: " + String(url).slice(0, 200))); return; }
+    if (u.protocol !== "http:" && u.protocol !== "https:") { reject(new Error("The server address must start with http:// or https://")); return; }
+    const data = Buffer.from(bodyText, "utf8");
+    const req = (u.protocol === "https:" ? https : http).request(u, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": data.length,
+        "Accept": "text/event-stream, application/json, */*",
+        "Accept-Encoding": "identity",
+        "User-Agent": "Local-LLM-Chat/" + (typeof app.getVersion === "function" ? app.getVersion() : "dev"),
+      },
+      agent: false, // a connection of its own: no reused one that the server closed meanwhile
+      signal,
+    }, (res) => {
+      const status = res.statusCode || 0;
+      if (status < 200 || status > 599) { res.destroy(); reject(new Error("The server answered with status " + status + ".")); return; }
+      const headers = new Headers();
+      for (const name of ["content-type", "location"]) if (typeof res.headers[name] === "string") headers.set(name, res.headers[name]);
+      const empty = status === 204 || status === 205 || status === 304;
+      if (empty) res.resume();
+      resolve(new Response(empty ? null : Readable.toWeb(decodedBody(res)), { status, headers }));
+    });
+    req.on("error", reject);
+    req.on("socket", (socket) => socket.setKeepAlive(true, 30000)); // a silent wait must not look dead to a router
+    req.end(data);
+  });
+}
+
+// The body of a response, decoded when it carries a content coding that was not asked for. A
+// stream made by pipeline() ends, errors and is destroyed together with the response, so the
+// user's Stop (which destroys the request) and a body that is cut or corrupt reach the reader as
+// before. A coding that is not known is left as it came.
+function decodedBody(res) {
+  const codings = String(res.headers["content-encoding"] || "").toLowerCase().split(",").map((c) => c.trim()).filter((c) => c && c !== "identity");
+  const make = new Map([["gzip", zlib.createGunzip], ["x-gzip", zlib.createGunzip], ["deflate", zlib.createInflate], ["br", zlib.createBrotliDecompress]]);
+  if (!codings.length || !codings.every((c) => make.has(c))) return res;
+  // The codings are listed in the order they were applied, so they are undone from the last.
+  return pipeline(res, ...codings.reverse().map((c) => make.get(c)()), () => {});
+}
+
+// A redirect on the chat request is not followed: the messages go only to the server the user
+// connected to. The error says where it pointed, so that the address can be set in Settings.
+function refuseRedirect(res) {
+  if (res.status >= 300 && res.status < 400) {
+    const where = (res.headers.get("location") || "").slice(0, 200);
+    if (res.body) res.body.cancel().catch(() => {});
+    throw new Error("The server answered with a redirect" + (where ? " to " + where : "") +
+      ". The app does not follow redirects, so that your messages go only to the server you connected to. Set the address it points to in Settings.");
+  }
+  return res;
+}
+
+// The text of an error for the user. A refused connection can have an empty message (an
+// AggregateError, when localhost has two addresses), and a timeout only a code.
+function describeError(err) {
+  const msg = String((err && err.message) || "");
+  const code = err && (err.code || (err.cause && err.cause.code) || (Array.isArray(err.errors) && err.errors[0] && err.errors[0].code));
+  if (!code || msg.includes(code)) return msg || String(err);
+  return msg ? msg + " (" + code + ")" : "Could not connect to the server (" + code + ").";
+}
+
+// The message of the error object a server sends (a string, or { message }).
+const errorText = (err) => (typeof err === "string" ? err : err && typeof err.message === "string" && err.message ? err.message : JSON.stringify(err));
+
+// What a body that is not text has in it: control characters other than tab and the line ends,
+// and U+FFFD (what decoding invalid UTF-8 leaves).
+const NOT_TEXT = new RegExp("[\\x00-\\x08\\x0e-\\x1f" + String.fromCharCode(0xfffd) + "]");
+
+// SAMPLING: what a server says when it does not take one of the extra settings.
+const SAMPLING_REFUSED = /top_k|top_p|min_p|presence_penalty|think|chat_template|unrecogni[sz]ed|unknown (field|param|arg)|extra inputs|additional properties/i;
+
 async function streamChat(payload) {
   const { id, baseUrl, backend, model, messages, temperature, contextLength, useTools, keepToolHistory, noTruncate } = payload;
   // SAMPLING: the settings the user set for this model (only those are sent) and the thinking choice.
@@ -296,7 +472,6 @@ async function streamChat(payload) {
   try {
     // Inside the try, so that the turn still ends with chat-done or chat-error.
     if (useTools) tools = toolsForTurn(id, baseUrl, model, send);
-    const headers = { "Content-Type": "application/json" };
     const request = (withTools, strip) => {
       // The tool calls and results stay in a request with tools, and in the last answer of a
       // long tool turn (keepToolHistory) unless the retry without tools strips them. The page
@@ -339,26 +514,35 @@ async function streamChat(payload) {
         }
       }
       if (withTools) body.tools = withTools;
-      return fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
+      return postChat(url, JSON.stringify(body), controller.signal).then(refuseRedirect);
     };
 
     let res = await request(tools);
-    // CONTEXT: a server that does not know stream_options gets the request without it.
-    if ((res.status === 400 || res.status === 422) && askUsage &&
-        /stream_options|include_usage/.test(await res.clone().text().catch(() => ""))) {
-      askUsage = false;
-      res = await request(tools);
-    }
-    // SAMPLING: a server that does not know one of the extra settings gets the request without them.
-    if ((res.status === 400 || res.status === 422) && hasExtras && useExtras &&
-        /top_k|top_p|min_p|presence_penalty|think|chat_template|unrecogni[sz]ed|unknown (field|param|arg)|extra inputs|additional properties/i
-          .test(await res.clone().text().catch(() => ""))) {
-      useExtras = false;
-      send("chat-notice", { id, text: "The server did not accept the sampling or thinking settings, so this reply was made without them." });
+    // The text of a refused request, read once for each response (a body can be read once).
+    let refusal = null;
+    const refusalOf = async () => {
+      if (refusal === null) refusal = await res.text().catch(() => "");
+      return refusal;
+    };
+    // CONTEXT, SAMPLING: a server that refuses a request names the field it does not take, mostly
+    // one at a time and in an order of its own. So the request is repeated without the field it
+    // named, whichever comes first: without stream_options (usage), or without the sampling and
+    // thinking settings, with a notice. Each can be dropped once, so this ends.
+    for (let tries = 0; tries < 3 && (res.status === 400 || res.status === 422); tries++) {
+      const text = await refusalOf();
+      if (askUsage && /stream_options|include_usage/.test(text)) {
+        askUsage = false;
+      } else if (hasExtras && useExtras && SAMPLING_REFUSED.test(text)) {
+        useExtras = false;
+        send("chat-notice", { id, text: "The server did not accept the sampling or thinking settings, so this reply was made without them." });
+      } else {
+        break;
+      }
+      refusal = null;
       res = await request(tools);
     }
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
+      const text = await refusalOf();
       // FILE-ACCESS: a model or server without tool support gets the request again without them.
       if (!tools || !fileAccess.isNoToolsError(res.status, text)) {
         throw new Error("HTTP " + res.status + ": " + text.slice(0, 300));
@@ -367,8 +551,9 @@ async function streamChat(payload) {
       tools = null;
       send("chat-notice", { id, text: "This model or server does not support tool calls, so it cannot use files, the web or commands. It answers without them." });
       res = await request(null, true);
+      refusal = null;
       if (!res.ok) {
-        const text2 = await res.text().catch(() => "");
+        const text2 = await refusalOf();
         throw new Error("HTTP " + res.status + ": " + text2.slice(0, 300));
       }
     }
@@ -377,71 +562,128 @@ async function streamChat(payload) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let sawData = false; // a line that belongs to a stream came: a data: line, or an NDJSON object
+    let plain = "";      // the lines that do not (see wholeBody)
 
-    // Returns true when the stream is finished.
-    const handleLine = (line) => {
-      if (!line) return false;
-
-      if (backend === "ollama") {
-        let obj;
-        try { obj = JSON.parse(line); } catch (e) { return false; }
-        if (obj.error) throw new Error(String(obj.error));
-        const piece = obj.message && obj.message.content;
-        // REASONING: Ollama sends what a thinking model works out in message.thinking.
-        const thought = obj.message && obj.message.thinking;
-        if (thought) { sawPiece(); send("chat-token", { id, text: thought, kind: "reasoning" }); }
-        if (piece) { sawPiece(); send("chat-token", { id, text: piece }); }
-        // FILE-ACCESS: Ollama sends each tool call whole.
-        if (tools && obj.message && Array.isArray(obj.message.tool_calls)) {
-          fileAccess.addOllamaCalls(toolCalls, obj.message.tool_calls);
-        }
-        if (obj.done) {
-          const p = positive(obj.prompt_eval_count);
-          const c = positive(obj.eval_count);
-          if (p || c) usage = { prompt: p || 0, completion: c || 0 };
-          speed = sampling.speedFromOllama(obj) || speed;
-          finishReason = String(obj.done_reason || "stop");
-        }
-        return !!obj.done;
+    // Ollama: one JSON object a line. Returns true when it is the last.
+    const ollamaChunk = (obj) => {
+      if (obj.error) throw new Error(errorText(obj.error));
+      const message = obj.message && typeof obj.message === "object" ? obj.message : null;
+      const piece = message && message.content;
+      // REASONING: Ollama sends what a thinking model works out in message.thinking.
+      const thought = message && message.thinking;
+      if (typeof thought === "string" && thought) { sawPiece(); send("chat-token", { id, text: thought, kind: "reasoning" }); }
+      if (typeof piece === "string" && piece) { sawPiece(); send("chat-token", { id, text: piece }); }
+      // FILE-ACCESS: Ollama sends each tool call whole.
+      if (tools && message && Array.isArray(message.tool_calls)) {
+        fileAccess.addOllamaCalls(toolCalls, message.tool_calls);
       }
+      if (obj.done) {
+        const p = positive(obj.prompt_eval_count);
+        const c = positive(obj.eval_count);
+        if (p || c) usage = { prompt: p || 0, completion: c || 0 };
+        speed = sampling.speedFromOllama(obj) || speed;
+        finishReason = String(obj.done_reason || "stop");
+      }
+      return !!obj.done;
+    };
 
-      // OpenAI-style SSE
-      if (line.slice(0, 5) !== "data:") return false;
-      const data = line.slice(5).trim();
-      if (data === "[DONE]") return true;
-      let obj;
-      try { obj = JSON.parse(data); } catch (e) { return false; }
+    // OpenAI-style: the object of one data: line (or of a whole answer, see wholeBody).
+    const openaiChunk = (obj) => {
       // An error after the stream started (llama-server sends one when, for example, a tool
       // call does not parse) comes as data: {"error": ...} and the stream just ends.
-      if (obj && obj.error) {
-        const err = obj.error;
-        throw new Error(typeof err === "string" ? err : (err && err.message) || JSON.stringify(err));
-      }
+      if (obj.error) throw new Error(errorText(obj.error));
       // TOKENS: usage arrives in a chunk of its own (or with the last one); prompt_tokens
       // is the prefill, completion_tokens what was decoded.
-      if (obj.usage && (positive(obj.usage.prompt_tokens) || positive(obj.usage.completion_tokens))) {
-        usage = { prompt: positive(obj.usage.prompt_tokens) || 0, completion: positive(obj.usage.completion_tokens) || 0 };
+      const u = obj.usage && typeof obj.usage === "object" ? obj.usage : null;
+      if (u && (positive(u.prompt_tokens) || positive(u.completion_tokens))) {
+        usage = { prompt: positive(u.prompt_tokens) || 0, completion: positive(u.completion_tokens) || 0 };
       }
-      const choice = obj.choices && obj.choices[0];
+      const first = Array.isArray(obj.choices) ? obj.choices[0] : null;
+      const choice = first && typeof first === "object" ? first : null;
       if (choice && choice.finish_reason) finishReason = String(choice.finish_reason);
       // SPEED: llama-server puts its own timings in the last chunk.
       if (obj.timings) speed = sampling.speedFromTimings(obj.timings) || speed;
       // REASONING: llama-server and DeepSeek send it as reasoning_content, vLLM and others as reasoning.
-      const delta = choice && choice.delta;
+      const delta = choice && choice.delta && typeof choice.delta === "object" ? choice.delta : null;
       const thought = delta && (typeof delta.reasoning_content === "string" && delta.reasoning_content
         ? delta.reasoning_content : typeof delta.reasoning === "string" ? delta.reasoning : "");
       if (thought) { sawPiece(); send("chat-token", { id, text: thought, kind: "reasoning" }); }
-      const piece = choice && choice.delta && choice.delta.content;
-      if (piece) { sawPiece(); send("chat-token", { id, text: piece }); }
+      const piece = delta && delta.content;
+      if (typeof piece === "string" && piece) { sawPiece(); send("chat-token", { id, text: piece }); }
       // FILE-ACCESS: tool calls arrive in pieces (delta.tool_calls); a few servers send them
       // whole in a final message instead.
-      const deltaCalls = choice && choice.delta && choice.delta.tool_calls;
+      const deltaCalls = delta && delta.tool_calls;
       if (tools && Array.isArray(deltaCalls)) {
         fileAccess.addOpenAICallDeltas(toolCalls, deltaCalls);
       } else if (tools && !toolCalls.length && choice && choice.message && Array.isArray(choice.message.tool_calls)) {
         fileAccess.addOpenAICallDeltas(toolCalls, choice.message.tool_calls);
       }
       return false;
+    };
+
+    // Fields and comments of an event stream that carry no data.
+    const SSE_FIELD = /^(?::|event:|id:|retry:)/;
+    const addPlain = (line) => { if (plain.length < 8 * 1024 * 1024) plain += line + "\n"; };
+
+    // Returns true when the stream is finished. A line that is not part of a stream is kept in
+    // plain, for the end.
+    const handleLine = (line) => {
+      if (!line) return false;
+
+      if (backend === "ollama") {
+        let obj;
+        try { obj = JSON.parse(line); } catch (e) { addPlain(line); return false; }
+        if (!obj || typeof obj !== "object") return false; // null or a bare value: no chunk to read
+        if (obj.message === undefined && obj.done === undefined && !obj.error) { addPlain(line); return false; }
+        sawData = true;
+        return ollamaChunk(obj);
+      }
+
+      // OpenAI-style SSE
+      if (line.slice(0, 5) !== "data:") {
+        if (!SSE_FIELD.test(line)) addPlain(line);
+        return false;
+      }
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") { sawData = true; return true; }
+      let obj;
+      try { obj = JSON.parse(data); } catch (e) { addPlain(line); return false; }
+      if (!obj || typeof obj !== "object") return false; // data: null
+      sawData = true;
+      return openaiChunk(obj);
+    };
+
+    // A server that ignored stream:true answers with one JSON body (a whole completion, or an
+    // error object), and a proxy in the way with a page: a 200 answer, and no stream. The reply
+    // is read from that body, or the user is told what came, so that the turn never ends with
+    // an empty bubble and no word.
+    const wholeBody = (text) => {
+      let obj = null;
+      try { obj = JSON.parse(text); } catch (e) { obj = null; }
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        if (obj.error) throw new Error(errorText(obj.error));
+        if (backend === "ollama") {
+          if (obj.message !== undefined || obj.done !== undefined) {
+            ollamaChunk(obj);
+            finished = true;
+            return;
+          }
+        } else {
+          const first = Array.isArray(obj.choices) ? obj.choices[0] : null;
+          const message = first && typeof first === "object" && first.message && typeof first.message === "object" ? first.message : null;
+          if (message) {
+            openaiChunk({ choices: [{ delta: message, finish_reason: first.finish_reason }], usage: obj.usage, timings: obj.timings });
+            finished = true;
+            return;
+          }
+        }
+      }
+      // Bytes that are not text (a compressed answer that could not be decoded, a binary page) are
+      // not printed: control characters and U+FFFD, which is what decoding invalid UTF-8 leaves.
+      const shown = text.replace(/\s+/g, " ").trim();
+      throw new Error("Unexpected response from the server: " +
+        (NOT_TEXT.test(shown) ? "(" + text.length + " characters that are not text)" : shown.slice(0, 200)));
     };
 
     while (true) {
@@ -457,16 +699,23 @@ async function streamChat(payload) {
       if (finished) break;
     }
     if (!finished && buf.trim() && handleLine(buf.trim())) finished = true;
+    // Nothing of a stream came, but something did: the whole answer, or what is wrong with it.
+    if (!finished && !sawData && plain.trim()) wholeBody(plain.trim());
+    if (!finished && !sawData) throw new Error("The server sent an empty answer.");
   } catch (err) {
-    if (err && err.name === "AbortError") {
+    if ((err && err.name === "AbortError") || controller.signal.aborted) {
       // User pressed Stop - the finally block sends chat-done.
       aborted = true;
     } else {
-      send("chat-error", { id, error: String((err && err.message) || err) });
+      send("chat-error", { id, error: describeError(err) });
       errorSent = true;
     }
   } finally {
     activeStreams.delete(id);
+    // The connection is closed whichever way the turn ended: after an error, or a marker with the
+    // rest unread, a server that goes on would otherwise go on generating into a socket nobody
+    // reads (a Stop already did this). Nothing happens to a response that has been read to its end.
+    if (!controller.signal.aborted) controller.abort();
     // Every turn ends with exactly one of chat-error or chat-done, however the stream
     // stopped: end-of-stream marker, connection closed, or aborted by the user.
     if (!errorSent) {
@@ -504,11 +753,19 @@ ipcMain.handle("app:probe", async (_e, url) => connected(await probe(url)));
 
 // CONTEXT: the window the server gives a model, for the context meter: `tokens` as it says
 // now (0: it does not), and `withTools`, the length a reply with tools asks Ollama for when
-// Context length is not set (streamChat).
+// Context length is not set (streamChat); and `toolChars`, how many characters the tool
+// definitions are that a request with tools carries besides its messages (0 when it would carry
+// none: tools off, or a model found not to take them). It is what the tools are now: the page
+// asks again at each refresh.
 ipcMain.handle("app:context", async (_e, q) => {
   const { baseUrl, backend, model } = q || {};
   const withTools = backend === "ollama" && !fileAccess.knownNoTools(baseUrl, model) ? OLLAMA_TOOLS_CTX : 0;
-  return { tokens: await contextWindow(baseUrl, backend, model), withTools };
+  let toolChars = 0;
+  try {
+    const defs = fileAccess.toolsFor(baseUrl, model) || [];
+    if (defs.length) toolChars = JSON.stringify(defs).length;
+  } catch (e) { /* the tools cannot be loaded: a turn goes without them too (toolsForTurn) */ }
+  return { tokens: await contextWindow(baseUrl, backend, model), withTools, toolChars };
 });
 
 ipcMain.handle("chat:start", (_e, payload) => {
@@ -612,12 +869,22 @@ ipcMain.handle("storage:pick-import", async (event) => {
 
 // ---------- app lifecycle ----------
 
+// LIBRARY: the private copies of the Zotero database that a library call makes live in the temp
+// folder (librarytools.js). A call ended half way (Stop, the time limit) cannot remove its own, so
+// the app sweeps: at start-up (what an earlier run left), when a library worker has ended
+// (fileaccess-main.js) and at quit. Only folders with the app's own name are touched, and a
+// failure never reaches the app: whatever is left is removed by a later sweep.
+function sweepLibraryCopies(opts) {
+  try { require("./librarytools").sweepCopies(opts); } catch (e) { /* swept later */ }
+}
+
 app.whenReady().then(() => {
   if (alreadyRunning) return; // quitting
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+  setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
 });
 
 app.on("second-instance", () => {
@@ -637,8 +904,10 @@ app.on("window-all-closed", () => {
 // (closeAll), and no new request goes to the model (chat:start).
 let quitStage = "";  // "" -> "stopping" -> "go"
 app.on("before-quit", (e) => {
-  if (quitStage === "go") return;
-  if (quitStage === "" && !fileAccess.anyRunning()) return;
+  if (quitStage === "go" || (quitStage === "" && !fileAccess.anyRunning())) {
+    sweepLibraryCopies({ all: true }); // the quit goes ahead: no library call is left to need its copy
+    return;
+  }
   e.preventDefault();
   if (quitStage === "stopping") return;
   quitStage = "stopping";

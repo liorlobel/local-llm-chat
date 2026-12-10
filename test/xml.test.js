@@ -117,6 +117,46 @@ test("the node limit turns a part with too many elements into an error", T, () =
   assert.throws(() => [...X.tokens("<a/>".repeat(30), { maxTokens: 10 })], /more XML/);
 });
 
+test("attributes count against the budget, so attribute-heavy elements stop the parse before the heap does (F109)", T, () => {
+  const plain = "<a>" + "<b/>".repeat(100) + "</a>";
+  const heavy = "<a>" + "<e a0=\"v0\" a1=\"v1\" a2=\"v2\" a3=\"v3\"/>".repeat(100) + "</a>";
+  assert.deepEqual([...X.tokens("<a x=\"1\" y='2' z/>")].map((t) => t.nattrs), [3], "an open token says how many attributes it read");
+  // the same number of elements: the plain part fits the budget, the one with four attributes each does not
+  assert.equal(X.parse(plain, { maxCost: 700 }).children.length, 100);
+  assert.throws(() => X.parse(heavy, { maxCost: 700 }), (e) => e instanceof X.XmlError && /more XML than this tool reads/.test(e.message));
+  assert.equal(X.parse(heavy, { maxCost: 5000 }).children.length, 100);
+  // the default budget holds a large ordinary part: 200,000 elements with a couple of attributes
+  const big = "<a>" + "<c r=\"A1\" t=\"n\"/>".repeat(200000) + "</a>";
+  assert.equal(X.parse(big).children.length, 200000);
+  // and the default is well under what the 1 GB tool workers can hold: elements x ~300 bytes + attributes x ~65
+  const cost = X.LIMITS.cost;
+  assert.ok(cost > 0 && cost <= 8000000, "LIMITS.cost is " + cost);
+});
+
+test("one element with a huge number of attributes is refused before its attributes are all read (F109)", T, () => {
+  // the budget above is charged when an element has been read; one element must not be able to
+  // fill the heap before that: the attributes of a single element have a limit of their own
+  const attrs = (n) => {
+    let s = "";
+    for (let i = 0; i < n; i++) s += " a" + i + "=\"v\"";
+    return s;
+  };
+  const tooMuch = (e) => e instanceof X.XmlError && /more XML than this tool reads/.test(e.message);
+  const many = "<a" + attrs(20000) + "/>";
+  assert.throws(() => X.parse(many), tooMuch);
+  assert.throws(() => [...X.tokens(many)], tooMuch, "the scanner stops it too, whoever reads the tokens");
+  assert.throws(() => X.parse("<r><e" + attrs(20000) + ">text</e></r>"), tooMuch, "wherever the element is");
+  // an element with plenty of attributes is no problem, and the limit can be moved
+  assert.equal(Object.keys(X.parse("<a" + attrs(1000) + "/>").attrs).length, 1000);
+  assert.ok(X.LIMITS.attrs >= 1000 && X.LIMITS.attrs <= 100000, "LIMITS.attrs is " + X.LIMITS.attrs);
+  assert.throws(() => X.parse("<a" + attrs(10) + "/>", { maxAttrs: 5 }), tooMuch);
+  assert.equal(Object.keys(X.parse("<a" + attrs(10) + "/>", { maxAttrs: 10 }).attrs).length, 10);
+  // the scan up to the limit does not make the work worse than linear: a million attributes are refused at once
+  const t0 = Date.now();
+  assert.throws(() => X.parse("<a" + attrs(1000000) + "/>"), tooMuch);
+  assert.ok(Date.now() - t0 < 5000, "took " + (Date.now() - t0) + " ms");
+});
+
 test("pathological input is scanned in linear time", T, () => {
   const t0 = Date.now();
   const cases = [

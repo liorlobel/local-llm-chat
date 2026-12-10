@@ -56,13 +56,28 @@ test("searching looks through every project, whatever is shown", T, async () => 
   const h = await withChats([conv(2, "needle in alpha", { projectId: "pa" }), conv(1, "haystack")], [ALPHA]);
   await set(h, "projectSel", "none");
   assert.deepEqual(titles(h), ["haystack"]);
-  const box = h.doc.getElementById("searchInput") || h.doc.getElementById("search");
-  if (box) {
-    box.value = "needle";
-    (box.listeners && box.listeners.input ? box.listeners.input : []).forEach((fn) => fn({ target: box }));
-    await h.settle();
-    assert.deepEqual(titles(h), ["needle in alpha"]);
-  }
+  // the search box has no id: renderer.js makes it as input.searchbox
+  const box = h.doc.querySelector(".searchbox");
+  assert.ok(box, "the search box is there");
+  box.value = "needle";
+  box.dispatchEvent({ type: "input", target: box });
+  await h.settle();
+  assert.deepEqual(titles(h), ["needle in alpha"], "the chat of another project is found");
+  box.value = "";
+  box.dispatchEvent({ type: "input", target: box });
+  await h.settle();
+  assert.deepEqual(titles(h), ["haystack"], "and with the box empty the project filter is back");
+});
+
+test("at start-up the list shows the project that the picker shows", T, async () => {
+  const chats = [conv(2, "in alpha", { projectId: "pa" }), conv(1, "loose")];
+  const h = await load({
+    disk: { conversations: JSON.stringify(chats) },
+    storage: { "llmchat.settings.v1": JSON.stringify({ projects: [ALPHA], projectView: "pa" }) },
+  });
+  await h.settle();
+  assert.equal($(h, "projectSel").value, "pa");
+  assert.deepEqual(titles(h), ["in alpha"], "no other redraw has happened");
 });
 
 test("the dialog adds, renames and deletes projects", T, async () => {
@@ -186,9 +201,15 @@ test("an export carries the projects; an import joins them by name and moves its
   const fresh = DataIO.mergeProjects([], r.projects, () => "new1");
   assert.deepEqual(fresh.list, [ALPHA]);
   assert.equal(fresh.added, 1);
+  // the same id is the same project, even if it has been renamed since (dataio.js: re-importing
+  // after a rename must not add a second copy); an id the picker uses for itself gets a new one
   const clash = DataIO.mergeProjects([{ id: "pa", name: "Other", system: "" }], r.projects, () => "new1");
-  assert.deepEqual(clash.map, { pa: "new1" }, "same id, other name: a new id");
-  assert.equal(DataIO.remapProjects(r.conversations, clash.map, ["pa", "new1"])[0].projectId, "new1");
+  assert.deepEqual(clash.map, { pa: "pa" }, "same id, other name: the same project, renamed since");
+  assert.equal(clash.added, 0);
+  assert.deepEqual(clash.list, [{ id: "pa", name: "Other", system: "" }], "and nothing that exists is changed");
+  assert.equal(DataIO.remapProjects(r.conversations, clash.map, ["pa"])[0].projectId, "pa");
+  const reserved = DataIO.mergeProjects([], [{ id: "all", name: "Papers", system: "" }], () => "new1");
+  assert.deepEqual(reserved.map, { all: "new1" }, "an id that Settings uses for its own entries: a new one");
 });
 
 test("a chat that names a project the file lacks keeps it only if it exists here", T, () => {

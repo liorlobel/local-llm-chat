@@ -5,6 +5,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const ft = require("../filetools");
 const { load, defaultCheck } = require("./helpers/page");
 const { MAX_CALLS, MAX_ROUNDS, KEEP_CHARS, INTERRUPTED } = require("../fileaccess");
 
@@ -157,6 +160,7 @@ test("a site allowed for this chat is fetched without a card; another site asks"
   const text = h.cardText();
   assert.match(text, /fetch this web page/);
   assert.match(text, /Anything in the address is sent to example\.com/);
+  assert.match(text, /A redirect to another site is not followed/);
   assert.deepEqual(h.buttons(), ["Allow", "Allow example.com for this chat", "Deny"]);
   await h.choose("Allow example.com for this chat");
   await h.settle();
@@ -675,6 +679,20 @@ test("Settings marks a chosen folder that is missing, and one that did not answe
   assert.match(rows[2].querySelector(".fa-root-path").title, /did not answer in time/);
 });
 
+test("Settings says that a chosen folder of keys or credentials is not used", T, async () => {
+  const roots = [
+    { path: "C:\\notes", exists: true, writable: true },
+    { path: "C:\\Users\\me\\.ssh", exists: true, writable: false, private: ".ssh" },
+  ];
+  const h = await load({ tools: Object.assign({}, ALL, { roots }) });
+  const rows = h.doc.querySelectorAll("#faRoots .fa-root");
+  assert.deepEqual(rows.map((r) => [r.className, r.querySelector(".fa-root-path").textContent]), [
+    ["fa-root", "C:\\notes"],
+    ["fa-root missing", "C:\\Users\\me\\.ssh (not used)"],
+  ]);
+  assert.match(rows[1].querySelector(".fa-root-path").title, /is or is inside \.ssh, a folder of keys or credentials/);
+});
+
 test("TOKENS: the server's counts show under the reply as a meter; without them, nothing", T, async () => {
   const h = await load();
   await h.send("how many tokens?");
@@ -693,4 +711,244 @@ test("TOKENS: the server's counts show under the reply as a meter; without them,
   h.token("Same.");
   await h.done();
   assert.equal(h.doc.querySelectorAll(".token-meter").length, 1, "the new reply adds no meter");
+});
+
+// ---------- audit fixes: Settings shows what is in force; "Allow writing for this chat" ----------
+
+// The user flips a checkbox the way a click does: the box changes, then "change" fires.
+const flip = async (h, id, on) => {
+  const box = h.doc.getElementById(id);
+  box.checked = on;
+  box.dispatchEvent({ type: "change", target: box, stopPropagation() {}, preventDefault() {} });
+  await h.settle();
+  return box;
+};
+
+test("a setting that could not be saved goes back on screen to what is really in force", T, async () => {
+  const h = await load({ tools: ALL });
+  h.doc.getElementById("settingsBtn").click();
+  await h.settle();
+  // The main process refuses every save (the file is locked, say), as it does when the settings
+  // file could not be read.
+  h.run("window.api.setFileAccess = async () => { throw new Error('locked'); }");
+
+  // Asking about commands was on; the user turns it off and confirms; the save fails.
+  let box = await flip(h, "faAskShell", false);
+  assert.equal(box.checked, true, "the box shows that commands are still asked about");
+  assert.match(h.doc.querySelector(".toast").textContent, /Could not save/);
+  assert.match(h.doc.getElementById("faShellHint").textContent, /shown to you before it runs/);
+
+  // The same for a plain checkbox, for Auto, and for a folder's "Can write".
+  box = await flip(h, "faAsk", false);
+  assert.equal(box.checked, true, "asking before a read is still on");
+  box = await flip(h, "faWeb", false);
+  assert.equal(box.checked, true, "the web is still on");
+  const write = h.doc.querySelector("#faRoots .fa-root-write input");
+  assert.equal(write.checked, true);
+  write.checked = false;
+  write.dispatchEvent({ type: "change", target: write, stopPropagation() {}, preventDefault() {} });
+  await h.settle();
+  assert.equal(h.doc.querySelector("#faRoots .fa-root-write input").checked, true, "the folder can still be written in");
+  // And the turn really does ask: what the page keeps is what the main process has.
+  await h.send("run it");
+  await h.done([call("c1", "run_command", { command: "echo hi" })]);
+  assert.equal(h.cards().length, 1, "the command still waits for an answer");
+});
+
+test("the toast for a setting that could not be saved says why, as the main process put it", T, async () => {
+  const h = await load({ tools: ALL });
+  h.doc.getElementById("settingsBtn").click();
+  await h.settle();
+  // What ipcRenderer.invoke rejects with when the handler throws: Electron's own words in front.
+  const why = "The settings file is damaged and could not be set aside (EPERM), so this setting was not saved.";
+  h.run("window.api.setFileAccess = async () => { throw new Error(" + JSON.stringify("Error invoking remote method 'tools:set': Error: " + why) + "); }");
+  await flip(h, "faAskShell", false);
+  let text = h.doc.querySelector(".toast").textContent;
+  assert.match(text, /^Could not save the setting/);
+  assert.ok(text.includes(why), text);
+  assert.ok(!/Error invoking remote method/.test(text), "Electron's own prefix is dropped: " + text);
+
+  // A long reason is cut; a rejection with no words in it keeps the plain text.
+  h.run("window.api.setFileAccess = async () => { throw new Error('x'.repeat(2000)); }");
+  await flip(h, "faWeb", false);
+  text = h.doc.querySelector(".toast").textContent;
+  assert.ok(text.length < 260, text.length + " characters");
+  h.run("window.api.setFileAccess = async () => { throw ''; }");
+  await flip(h, "faWeb", false);
+  assert.equal(h.doc.querySelector(".toast").textContent, "Could not save the setting");
+});
+
+test("a folder that could not be removed stays on the list", T, async () => {
+  const h = await load({ tools: ALL });
+  h.doc.getElementById("settingsBtn").click();
+  await h.settle();
+  h.run("window.api.removeFileRoot = async () => { throw new Error('locked'); }");
+  h.doc.querySelector("#faRoots .fa-root-rm").click();
+  await h.settle();
+  assert.match(h.doc.querySelector(".toast").textContent, /Could not remove/);
+  assert.equal(h.doc.querySelectorAll("#faRoots .fa-root").length, 1);
+});
+
+test("'Allow writing for this chat' covers the Office writers and edit_file for this chat only", T, async () => {
+  const h = await load({ tools: ALL });
+  await h.send("write some files");
+  await h.done([call("c1", "write_file", { path: "C:\\notes\\a.txt", content: "one" })]);
+  assert.deepEqual(h.buttons(), ["Allow", "Allow writing for this chat", "Deny"]);
+  await h.choose("Allow writing for this chat");
+  await h.finishRun({ ok: true, text: "Created a.txt", summary: "Created a.txt" });
+  assert.deepEqual(h.conv().allow, { write: true });
+
+  // The next round: every kind of write runs with no card and no check, and the run asks the
+  // main process for no comparison (expect: null).
+  await h.done([
+    call("c2", "write_docx", { path: "C:\\notes\\b.docx", content: "# Title" }),
+    call("c3", "write_xlsx", { path: "C:\\notes\\c.xlsx", content: "a,b\n1,2" }),
+    call("c4", "write_pptx", { path: "C:\\notes\\d.pptx", content: "# T" }),
+    call("c5", "edit_file", { path: "C:\\notes\\a.txt", old_text: "one", new_text: "two" }),
+  ]);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(h.cards().length, 0, "no card for write " + (i + 2));
+    await h.finishRun({ ok: true, text: "done", summary: "Done" });
+  }
+  assert.equal(h.log.checkTool.length, 1, "only the first write was checked");
+  assert.deepEqual(h.log.runTool.slice(1).map((r) => [r.name, r.expect]), [
+    ["write_docx", null], ["write_xlsx", null], ["write_pptx", null], ["edit_file", null],
+  ]);
+
+  // Reading is a different thing: it still asks.
+  await h.done([call("c6", "read_file", { path: "C:\\notes\\a.txt" })]);
+  assert.equal(h.cards().length, 1, "reading still asks");
+  assert.deepEqual(h.conv().allow, { write: true }, "reading was not allowed by it");
+  await h.choose("Deny");
+  h.token("done");
+  await h.done();
+
+  // A new chat asks again.
+  h.doc.getElementById("newChatBtn").click();
+  await h.send("again");
+  await h.done([call("c7", "write_docx", { path: "C:\\notes\\e.docx", content: "x" })]);
+  assert.equal(h.cards().length, 1, "a new chat asks again");
+});
+
+// ---------- a reply cut off in a tool call is told to the model (F154) ----------
+
+test("after a reply was cut off in the middle of a tool call, the next request tells the model, with or without text before the cut", T, async () => {
+  const WHY = "Your output was cut off by the length limit; make the call shorter (for example write a file in parts).";
+  const cutCall = { id: "c1", name: "write_file", arguments: '{"path":"C:\\\\notes\\\\a.txt","content":"lorem ip' };
+  for (const text of ["", "Writing it now."]) {
+    const h = await load({ tools: ALL });
+    await h.send("write the report");
+    if (text) h.token(text);
+    await h.done([cutCall], { incomplete: "length" });
+    assert.equal(h.generating(), false, "the turn ends: the call is not run");
+    assert.equal(h.log.checkTool.length + h.log.runTool.length, 0);
+    assert.equal(h.conv().messages[1].toolCalls, undefined, "no call is kept, only the count");
+    await h.send("try again");
+    const sent = h.lastStart().messages.filter((x) => x.role !== "system");
+    assert.deepEqual(sent.map((x) => x.role), ["user", "assistant", "user"], "the reply is in the history, and the user messages are not run together");
+    assert.equal(sent[1].content, (text ? text + "\n\n" : "") + "[" + WHY + "]");
+  }
+});
+
+// ---------- a write to a script asks, whatever the chat allows (F125) ----------
+
+test("a write to a script asks even where the chat allows writing, and its card says that the file can run code", T, async () => {
+  const warn = "This file can run code: a script, which runs when it is opened or called by name. Read the text below before you allow it.";
+  // The check as writetools.js gives it: the first warning of a script's card.
+  const check = (req) => {
+    const r = defaultCheck(req);
+    const p = String((req.args && (req.args.path || req.args.file_path)) || "");
+    if (r.ok && /\.(bat|ps1|sh)$/i.test(p)) r.card.warnings = [warn];
+    return r;
+  };
+  const h = await load({ tools: ALL, check });
+  await h.send("write some files");
+  await h.done([call("c1", "write_file", { path: "C:\\notes\\a.txt", content: "one" })]);
+  await h.choose("Allow writing for this chat");
+  await h.finishRun({ ok: true, text: "Created a.txt", summary: "Created a.txt" });
+  assert.deepEqual(h.conv().allow, { write: true });
+
+  // A text file now runs with no card, and a script still asks.
+  await h.done([call("c2", "write_file", { path: "C:\\notes\\b.txt", content: "two" })]);
+  assert.equal(h.cards().length, 0, "no card for text");
+  await h.finishRun({ ok: true, text: "Created b.txt", summary: "Created b.txt" });
+  const checked = h.log.checkTool.length;
+  await h.done([call("c3", "write_file", { path: "C:\\notes\\run.bat", content: "echo hi" })]);
+  assert.equal(h.log.checkTool.length, checked + 1, "the script was checked");
+  assert.equal(h.cards().length, 1, "the script asks");
+  assert.match(h.cardText(), /This file can run code/);
+  assert.deepEqual(h.buttons(), ["Allow", "Allow writing for this chat", "Deny"]);
+  await h.choose("Deny");
+  assert.equal(h.log.runTool.length, 2, "and was not written");
+
+  // The model's other names for the path are not a way round it.
+  await h.done([call("c4", "write_file", { file_path: "C:\\notes\\go.ps1", content: "x" })]);
+  assert.equal(h.cards().length, 1, "file_path asks too");
+  await h.choose("Allow");
+  await h.finishRun({ ok: true, text: "Created go.ps1", summary: "Created go.ps1" });
+  assert.equal(h.log.runTool.length, 3);
+  // Allowing it once did not allow scripts for the chat.
+  await h.done([call("c5", "write_file", { path: "C:\\notes\\again.sh", content: "x" })]);
+  assert.equal(h.cards().length, 1, "the next script asks again");
+});
+
+// A chat that has been allowed to write (and has written one text file), with the check as the main
+// process makes it: it reads the path with cleanPath and judges the name with codeBearing.
+async function writeAllowedChat() {
+  const warn = "This file can run code: a script, which runs when it is opened or called by name. Read the text below before you allow it.";
+  const check = (req) => {
+    const r = defaultCheck(req);
+    let code = null;
+    try { code = ft.codeBearing(ft.cleanPath(ft.arg(req.args || {}, "path"))); } catch (e) { /* the real check refuses it */ }
+    if (r.ok && code && code.kind === "script") r.card.warnings = [warn];
+    return r;
+  };
+  const h = await load({ tools: ALL, check });
+  await h.send("write some files");
+  await h.done([call("c1", "write_file", { path: "C:\\notes\\a.txt", content: "one" })]);
+  await h.choose("Allow writing for this chat");
+  await h.finishRun({ ok: true, text: "Created a.txt", summary: "Created a.txt" });
+  assert.deepEqual(h.conv().allow, { write: true });
+  return h;
+}
+
+// The write asks, the card says that the file can run code, and a Deny ends it without a run.
+async function assertScriptAsks(h, args, label) {
+  const ran = h.log.runTool.length;
+  await h.done([call("s" + h.log.checkTool.length, "write_file", Object.assign({ content: "echo hi" }, args))]);
+  assert.equal(h.cards().length, 1, label + " asks");
+  assert.match(h.cardText(), /This file can run code/, label + " says that it can run code");
+  assert.equal(h.log.runTool.length, ran, label + " was not run before the user chose");
+  await h.choose("Deny");
+  assert.equal(h.log.runTool.length, ran, label + " was not run");
+}
+
+test("a script asks under 'Allow writing for this chat' however its path is typed: in an array, in quotes, with white space, as a file: address (F125)", T, async () => {
+  const bat = "C:\\notes\\run.bat";
+  const h = await writeAllowedChat();
+  for (const p of [[bat], '"' + bat + '"', bat + "\n", "file:///C:/notes/run%2Ebat", "file:///C:/notes/run.bat?x=1", "FILE:///C:/notes/run.bat"]) {
+    await assertScriptAsks(h, { path: p }, JSON.stringify(p));
+  }
+});
+
+test("a script asks under 'Allow writing for this chat' whichever argument name carries its path (F125)", { timeout: 40000 }, async () => {
+  // Every name the main process takes for the path, read from filetools.js so that a new one cannot be missed.
+  const source = fs.readFileSync(path.join(__dirname, "..", "filetools.js"), "utf8");
+  const listed = /const ALIASES = \{\s*path: \[([^\]]*)\]/.exec(source);
+  assert.ok(listed, "the list of names for the path was found in filetools.js");
+  const names = JSON.parse("[" + listed[1] + "]");
+  assert.ok(names.length >= 10 && names.includes("path") && names.includes("file_path"));
+  const h = await writeAllowedChat();
+  for (const k of names) await assertScriptAsks(h, { [k]: "C:\\notes\\run.bat" }, "argument " + k);
+});
+
+test("a text file written under the same spellings still goes with no card under 'Allow writing for this chat'", T, async () => {
+  const h = await writeAllowedChat();
+  for (const p of [["C:\\notes\\b.txt"], '"C:\\notes\\b.txt"', "C:\\notes\\b.txt\n", "file:///C:/notes/b%2Etxt"]) {
+    const ran = h.log.runTool.length;
+    await h.done([call("t" + ran, "write_file", { path: p, content: "two" })]);
+    assert.equal(h.cards().length, 0, JSON.stringify(p) + " is a text file: no card");
+    assert.equal(h.log.runTool.length, ran + 1, JSON.stringify(p) + " ran");
+    await h.finishRun({ ok: true, text: "Created b.txt", summary: "Created b.txt" });
+  }
 });

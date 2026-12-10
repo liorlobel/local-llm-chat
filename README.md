@@ -2,8 +2,8 @@
 
 A small desktop chat client for LLM servers running on your own machine or network:
 [Ollama](https://ollama.com), [LM Studio](https://lmstudio.ai), llama.cpp's server, Jan, or
-anything else that speaks the OpenAI chat-completions API. Built with Electron, no runtime
-dependencies.
+anything else that speaks the OpenAI chat-completions API. Built with Electron; its one runtime
+dependency is `electron-updater`, for the in-app updates.
 
 - Streaming replies, with Stop
 - Chats kept locally: search them, rename with a double-click, delete
@@ -15,14 +15,22 @@ dependencies.
 - Under the message box, a context meter and the running time of the current reply; older
   messages can be summarized for the model (by hand, or by itself when the window is nearly full)
 - A desktop notification when a reply finishes while the window is not focused
-- Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables, block quotes, links
+- Markdown: code blocks with syntax highlighting and a copy button, inline code, lists, tables
+  (up to 64 columns, and 20,000 cells in all the tables of a message; a bigger one stays as
+  text), block quotes, links; a backslash before punctuation (`\$5`) shows the plain character.
+  Lua, Haskell and Elm comments (`--`, `--[[ ... ]]`, `{- ... -}`) and the comments and
+  double-quoted names of the SQL dialects (postgres, mysql, tsql, plsql) are coloured; in other
+  languages `--` is a comment only when it stands apart and is followed by white space, so `i--` and
+  `--i` are not. `#` comments in MySQL and backtick-quoted MySQL names are not coloured
 - Formulas (`$x^2$`, `$$...$$`, `\(...\)`, `\[...\]`) drawn as math, and Mermaid flowcharts drawn as pictures
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
 - Image attachments: Attach button, Ctrl+V or drag-drop (needs a vision model such as llava or qwen2-vl)
 - Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) can be attached the same way: the file
   is copied into the app's own attachments folder and the model reads it by its path with its
-  tools (read_docx, read_xlsx, read_pptx), so the folder does not have to be added in Settings
+  tools (read_docx, read_xlsx, read_pptx). For the model to read it, **Files** must be on in
+  Settings with at least one folder added (the attachments folder is then allowed
+  automatically); without that the model has no tool to open the file
 - Load, switch and unload a local model from the top bar (the **Models** button), by running the
   launcher scripts you list in `launchers.json` (Windows)
 - Projects: group chats under a name and a shared system prompt; the list shows one project at a time
@@ -30,14 +38,17 @@ dependencies.
 - Reasoning ("thinking") shown in a fold of its own; top-p, top-k, min-p, presence penalty and a thinking switch per model
 - Tokens per second under each reply, and a warning when a model has become much slower than usual (the GPU memory spilled over)
 - Your chats are saved as files with daily backups; **Export all**, **Import** and **Backups** are in Settings
+  (an import never brings in a chat's approvals to read, write or fetch without asking; see
+  *Where things are stored*)
 - Pin a message to keep it word for word when older ones are summarized, or drop one from what the model sees
 - Tools (needs a model with tool calling): the model can read and write text files in folders
   you choose, fetch public web pages and run commands, each switched on separately, and asks
-  before each action, showing exactly what it will do
+  before each action, showing exactly what it will do; it can also search your Zotero library,
+  read-only, when you turn that on (it needs no card)
 
 ## Requirements
 
-- [Node.js](https://nodejs.org) 22.12 or newer
+- [Node.js](https://nodejs.org) 22.13 or newer
 - A running server with at least one model loaded
 
 ## Run from source
@@ -66,6 +77,16 @@ tries exactly that address; **Auto-detect** scans the ports above again. A URL m
 with or without `http://` and with or without a trailing `/v1`. A server chosen in Settings
 is remembered and tried first on the next start, before the scan.
 
+The app never follows a redirect from the server it was given: an address that answers with one
+(for example a web address that sends you on to another site) does not connect, and a chat
+request that is answered with one ends with an error that names the address, so that your
+messages go only to the server you chose. Give the address the redirect points to in Settings.
+A reply is waited for as long as the server needs: a long prompt that takes many minutes to
+process before the first word arrives is not cut off after a fixed time, and **Stop** ends it.
+A server that answers a chat request with one JSON body instead of a stream is read as the
+reply; any other answer that is not a stream (an error page, text) is shown as an error, and
+after an error the connection to the server is closed so that it stops generating.
+
 A server is recognised by its model list: `GET /api/tags` (Ollama) or `GET /v1/models`
 (OpenAI-compatible). Chat requests go to `/api/chat` or `/v1/chat/completions`. API keys are
 not supported, so services that need one will not work.
@@ -77,7 +98,9 @@ If you start your model server with a script (for example `start-inkling.ps1`, w
 scripts; pick one to load that model, pick another to switch (the app asks first, because only one
 model fits on the graphics card), or choose **Unload** to free the card. While a model loads the
 status line says so, and the app connects to it when it is ready. If a script refuses, for example
-because too little graphics memory is free, its own message stays in the top bar.
+because too little graphics memory is free, its own message stays in the top bar, on a row below
+the buttons. The top bar wraps onto a second row when the window is too narrow for its buttons,
+so **Models** and the other buttons stay in reach.
 
 The list is `launchers.json` in the app's data folder (**Settings > Local models > Edit
 launchers.json** opens it). With no file, the app uses `start-qwen4.ps1` and `start-inkling.ps1`
@@ -98,11 +121,24 @@ from `%USERPROFILE%\llm` if they exist, and writes them down so you can edit the
 Per entry: `name` and `script` (a `.ps1`, `.cmd`, `.bat` or `.exe`; a relative path is taken from the
 file's folder), `args` (a list, or one string), and optionally `id`, `match` (text that tells this
 model's file name from the others in the server's model list; the first word of the name by
-default) and `log` (a file name for the server's log). At the top level: `port` (8080),
-`serverProcess` (`llama-server`) and `logDir`. The scripts run hidden and keep running if the app
-closes; their output goes to `chat-start.log` and the server's own log, in a `logs` folder beside
-the script (or the app's data folder). A load or unload is refused while a reply is being written,
-and the app only ever ends a process that is called `serverProcess` and holds `port`.
+default, so give each launcher a longer `match` when two names start with the same word: the
+**Models** menu warns about it) and `log` (a file name for the server's log). At the top level: `port`
+(8080), `serverProcess` (`llama-server`) and `logDir`. The file may be saved as UTF-8 (with or
+without a byte order mark) or UTF-16, as Notepad does. A `.ps1` is run with PowerShell 7 when it
+is installed (in its usual folder or on `PATH`), else Windows PowerShell, and with
+`-ExecutionPolicy Bypass` for that one run, so a machine's script policy does not stop it. The
+scripts run hidden and keep running if the app closes; their output goes to `chat-start.log` and
+the server's own log, in a `logs` folder beside the script (or the app's data folder). A load or
+unload is refused while a reply is being written, and the app only ever ends a process that is
+called `serverProcess` and holds `port`. If it cannot tell what is using the port (the Windows
+`netstat` program did not answer), it changes nothing and says so. A script that has not made the
+server ready after the time allowed is ended with the programs it started, and the app says so.
+**Settings > Local models > Unload the model after N minutes without chatting** unloads a model
+nobody has used for that long, never while a reply is being written; a model that was started outside
+the app (the tray, a script) counts as activity from the moment the app sees it, and chatting with
+the same server from another program still does not.
+If the model on the port changes while the **Unload** question is open, nothing is unloaded. A `launchers.json` that cannot be read (another program holds it, say) is left as it
+is and the settings read before are used; it is only written when it does not exist.
 Because a script is run, a page can only ask for an entry by its id; the script and arguments come
 from the file.
 
@@ -146,7 +182,11 @@ global one. Deleting a project keeps its chats. Searching looks through every pr
 other models the server offers, and the launchers in `launchers.json` that are not loaded (the
 app loads that model first, one after the other, since one card holds one model). The second
 answer stays in the chat marked with its model and is not sent with later messages. **Keep this
-one** makes it the answer and removes the first; **Discard** removes it.
+one** makes it the answer and removes the first; **Discard** removes it. **Keep this one** is
+offered only for a finished answer, not for one that failed or has only reasoning in it. A second
+Compare of the same prompt replaces the earlier answer only once it has an answer of its own: if
+it fails or is stopped, the earlier one stays, with a note. If the chat changed while the model
+was loading (another chat opened, a message sent), Compare is skipped, with a note.
 
 ## Math and diagrams
 
@@ -154,9 +194,18 @@ Formulas between `$...$` (no space inside, no digit right after the closing doll
 left alone), `\(...\)`, `$$...$$` and `\[...\]` are drawn with the browser's MathML. It covers
 fractions, roots, sub- and superscripts, Greek letters, sums, integrals, limits, accents,
 `\left...\right`, `\text`, matrices and cases. A formula it does not understand stays as typed.
+This also holds for a display formula over several lines that is never closed (a reply still
+streaming, or cut off) or whose closing line has text after it, and in a compact list item: it is
+shown as typed up to the next blank line, or up to a code fence.
 A fenced block marked `mermaid` is drawn as a picture when it is a `graph` or `flowchart`
 (shapes `[ ] ( ) { } (( ))`, arrows `-->`, `---`, `-.->`, `==>`, labels, chains); any other
-Mermaid diagram stays a code block. **Copy** on a diagram copies its source.
+Mermaid diagram stays a code block, and so does a flowchart with more than 60 nodes or 300 edges.
+**Copy** on a diagram copies its source. A backslash before punctuation shows the plain
+character: `\$5` shows `$5`, and is not the start of a formula. A Windows path in text
+(`C:\Users\me\.ssh`, `\\server\share`, `%APPDATA%\x`, `~\docs`) is shown as typed, backslashes
+included. It runs to the next space, and a space goes on with it only when the next word has a
+backslash in it; put a path such as `C:\Program Files (x86)\App`, or a regular expression, in
+backticks.
 
 ## Token counts
 
@@ -189,17 +238,19 @@ If the server refuses a request as longer than its window, the older messages ar
 and the request is made again. With automatic summaries off, or when the current turn alone is
 too long, the error says what to do instead.
 
-## Tools: files, web pages and commands
+## Tools: files, web pages, commands and your library
 
-With a model that supports tool calling, the model can work on your computer. There are three
-kinds of tool, each with its own switch under **Settings → Tools**, and each asks you before it
-acts unless you turn asking off for it:
+With a model that supports tool calling, the model can work on your computer. There are four
+kinds of tool, each with its own switch under **Settings → Tools**. The first three each ask you
+before they act, unless you turn asking off for them; the fourth, your Zotero library, only
+reads and never asks (see **Zotero library** below):
 
 | Kind         | What the model can do                                                        | Where                     |
 |:-------------|:-----------------------------------------------------------------------------|:--------------------------|
 | **Files**    | List folders, find files, search inside text files and read them; create and change text files in folders marked **Can write** | Only in the folders you add |
 | **Web**      | Fetch a web page or a text file by its address                               | Public sites only          |
 | **Commands** | Run a PowerShell command (bash or sh on Linux and macOS)                     | As you, on this computer   |
+| **Zotero library** | Search your papers, read passages of one, list its collections         | Your Zotero data folder, read-only, no network |
 
 The **Tools** button at the top opens these settings; hover over it to see what is on. It
 turns red while commands run without asking.
@@ -223,8 +274,12 @@ cannot hit them.
 
 - **Allow** runs this one call.
 - **Allow reading for this chat**, **Allow writing for this chat** or **Allow example.com for
-  this chat** stops the cards for that kind of call, or that site, in this chat only.
-  Commands have no such button: every command is shown.
+  this chat** stops the cards for that kind of call, or that site, in this chat only, with one
+  exception: writing a script file (`.bat`, `.cmd`, `.ps1`, `.sh` and the other extensions that
+  run when the file is opened or called by name; the list is `SCRIPT_EXTS` in `filetools.js`)
+  always asks, whatever the chat allows, and its card says "This file can run code". The path
+  is read the way the app reads it: quotes, white space and a `file:` address do not hide a
+  script. Commands have no such button: every command is shown.
 - **Deny** tells the model you declined, and not to try another way.
 
 An approved action does only what its card showed. If, by the time you click, the call would
@@ -260,14 +315,14 @@ list order, for reading and for writing alike; a new file goes into the first fo
 | `find_files`     | Finds files and folders by name, in all subfolders: a pattern such as `*.csv` or `src/**/*.py`, or a word |
 | `search_text`    | Gives the lines that contain a word, phrase or regular expression, with paths and line numbers |
 | `read_file`      | Gives a text file with line numbers, up to 500 lines or 16,000 characters at a time; longer files come in parts |
-| `read_docx`      | Gives the text of a Word `.docx` document with line numbers: paragraphs, headings as `#` lines, tables as tab-separated rows, and footnotes and headers when there are any; images and other objects are left out |
+| `read_docx`      | Gives the text of a Word document (`.docx`, and `.docm`, `.dotx` and `.dotm`) with line numbers: paragraphs, headings as `#` lines (found through the document's styles, in any Word language), tables as tab-separated rows (a table inside a cell is flattened into that cell), a text box after the paragraph that holds it, and footnotes, endnotes, headers and footers when there are any; field instructions, tracked deletions, images and other objects are left out. A paragraph over 2,000 characters is shown as several lines, and a document of more than 20,000 lines ends with a note that it was cut |
 | `write_file`     | Creates a text file (and any missing folders on the way), or replaces a whole file when the model says so |
 | `edit_file`      | Replaces an exact piece of text in a file, once or everywhere                     |
 | `read_xlsx`      | Gives an Excel workbook (`.xlsx`) as text: its sheets, one tab-separated row per line, with row numbers; a sheet or a range of cells can be asked for |
 | `read_pptx`      | Gives a PowerPoint presentation (`.pptx`) as text: every slide's title, bullets, tables and speaker notes, with line numbers |
 | `write_xlsx`     | Makes an Excel workbook from text (rows as CSV or tab-separated, sheets under `## Name` lines), or replaces one when the model says so |
 | `write_pptx`     | Makes a PowerPoint presentation from text (`## Title` per slide, bullets, tables, notes), or replaces one when the model says so |
-| `write_docx`     | Creates a `.docx` document from text: lines become paragraphs, `#`, `##` and `###` become Heading 1–3, `- ` makes a bullet and `1. ` a numbered item. Formatting, images and tables cannot be written; the document is read back before it is saved, and an old version is backed up when one is replaced |
+| `write_docx`     | Creates a `.docx` document from text: lines become paragraphs, `#`, `##` and `###` become Heading 1–3, `- ` makes a bullet and `1. ` a numbered item (each separate numbered list starts again at its own number). A paragraph that starts in Hebrew, Arabic or a similar script is right-to-left. Characters XML cannot hold are dropped (a vertical tab or form feed starts a new line). Formatting, images and tables cannot be written; the document is read back before it is saved, and an old version is backed up when one is replaced |
 
 Writing is careful with your files:
 
@@ -317,7 +372,17 @@ again just before it happens.
   so formatting, charts, pictures, macros and the saved results of formulas in the old file are
   lost. The card says so, and the old file is kept in the `backups` folder. Formulas written by
   the model are calculated when the file is opened in Excel. A formula that could reach outside
-  the workbook (a web address, an external file, a program) is refused.
+  the workbook (a web address, an external file, a program) is refused, also when the forbidden
+  function is passed to another function by name (`=BYROW(A1:A9,WEBSERVICE)`). A formula that
+  Excel could not open is refused with a message that says what to change, and nothing is
+  written: text in 'single quotes', `A1!=B1`, `IF(A1>1 AND B1<2,1,0)`, `condition ? a : b`, a
+  space between a function name and its `(`, empty parentheses, a call with more than 255
+  arguments, and the spill operator `A1#`. In CSV or tab text a formula is written without
+  quotes (`=SUM(A1,B1)`; a quoted `"=..."` is plain text), and a function cannot be passed by
+  name: the model writes `=MAP(A1:A3,LAMBDA(x,ABS(x)))`, not `=MAP(A1:A3,ABS)`. A sheet whose
+  name starts with a digit may be written without quotes (`2024Data!A1`) at the start of a
+  formula, after a space, `(` or `,`, and after an operator; after a sign, a colon or `@` it
+  must be quoted (`'2024Data'!A1`).
 - Everything is checked before it is saved: the new file is read back with the same reader the
   read tools use, and a file that cannot be read back is not written. Files made by these tools
   open in Excel and PowerPoint without a repair prompt (checked against the real programs while
@@ -333,8 +398,10 @@ again just before it happens.
   are. PDFs, images and other files are refused.
 - Public sites only: it refuses `localhost`, this computer's own addresses (public ones too)
   and the network it is on, private and link-local ranges and cloud-metadata addresses, in all
-  their spellings (IPv6 included). It checks again after every redirect (at most 5), and
-  connects only to the address it checked.
+  their spellings (IPv6 included). Redirects within the same site (`www.x.com` and `x.com`
+  count as one) are followed and checked again, at most 5, and it connects only to the
+  address it checked. A redirect to another site is not followed: the model is told the new
+  address and has to call `fetch_url` again, which raises a card for that site.
 - 20 seconds per page; a page over 5 MB is cut there.
 - **An address can carry text out.** Whatever is in the address goes to that site, so a model
   that has read a private file could put it into one. The card shows the whole address.
@@ -343,6 +410,12 @@ again just before it happens.
 
 - `run_command` runs one PowerShell command (PowerShell 7 when it is installed, else Windows
   PowerShell 5.1; bash or sh on Linux and macOS), with your permissions and without a window.
+- Windows PowerShell 5.1, the fallback, runs with a process-scope `RemoteSigned` execution
+  policy (a policy set by Group Policy still wins), reads and writes text files as UTF-8 (with a
+  byte order mark), makes `Invoke-WebRequest` and `curl` work without `-UseBasicParsing`, and
+  keeps a program's own exit code when its error output is merged with `2>&1`.
+- `PYTHONUTF8=1` is set for every command, so that Python writes UTF-8, unless your own
+  environment sets `PYTHONUTF8`.
 - It starts in the first folder in the list that answers within 2 seconds (your home folder
   when Files is off or none answers), or in a folder the model names.
 - Time limit: 60 seconds unless the model asks for more, 10 minutes at most. At the limit, or
@@ -353,6 +426,30 @@ again just before it happens.
 - Closing or reloading the window ends running commands and the programs they started;
   quitting waits up to 5 seconds for them to end.
 - Asking can be turned off only after a warning.
+
+### Zotero library
+
+Under **Settings → Tools**, **Zotero library** lets the model search the papers you keep in
+[Zotero](https://www.zotero.org) and read them. The box is available when the app finds a Zotero
+data folder (`~/Zotero`, or the folder named by the `ZOTERO_DIR` environment variable); it is off
+until you tick it.
+
+| Tool                       | What it does                                                           |
+|:---------------------------|:-----------------------------------------------------------------------|
+| `search_library`           | Finds papers by words in their title, authors, abstract and the text of their PDFs; gives title, authors, year, journal, DOI, collections and a key; can be limited to one collection |
+| `read_library_paper`       | Gives the passages of one paper's stored PDF that best match a question; the paper is named by its key, its DOI or words of its title |
+| `list_library_collections` | Lists the collections and how many papers each holds                  |
+
+- **Turning it on in Settings is the permission.** These tools show no approval card, and
+  turning asking off for files, web pages or commands does not change that. They only read your
+  own library; nothing is written, and nothing leaves your computer except what the model is
+  given, which goes to the server you are connected to like the rest of the chat.
+- Zotero locks its database while it runs, so each call reads a private copy of what it needs in
+  the temporary folder and removes it when the call ends, also when Stop or the time limit ended
+  the call; a copy left by a crash is swept at start-up and when the app quits. Items in
+  Zotero's trash are skipped.
+- The text is the text Zotero already extracted from each PDF; a paper whose PDF Zotero has not
+  indexed can be found by its title and abstract but has no passages to read.
 
 ### Good to know
 
@@ -368,8 +465,25 @@ again just before it happens.
   `.env` files, key and certificate files (`.pem`, `.key`, `.pfx`, ...), password databases
   (`.kdbx`), cloud credential folders (`.aws`, `.azure`, ...), browser login and cookie
   stores, and the app's own data folder. This catches the usual places, not every private
-  file, so choose folders that hold only what you are happy for the model to read. A whole
-  drive or your whole user folder can be added only after a warning.
+  file, so choose folders that hold only what you are happy for the model to read. The dot-named
+  credential folders (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.claude`,
+  `.password-store`, `.terraform.d`) are private wherever they are on the path, and a chosen
+  folder that is, or is inside, one of them is not used at all. `gcloud`, `gnupg` and
+  `terraform.d` without the dot are private only where the system keeps credentials in them:
+  straight inside `.config` or `AppData\Roaming`, `AppData\Local` or `AppData\LocalLow`, or
+  when the folder you chose is itself called that. A project folder with one of those names
+  below a folder you chose is read like any other. A chosen folder that does not answer within
+  2 seconds (an offline share, say) is left out of that call, together with any other calls made
+  meanwhile; the reply names it and says why, and for the rest of that look later calls leave it
+  out at once. A folder that does not answer holds only one background thread, however many calls
+  are made. A whole drive or your whole user folder can be added only after a warning.
+- `write_file` and `edit_file` never write files that run code later, outside this app: Git hooks
+  (in `.git`, in a Git folder with another name, a bare repository, `.husky` or `.githooks`), Git
+  configuration, a file named `.git` (a link to another Git folder), VS Code `tasks.json`,
+  `settings.json` and `launch.json`, dev container files (`.devcontainer/devcontainer.json`,
+  `.devcontainer/<name>/devcontainer.json`, `.devcontainer.json`), shell and PowerShell profiles
+  (including `.bash_aliases`) and files in Startup folders. They are refused, not only asked
+  about.
 - Find and search do not follow links or junctions and skip `node_modules`, `.git`,
   virtual environments, caches and similar folders. Search skips files over 4 MB and stops
   after 200 MB or 20 seconds; the result says what it skipped. A file action is stopped
@@ -394,7 +508,7 @@ again just before it happens.
 |:--------------|:----------------------------------------------------|
 | Enter         | Send                                                |
 | Shift + Enter | New line                                            |
-| Esc           | Close an open dialog (Settings, Prompt, the image viewer); with none open, stop the reply and any tool action waiting or running; cancel an edit or rename |
+| Esc           | Close an open panel or dialog (the context panel, an image, Prompt, Settings, the code panel at the side); with none open, stop the reply and any tool action waiting or running; cancel an edit or rename. A keyboard that is composing text (Japanese, Chinese, Korean) keeps the key, Enter included |
 | Ctrl + N      | New chat                                            |
 | Ctrl + K      | Search chats (titles and message text)              |
 | Ctrl + E      | Export the current chat                             |
@@ -410,7 +524,9 @@ The installed Windows app updates itself: **Settings → Updates → Check for u
 **Download**, then **Restart and update** (or just close the app: it installs as it closes).
 Nothing is checked or downloaded until you press a button. Updates come from this
 repository's GitHub releases over HTTPS, and each download is checked against the release's
-SHA-512. The installer is not code-signed, so this trusts whoever can publish releases here.
+SHA-512. The installer is not code-signed, and the SHA-512 comes from the same release as the
+file, so the check catches a damaged or swapped download, not a release published by someone
+else: the update trusts whoever can publish releases here.
 
 Version 1.1.0 and older have no update button: install a newer version by hand once. A copy
 run from source updates with `git pull` (and `npm install` when `package.json` changed).
@@ -422,13 +538,40 @@ installing an update cannot close a second one.
 
 Conversations and prompt presets are files in the app's own profile (Electron's `userData`
 directory): `chats/conversations.json` and `chats/presets.json`, with daily copies (14 kept) and a
-copy before any save that would shrink the history a lot (5 kept) in `chat-backups`. Settings, the
+copy before any save that would shrink the history a lot (5 kept) in `chat-backups`. A reply that
+is being written is saved every 4 seconds (longer for a very large chat list) and again about
+0.4 seconds after it ends; a reply saved while it was still streaming is marked in the file as cut
+off, so that after a crash it shows the "may be incomplete" note instead of passing for a finished
+answer. A rename, a delete or an edit made meanwhile, or after a failed write, is saved after the
+normal 0.4 seconds and does not wait for the slower timer. When the app has to put stored chats
+right (a field of the wrong type, an entry that is no chat, a repeated id, a field nested more
+than 32 levels deep), it says so once at start, with a count; a chat that needed nothing says
+nothing, and an earlier copy of the file is in **Settings > Your chats > Backups**. A very long
+title is shown cut at about 200 characters in the list and its tooltip; the stored title and the
+rename box keep all of it. Settings, the
 theme and projects live in the window's `localStorage`; chats from versions before 1.4.0 are moved
 to files the first time the new version starts. The window size and position are in `window-state.json`
-next to it, and the tool settings (what is on, asking, the folders and which may be written)
-in `file-access.json`; copies of files the model replaced or changed are in its `backups`
-folder for 30 days. An exported chat is written to the file you pick in the save dialog, which opens
-in Downloads and, until the app is closed, in the folder you last exported to. The app
+next to it (the size it has when not maximized; the position is used again only while a
+connected screen still shows it, and is moved onto the screen otherwise), and the tool settings (what is on, asking, the folders and which may be written)
+in `file-access.json`. A damaged `file-access.json` is set aside as `file-access.json.bad` before
+new settings are saved, and one that could not be read at all (another program holds it, say) is
+never overwritten: the setting is not saved, and the app says so. Copies of files the model
+replaced or changed are in its `backups` folder for 30 days; **Settings > Your chats > Replaced
+files...** lists up to 1,000 of them, newest first, says so when older ones are still on disk, and
+puts one back (refused while a tool is running; the version it replaces is saved as another
+backup). An exported chat is written to the file you pick
+in the save dialog, which opens in Downloads and, until the app is closed, in the folder you last
+exported to. The file holds your chats, presets and projects, and carries the version of the app
+that wrote it. It leaves out the approvals a chat was given (**Allow reading/writing/web for this
+chat**), and an import never brings them in: only the app's own backups restore them (**Settings >
+Your chats > Backups...**, where a presets backup can be put back with **Add to my presets**). An
+import reads each chat on its own: a chat in the file that cannot be read is skipped and counted in
+the message after the import ("N skipped"), and the other chats of the file still come in.
+Importing your own export again finds your chats "already there" and makes no "(imported)" copy,
+also when the app holds a chat in a richer form than the importer reads back (a picture of an
+unusual type, a number that is not finite). Known limit: a chat from another tool that has no title,
+or a message with no text, is added without them, and importing the same file again after a restart
+keeps it as an "(imported)" copy. The app
 sends your messages only to the server you are connected to. Links in replies open in your
 default browser. A downloaded update waits in `%LOCALAPPDATA%\local-llm-chat-updater`.
 
@@ -443,7 +586,11 @@ SmartScreen warning when it is run. Only a Windows target is configured; on othe
 platforms, run from source.
 
 Pushing a `v*` tag builds the installer on GitHub and attaches it to that tag's release,
-with `latest.yml` and the installer's blockmap, which the app's updater reads.
+with `latest.yml` and the installer's blockmap, which the app's updater reads. The build stops
+before it installs anything when the tag is not the version in `package.json`. The job that runs
+`npm` and the tests has a read-only token; only a second job, which runs no project code, can write
+to the release. The actions the workflows use are pinned to a commit, and CI runs the tests on
+Linux and on Windows.
 
 ## Development
 
@@ -487,11 +634,21 @@ of bug that syntax checks and unit tests cannot see.
 | `shelltools.js` | `run_command`: the shell, time limits, stopping the process tree, output limits |
 | `fileaccess.js`, `fileaccess.css` | Tools in the page: approval cards, tool steps, the Tools section in Settings |
 | `updates.js`, `updates-ui.js` | Updating from GitHub releases (electron-updater), and Settings > Updates |
+| `store.js` | Chats as files in the app's data folder (main process): atomic writes, daily and shrink backups |
+| `dataio.js`, `data-ui.js` | Export and import of chats (pure functions, tested without a window); Settings > Your chats |
+| `contextmeter.js` | The context line under the message box, and compression of old messages into a summary |
+| `launchers.js`, `launchers-ui.js`, `launchers.css` | Loading, switching and unloading the local model from the Models button (`launchers.json`); the idle unload |
+| `compare-ui.js`, `projects-ui.js`, `sampling.js`, `sampling-ui.js`, `speed.js` | Compare, projects, per-model sampling settings, and the speed figures of a reply |
+| `mathml.js`, `diagram.js` | LaTeX math to MathML, and the Mermaid flowchart drawer |
+| `docx.js`, `librarytools.js` | Reading and writing `.docx` files; the Zotero library tools |
 | `test/`       | Tests and their helpers                                       |
 
 The page runs with context isolation, without Node integration, and under a
 Content-Security-Policy that allows only the app's own scripts and
-styles, plus inline styles inside the artifacts preview.
+styles, plus inline styles inside the artifacts preview. The page cannot navigate away, and only
+`http:` and `https:` links are handed to your browser. If the window's process crashes, the app
+stops what was running, loads the page again and says so (at most three times a minute; after
+that it says the window keeps stopping and leaves it).
 
 ## Limitations
 

@@ -24,6 +24,9 @@
   const KEEP_CHARS = 24000;  // a tool result as kept in the chat; a longer one loses its middle (cutMiddle)
   // What the model gets in place of a result the user dropped from the context (a step's "Drop from context").
   const DROPPED_NOTE = "[The user removed this output from the conversation to save space. Call the tool again if it is needed.]";
+  // What the model is told of a tool call that the server cut off (the reply hit its length limit
+  // in the middle of the call's arguments), which is not run.
+  const CUT_CALL_NOTE = "Your output was cut off by the length limit; make the call shorter (for example write a file in parts).";
   const TAIL_CHARS = 2000;   // what a result cut for length keeps of its end, where the tools put their notes
   const NEAR_CHARS = 1000;   // a cut moves to a line break this close to it
   const ARGS_CHARS = 20000;  // the arguments shown on an approval card
@@ -77,6 +80,31 @@
       try { return JSON.stringify(v); } catch (e) { return "?"; }
     }
     return "";
+  }
+
+  // What a fetch_url call asks for, read the way webtools.js fetchArgs reads it (the same keys,
+  // the same rules), so that the step in the chat names the address and the start that were
+  // really fetched: the first address key holding a non-blank string; the first start key that
+  // is set, as a number (thousands separators allowed, a negative one is 0). url is "" when
+  // there is none; badStart when the start is not a number (the run refuses it).
+  function fetchParts(a) {
+    let url = "";
+    for (const k of KEYS.url) {
+      const v = a[k];
+      if (typeof v === "string" && v.trim()) { url = v; break; }
+    }
+    let start = 0;
+    let badStart = false;
+    for (const k of KEYS.start) {
+      const v = a[k];
+      if (v === undefined || v === null || v === "") continue;
+      let n;
+      try { n = typeof v === "number" ? v : Number(String(v).trim().replace(/[,_]/g, "")); } catch (e) { n = NaN; }
+      if (Number.isFinite(n)) start = Math.max(0, Math.trunc(n));
+      else badStart = true;
+      break;
+    }
+    return { url, start, badStart };
   }
 
   // The first n UTF-16 units of s, one less when the cut would split a surrogate pair (a lone
@@ -217,8 +245,8 @@
         d = "Write " + (p || "?");
         break;
       case "fetch_url": {
-        const s = pick(a, KEYS.start);
-        d = "Fetch " + (pick(a, KEYS.url) || "?") + (s && s !== "0" ? " from character " + s : "");
+        const f = fetchParts(a);
+        d = "Fetch " + (f.url || "?") + (f.badStart ? " (start is not a number)" : f.start > 0 ? " from character " + f.start : "");
         break;
       }
       case "search_library": {
@@ -327,6 +355,12 @@
     const calls = withTools && Array.isArray(m.toolCalls)
       ? m.toolCalls.filter((c) => answered(messages, j, upTo, c.id))
       : [];
+    // A reply the server cut off in the middle of a tool call (cutCalls, set by renderer.js) keeps
+    // no call: it was not run, so there is nothing to answer. The model is told why, since the
+    // call itself is not in the history; without that it sends the same long call again.
+    if (!calls.length && withTools && m.role === "assistant" && m.cutCalls) {
+      return { role: "assistant", content: (m.content ? m.content + "\n\n" : "") + "[" + CUT_CALL_NOTE + "]" };
+    }
     if (!calls.length) return m.content ? { role: "assistant", content: m.content } : null;
     if (backend === "ollama") {
       return {
@@ -383,15 +417,54 @@
     };
   }
 
+  // The extensions of files that run when they are opened or called by name: a copy of
+  // SCRIPT_EXTS in filetools.js (which the page cannot load; test/fileaccess.test.js keeps the two
+  // equal). A write to one is asked about even where the chat allows writing.
+  const SCRIPT_EXTS = new Set(["bat", "cmd", "com", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "jse", "wsf", "wsh", "hta",
+    "reg", "scr", "pif", "lnk", "url", "msc", "cpl", "sh", "bash", "zsh", "fish", "csh", "command", "desktop"]);
+  // Whether a name (lower case) is that of a script, as filetools.js codeBearing reads it (the text
+  // after the last dot), and also where Windows would drop what follows the name: dots and spaces
+  // at its end, and a stream name (run.bat:x, run.bat::$DATA). The ends are cut with a loop: a
+  // regular expression over a long run of spaces (the model's text has no size limit here) is slow.
+  function nameIsScript(name) {
+    const bare = name.split(":")[0];
+    let end = bare.length;
+    while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
+    for (const base of [name, bare.slice(0, end)]) {
+      const dot = base.lastIndexOf(".");
+      if (dot > 0 && SCRIPT_EXTS.has(base.slice(dot + 1))) return true;
+    }
+    return false;
+  }
+  const lastName = (s) => s.replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean).pop() || "";
+
+  // Whether a path argument names a script. The file the main process writes is the one it reads
+  // with filetools.js cleanPath, so this reads the value the same way: any type of value as the
+  // text String() makes of it, white space cut from its ends, one pair of quotes taken off, and a
+  // file: address as the path it names (the address parser also drops tabs, line breaks, a query
+  // and a fragment). A card missing here lets a script be written unasked, so a value that
+  // cannot be read as an address is looked at as it is.
+  function isScriptPath(p) {
+    let s;
+    try { s = String(p).trim(); } catch (e) { return false; } // the main process cannot read it either
+    if (s.length >= 2 && /^(["']).*\1$/.test(s)) s = s.slice(1, -1).trim();
+    if (/^file:/i.test(s)) {
+      try { s = decodeURIComponent(new URL(s).pathname); } catch (e) { /* refused there too */ }
+    }
+    return nameIsScript(lastName(s));
+  }
+
   // Whether a call waits for the user: asking is on for its kind, and the user has not allowed
-  // the kind (for web pages: the site) for this chat. Commands are asked about every time.
-  // With auto on, nothing waits: the calls run as they come (like Claude's Auto).
-  function needsAsk(c, kind, allow, host) {
+  // the kind (for web pages: the site) for this chat. Commands are asked about every time, and so
+  // is a write to a script (target: the path the call names, or the paths, when it names it by
+  // more than one argument), whatever the chat allows: such a file can run code, and the card
+  // says so. With auto on, nothing waits: the calls run as they come (like Claude's Auto).
+  function needsAsk(c, kind, allow, host, target) {
     if (c && c.auto === true) return false;
     const a = allow || { web: {} };
     switch (kind) {
       case "read": return c.ask !== false && !a.read;
-      case "write": return c.askWrite !== false && !a.write;
+      case "write": return c.askWrite !== false && (!a.write || [].concat(target || []).some(isScriptPath));
       case "web": return c.askWeb !== false && !(host && Object.prototype.hasOwnProperty.call(a.web, host) && a.web[host] === true);
       case "shell": return c.askShell !== false;
       // The user's Zotero library: turning it on in Settings is the permission; no card per call.
@@ -412,8 +485,8 @@
 
   const helpers = {
     parseArgs, describeCall, isLoopbackUrl, toolRoundsInTurn, serializeMessage, uniqueIds, allowOf, needsAsk,
-    visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf,
-    NOTE_MARK, TOOL_NAMES, KIND, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
+    visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf, isScriptPath,
+    SCRIPT_EXTS, NOTE_MARK, TOOL_NAMES, KIND, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = helpers;
   if (typeof window === "undefined" || !window.api) return; // under Node: the helpers only
@@ -616,7 +689,9 @@
     // pages need it first: a site allowed for this chat is known only from the address.
     // A check can take seconds (a big folder, an online-only file), so Stop does not wait for
     // it: Stop ends the wait at once and stops the check by its id. A late answer is ignored.
-    let ask = needsAsk(cfg, kind, allowOf(conv), "");
+    // Every path-like argument, of any type: the main process reads one of them (the first that is
+    // set) as String() makes it, and isScriptPath reads each the same way.
+    let ask = needsAsk(cfg, kind, allowOf(conv), "", kind === "write" ? KEYS.path.map((k) => args[k]).filter((v) => v !== undefined && v !== null && v !== "") : "");
     let check = null;
     if (ask) {
       ph.checkId = newId("chk");
@@ -906,7 +981,8 @@
       w.push("A command runs with your permissions: it can change or delete anything you can, and reach the internet. Run it only if you understand what it does.");
     }
     if (kind === "web") {
-      w.push("Anything in the address is sent to " + (c.host || "the site") + ". Check that it holds nothing private.");
+      w.push("Anything in the address is sent to " + (c.host || "the site") + ". Check that it holds nothing private. " +
+        "A redirect to another site is not followed: the model has to ask for that address, and you are asked then.");
     }
     if (kind !== "write" && server && !isLoopbackUrl(server.baseUrl)) {
       w.push("The result goes to " + shortHost(server.baseUrl) + ", which is not this computer.");
@@ -1023,15 +1099,35 @@
 
   // ---------- settings ----------
 
+  // A setting that could not be saved leaves the boxes as the user just set them; they are put
+  // back to what is in force (the last state, then what the main process says it is now), so
+  // that Settings never shows a protection off that is on.
+  // The words the main process gave for it (the settings file is damaged, or held by another
+  // program) go in the toast, without the "Error invoking remote method" Electron puts before
+  // them, and cut short.
+  function reasonOf(err) {
+    const why = String((err && err.message) || err || "")
+      .replace(/^Error invoking remote method '[^']*':\s*(?:Error:\s*)?/, "").trim();
+    return why.length > 180 ? why.slice(0, 177).trimEnd() + "..." : why;
+  }
+
+  function saveFailed(message, err) {
+    const why = reasonOf(err);
+    toast(why ? message + ": " + why : message);
+    renderSettings();
+    refreshButton();
+    refresh();
+  }
+
   function update(patch) {
-    window.api.setFileAccess(patch).then(setCfg, () => toast("Could not save the setting"));
+    window.api.setFileAccess(patch).then(setCfg, (e) => saveFailed("Could not save the setting", e));
   }
 
   function addFolder() {
     window.api.addFileRoot().then((r) => {
       if (r && r.error) toast(r.error);
       if (r && r.state) setCfg(r.state);
-    }, () => toast("Could not add the folder"));
+    }, (e) => saveFailed("Could not add the folder", e));
   }
 
   // Turning auto on (asking off for every kind) needs a second yes. revert(), when given,
@@ -1142,9 +1238,12 @@
       // exists: true, false (missing), or null: the folder did not answer in time (an offline
       // network folder, for one).
       const silent = r.exists === null;
-      const row = el("div", "fa-root" + (r.exists === true ? "" : silent ? " silent" : " missing"));
-      const name = el("span", "fa-root-path", r.exists === true ? r.path : r.path + (silent ? " (not answering)" : " (not found)"));
-      name.title = silent ? r.path + "\nThis folder did not answer in time. It may be on a network drive that is offline." : r.path;
+      // private: a folder of keys or credentials that the tools leave out of every call.
+      const priv = typeof r.private === "string" && r.private ? r.private : "";
+      const row = el("div", "fa-root" + (r.exists === true && !priv ? "" : silent ? " silent" : " missing"));
+      const name = el("span", "fa-root-path", r.exists === true ? r.path + (priv ? " (not used)" : "") : r.path + (silent ? " (not answering)" : " (not found)"));
+      name.title = priv ? r.path + "\nThis folder is or is inside " + priv + ", a folder of keys or credentials. The file tools do not use it. Remove it from the list."
+        : silent ? r.path + "\nThis folder did not answer in time. It may be on a network drive that is offline." : r.path;
       const w = el("label", "fa-root-write");
       const cb = document.createElement("input");
       cb.type = "checkbox";
@@ -1155,7 +1254,7 @@
       const rm = el("button", "fa-root-rm", "Remove");
       rm.type = "button";
       rm.addEventListener("click", () => {
-        window.api.removeFileRoot(r.path).then(setCfg, () => toast("Could not remove the folder"));
+        window.api.removeFileRoot(r.path).then(setCfg, (e) => saveFailed("Could not remove the folder", e));
       });
       row.append(name, w, rm);
       list.appendChild(row);

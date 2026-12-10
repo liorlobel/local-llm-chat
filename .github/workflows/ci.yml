@@ -1,5 +1,8 @@
-# CI guard: lint + unit tests on every push to main and every pull request.
-# Tests stub Electron, so no Electron binary is downloaded on the runner.
+# CI guard: lint + unit tests on every push to main and every pull request, on Linux and on
+# Windows. The app is a Windows app: the Windows path rules, the PowerShell tests and the .cmd
+# launcher test run only there, so without the Windows leg a break in them would show up first
+# on the tag build. Tests stub Electron, so no Electron binary is downloaded on the runner.
+# Actions are pinned to a commit (the version is in the comment); update them on purpose.
 name: CI
 
 on:
@@ -12,12 +15,18 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: 1
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm

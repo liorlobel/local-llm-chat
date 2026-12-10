@@ -50,9 +50,14 @@
   const byId = (id) => section.querySelector("#" + id);
 
   const current = () => (typeof model === "string" ? model : "");
+  // The model the boxes were last filled for. An edit belongs to that one, which the text above
+  // them names, even if the picked model has changed since (a load that finished while Settings
+  // was open): otherwise the next edit would copy this model's values to the other one.
+  let shown = "";
 
   function refresh() {
     const name = current();
+    shown = name;
     const mine = (name && all()[name]) || {};
     byId("smpText").textContent = name
       ? "For " + name + " (the model picked at the top). Leave a box empty to use the server's own value; these are kept for this model only."
@@ -68,7 +73,7 @@
   }
 
   function store() {
-    const name = current();
+    const name = shown;
     if (!name) return;
     const next = {};
     for (const f of FIELDS) {
@@ -86,7 +91,7 @@
   for (const f of FIELDS) byId("smp_" + f.key).addEventListener("change", () => { store(); refresh(); });
   byId("smp_thinking").addEventListener("change", store);
   byId("smpReset").addEventListener("click", () => {
-    const name = current();
+    const name = shown;
     if (name) { delete all()[name]; saveSettings(); }
     refresh();
   });

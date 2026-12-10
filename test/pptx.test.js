@@ -542,7 +542,8 @@ test("empty and malformed input is refused with a PptxError, never a TypeError",
   throwsPptx(() => buildPptx({ slides: [{ title: "a", notes: 5 }] }), /notes of slide 1 must be text or a list/);
   // loose but harmless values are taken as text
   const r = readPptx(buildPptx({ slides: [{ title: 5, blocks: [{ type: "bullet", text: 7 }, { type: "bullet", level: 9, text: "deep" }, { type: "number", text: "n" }], notes: ["a", "b"] }] }));
-  assert.equal(r.text, "## Slide 1: 5\n- 7\n        - deep\n1. n\nNotes: a\nb");
+  // (level 5 right under level 1 is shown one step in: the reader closes a gap in the levels)
+  assert.equal(r.text, "## Slide 1: 5\n- 7\n  - deep\n1. n\nNotes: a\nb");
 });
 
 test("every kind of structure input gives a valid package", T, () => {
@@ -662,8 +663,316 @@ test("the reader: tables with merged cells, several paragraphs in a cell, one ro
     tbl([[cell(para("lone row")), cell(para("two cells"))]]) +
     tbl([[cell(para("column"))], [cell(para("only"))]])
   ));
-  assert.equal(r.text, "## Slide 1:\nHead\t\none two\tx y z\n| lone row | two cells |\n| column |\n| only |");
+  // a blank line between tables: without it the writer would read the lines as one table
+  assert.equal(r.text, "## Slide 1:\nHead\t\none two\tx y z\n\n| lone row | two cells |\n\n| column |\n| only |");
   assert.equal(r.tables, 3);
+  assert.equal(parseSlidesText(r.text).slides[0].blocks.length, 3, "three tables written back");
+});
+
+// A table as the reader finds it in a slide: rows of cell texts.
+const tableFrame = (rows) => "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"3\" name=\"t\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblGrid/>" +
+  rows.map((r) => "<a:tr h=\"1\">" + r.map((c) => "<a:tc><a:txBody><a:bodyPr/>" + para(c) + "</a:txBody></a:tc>").join("") + "</a:tr>").join("") + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>";
+
+test("the reader: a table whose cells look like markup is written in a form the writer reads back as the same table", T, () => {
+  const tables = [
+    [["#", "Name", "Value"], ["a", "1", "2"]],
+    [["a", "b"], ["# reads", "5"]],
+    [["Notes: x", "y"], ["a", "b"]],
+    [["a", "b"], ["Notes:", "y"]],
+    [["a", "b"], ["", "---"]],
+    [["---", "b"], ["c", "d"]],
+    [["##", "z"], ["a", "b"]],
+    [["a", "b"], ["#", "5"]],
+    [["-", "x"], ["y", "z"]],
+    [["", "- x"], ["y", "z"]],
+    [["* a", "b"], ["c", "d"]],
+    [["1. a", "b"], ["c", "d"]],
+    [["a", "b"], ["| x |", "y"]],
+    [["## Slide 9: x", "b"], ["c", "d"]],
+  ];
+  for (const rows of tables) {
+    const r = readSlides(sld(tableFrame(rows)));
+    const back = parseSlidesText(r.text);
+    assert.equal(back.slides.length, 1, JSON.stringify(rows) + " is no new slide: " + JSON.stringify(r.text));
+    assert.deepEqual(back.slides[0].blocks.map((b) => b.type), ["table"], JSON.stringify(rows) + " is one table: " + JSON.stringify(r.text));
+    assert.deepEqual(back.slides[0].blocks[0].rows, rows, JSON.stringify(rows));
+    // and the file the writer makes from it reads as the same text
+    assert.equal(readPptx(buildPptx(r.text)).text, r.text, JSON.stringify(rows));
+  }
+  // an ordinary table keeps the tab form
+  assert.equal(readSlides(sld(tableFrame([["Gene", "Fold"], ["radD", "2.4"]]))).text, "## Slide 1:\nGene\tFold\nradD\t2.4");
+});
+
+test("the reader: two tables one under the other stay two tables", T, () => {
+  const r = readSlides(sld(tableFrame([["a", "b"], ["c", "d"]]) + tableFrame([["e", "f"], ["g", "h"]]) + sp("", para("after"), 7)));
+  assert.equal(r.text, "## Slide 1:\na\tb\nc\td\n\ne\tf\ng\th\nafter");
+  assert.equal(r.tables, 2);
+  const back = parseSlidesText(r.text).slides[0].blocks;
+  assert.deepEqual(back.map((b) => b.type), ["table", "table", "paragraph"]);
+  assert.deepEqual(back[0].rows, [["a", "b"], ["c", "d"]]);
+  assert.deepEqual(back[1].rows, [["e", "f"], ["g", "h"]]);
+  // (the writer puts a slide's text above its tables, so the text is compared on its own)
+  const only = readSlides(sld(tableFrame([["a", "b"], ["c", "d"]]) + tableFrame([["e", "f"], ["g", "h"]])));
+  assert.equal(readPptx(buildPptx(only.text)).text, only.text, "stable on the second read");
+  // a table under text, and text between two tables, take no extra blank line
+  assert.equal(readSlides(sld(sp("", para("t"), 7) + tableFrame([["a", "b"], ["c", "d"]]) + sp("", para("m"), 8) + tableFrame([["e", "f"], ["g", "h"]]))).text, "## Slide 1:\nt\na\tb\nc\td\nm\ne\tf\ng\th");
+});
+
+test("the reader: the line and paragraph separators (U+2028, U+2029) are spaces, not line breaks", T, () => {
+  const LS = chr(0x2028);
+  const PS = chr(0x2029);
+  const r = readSlides(sld(sp("type=\"title\"", para("Title" + LS + "line"), 2) + sp("", para("before" + LS + "## Slide 2: injected" + PS + "- sneaked in" + LS + "Notes: no"), 3)));
+  assert.equal(r.text, "## Slide 1: Title line\nbefore ## Slide 2: injected - sneaked in Notes: no");
+  assert.equal(parseSlidesText(r.text).slides.length, 1, "no slide made from the text of one");
+  assert.ok(!new RegExp("[" + LS + PS + "]").test(r.text));
+  // a table cell and a note too
+  const t = readSlides(sld(tableFrame([["a" + LS + "b", "c" + PS + "d"], ["e", "f"]])));
+  assert.equal(t.text, "## Slide 1:\na b\tc d\ne\tf");
+});
+
+test("the reader: a paragraph that is only a bullet sign is kept, and read back as a paragraph", T, () => {
+  const r = readSlides(sld(sp("", [para("-"), para("*"), para(chr(0x2022)), para("- x"), para("-x"), para("plain")], 2)));
+  assert.equal(r.text, "## Slide 1:\n\\-\n\\*\n\\" + chr(0x2022) + "\n\\- x\n-x\nplain");
+  const blocks = parseSlidesText(r.text).slides[0].blocks;
+  assert.deepEqual(blocks.map((b) => [b.type, b.text]), [["paragraph", "-"], ["paragraph", "*"], ["paragraph", chr(0x2022)], ["paragraph", "- x"], ["paragraph", "-x"], ["paragraph", "plain"]]);
+  assert.equal(readPptx(buildPptx(r.text)).text, r.text, "the same text on the second read");
+  // a lone sign typed with a backslash is text
+  assert.deepEqual(parseSlidesText("## Slide 1: T\n\\-\n\\*").slides[0].blocks.map((b) => [b.type, b.text]), [["paragraph", "-"], ["paragraph", "*"]]);
+});
+
+test("the reader: bullets that skip a level are shown one step in, with a note, and read back the same", T, () => {
+  const bullet = (lvl, text) => para(text, "<a:pPr lvl=\"" + lvl + "\"><a:buChar char=\"-\"/></a:pPr>");
+  const r = readSlides(sld(sp("", [bullet(0, "one"), bullet(2, "three"), bullet(4, "five"), bullet(1, "two"), para("plain"), bullet(3, "four")], 2)));
+  assert.equal(r.text, "## Slide 1:\n- one\n  - three\n    - five\n  - two\nplain\n  - four");
+  assert.ok(r.notes.some((m) => /One slide has bullets that skip a level/.test(m)), r.notes.join("|"));
+  // four spaces never show up for one level, so the writer's four-space reading cannot take the outline for another
+  const second = readPptx(buildPptx(r.text));
+  assert.equal(second.text, r.text);
+  assert.deepEqual(parseSlidesText(r.text).slides[0].blocks.map((b) => b.level), [1, 2, 3, 2, 1, 2]);
+  // a plain outline has no note, levels 1 and 2 and 3 in order are shown as they are
+  const ok = readSlides(sld(sp("", [bullet(0, "a"), bullet(1, "b"), bullet(2, "c"), bullet(1, "d"), bullet(0, "e")], 2)));
+  assert.equal(ok.text, "## Slide 1:\n- a\n  - b\n    - c\n  - d\n- e");
+  assert.ok(!ok.notes.some((m) => /skip a level/.test(m)));
+  // two slides with the gap: the note counts them
+  const two = readSlides(sld(sp("", [bullet(0, "a"), bullet(2, "b")], 2)), sld(sp("", [bullet(0, "a"), bullet(3, "b")], 2)));
+  assert.ok(two.notes.some((m) => /2 slides have bullets that skip a level/.test(m)), two.notes.join("|"));
+});
+
+test("the reader: bullets that share a level after a skipped one stay siblings, and read back the same", T, () => {
+  const bullet = (lvl, text) => para(text, "<a:pPr lvl=\"" + lvl + "\"><a:buChar char=\"-\"/></a:pPr>");
+  const cases = [
+    // PowerPoint levels 1, 3, 3: two siblings under a, not a chain
+    [[0, 2, 2], "- a\n  - b\n  - c", [1, 2, 2]],
+    [[0, 2, 2, 0, 2], "- a\n  - b\n  - c\n- d\n  - e", [1, 2, 2, 1, 2]],
+    // a level between two that were seen: one step in from the one it follows
+    [[0, 2, 2, 1, 2], "- a\n  - b\n  - c\n  - d\n    - e", [1, 2, 2, 2, 3]],
+    // the first bullet of a run starts at one step in at most; its siblings follow it
+    [[2, 2, 0, 3, 3], "  - a\n  - b\n- c\n  - d\n  - e", [2, 2, 1, 2, 2]],
+    // a slide that goes down a level at a time is untouched
+    [[0, 1, 2, 2, 1, 0], "- a\n  - b\n    - c\n    - d\n  - e\n- f", [1, 2, 3, 3, 2, 1]],
+  ];
+  for (const [lvls, expected, levels] of cases) {
+    const r = readSlides(sld(sp("", lvls.map((l, i) => bullet(l, String.fromCharCode(97 + i))), 2)));
+    assert.equal(r.text, "## Slide 1:\n" + expected, JSON.stringify(lvls));
+    assert.deepEqual(parseSlidesText(r.text).slides[0].blocks.map((b) => b.level), levels, JSON.stringify(lvls));
+    assert.equal(readPptx(buildPptx(r.text)).text, r.text, "stable on the second read: " + JSON.stringify(lvls));
+    // no line is more than one step (two spaces) in from the line above it
+    let above = 0;
+    for (const line of r.text.split("\n").slice(1)) {
+      const pad = line.length - line.trimStart().length;
+      assert.ok(pad <= above + 2, JSON.stringify(lvls) + ": " + JSON.stringify(line));
+      above = pad;
+    }
+  }
+});
+
+test("the reader: paragraphs with no bullet never raise the note about skipped levels", T, () => {
+  const plain = (lvl, text) => para(text, "<a:pPr lvl=\"" + lvl + "\"/>");
+  const noBullet = (lvl, text) => para(text, "<a:pPr lvl=\"" + lvl + "\"><a:buNone/></a:pPr>");
+  const none = (r) => assert.ok(!r.notes.some((m) => /skip a level/.test(m)), r.notes.join("|"));
+  // text boxes whose paragraphs carry a level (Tab pressed in a text box) are plain lines
+  const a = readSlides(sld(sp("", [plain(0, "x"), plain(2, "y"), plain(3, "z")], 2)));
+  assert.equal(a.text, "## Slide 1:\nx\ny\nz");
+  none(a);
+  none(readSlides(sld(sp("", [plain(2, "only")], 2))));
+  // a body placeholder with its bullets turned off is the same
+  const b = readSlides(sld(sp("type=\"body\"", [noBullet(0, "x"), noBullet(2, "y"), noBullet(3, "z")], 2)));
+  assert.equal(b.text, "## Slide 1:\nx\ny\nz");
+  none(b);
+  // a real skip is still reported, also when plain lines come before it
+  const c = readSlides(sld(sp("", [plain(2, "text"), para("a", "<a:pPr lvl=\"0\"><a:buChar char=\"-\"/></a:pPr>"), para("b", "<a:pPr lvl=\"2\"><a:buChar char=\"-\"/></a:pPr>")], 2)));
+  assert.equal(c.text, "## Slide 1:\ntext\n- a\n  - b");
+  assert.ok(c.notes.some((m) => /One slide has bullets that skip a level/.test(m)), c.notes.join("|"));
+});
+
+// What a damaged slide costs, seen from outside: inflations, however many times the presentation lists
+// it. Two guards each give this alone (zip.js: a part that failed fails again without inflating again;
+// readDeck: a slide that could not be read is not read again), so this test fails only when both are
+// gone. They are pinned one at a time by "a part that failed to inflate fails again..." in zip.test.js
+// and by the test after this one.
+test("the reader: a slide whose data is damaged is inflated once, however many times the presentation lists it", T, () => {
+  const zlib = require("zlib");
+  const inflations = (listings) => {
+    const parts = deck([{ xml: sld("").replace("</p:spTree>", " ".repeat(1 << 20) + "</p:spTree>") }]);
+    parts["ppt/presentation.xml"] = XML + "<p:presentation xmlns:a=\"" + NS_A + "\" xmlns:r=\"" + NS_R + "\" xmlns:p=\"" + NS_P + "\"><p:sldIdLst>" +
+      lines(listings, (i) => "<p:sldId id=\"" + (256 + i) + "\" r:id=\"rId" + (i + 1) + "\"/>").join("") + "</p:sldIdLst></p:presentation>";
+    parts["ppt/_rels/presentation.xml.rels"] = relsXml(lines(listings, (i) => ["rId" + (i + 1), "slide", "slides/slide1.xml"]));
+    const z = zipOf(parts);
+    // damage the slide: its CRC no longer matches, in the local header and in the directory
+    const name = Buffer.from("ppt/slides/slide1.xml");
+    let patched = 0;
+    for (let i = 0; i + 46 + name.length <= z.length; i++) {
+      if (z.readUInt32LE(i) === 0x04034b50 && z.subarray(i + 30, i + 30 + name.length).equals(name)) { z.writeUInt32LE((z.readUInt32LE(i + 14) ^ 0xdeadbeef) >>> 0, i + 14); patched++; }
+      if (z.readUInt32LE(i) === 0x02014b50 && z.subarray(i + 46, i + 46 + name.length).equals(name)) { z.writeUInt32LE((z.readUInt32LE(i + 16) ^ 0xdeadbeef) >>> 0, i + 16); patched++; }
+    }
+    assert.equal(patched, 2);
+    const real = zlib.inflateRawSync;
+    let n = 0;
+    zlib.inflateRawSync = function (...a) { n++; return real.apply(this, a); };
+    let r;
+    try { r = readPptx(z); } finally { zlib.inflateRawSync = real; }
+    assert.equal(r.slides.length, 0);
+    assert.match(r.notes.join(" "), /could not be read/);
+    return n;
+  };
+  assert.equal(inflations(40), inflations(1), "forty listings cost what one does");
+});
+
+// Reads `buf` with a copy of the reader whose ZIP counts how many times a part whose name matches `re`
+// is asked for (zip.get). With `fail`, asking for it throws a ZipError every time, which is what a
+// damaged part looks like with zip.js's own memory of a failure taken out of the way. pptx.js takes
+// readZip from zip.js when it is loaded, so the copy is loaded while readZip is replaced.
+function readCountingAsks(buf, re, fail) {
+  const zipMod = require("../zip");
+  const pptxPath = require.resolve("../pptx");
+  const realReadZip = zipMod.readZip;
+  const original = require.cache[pptxPath];
+  let asks = 0;
+  zipMod.readZip = (...a) => {
+    const zip = realReadZip(...a);
+    const get = zip.get;
+    zip.get = (name) => {
+      if (re.test(name)) { asks++; if (fail) throw new zipMod.ZipError("The part is damaged."); }
+      return get(name);
+    };
+    return zip;
+  };
+  delete require.cache[pptxPath];
+  try { return { result: require("../pptx").readPptx(buf), asks }; } finally { zipMod.readZip = realReadZip; require.cache[pptxPath] = original; }
+}
+
+// (the test above counts inflations, which zip.js saves on its own for a damaged part, so it does
+// not show whether readDeck asks again. This one counts the asking: how many times the reader goes
+// to the ZIP for the slide part, which it does in readSlide, the first step of a read. It fails when
+// readDeck forgets a slide it could not read.)
+test("the reader: a slide that cannot be read is asked for once, however many times the presentation lists it", T, () => {
+  const asks = (listings) => {
+    const parts = deck([{ xml: sld("") }]);
+    parts["ppt/presentation.xml"] = XML + "<p:presentation xmlns:a=\"" + NS_A + "\" xmlns:r=\"" + NS_R + "\" xmlns:p=\"" + NS_P + "\"><p:sldIdLst>" +
+      lines(listings, (i) => "<p:sldId id=\"" + (256 + i) + "\" r:id=\"rId" + (i + 1) + "\"/>").join("") + "</p:sldIdLst></p:presentation>";
+    parts["ppt/_rels/presentation.xml.rels"] = relsXml(lines(listings, (i) => ["rId" + (i + 1), "slide", "slides/slide1.xml"]));
+    const { result: r, asks: n } = readCountingAsks(zipOf(parts), /slides\/slide1\.xml$/, true);
+    assert.equal(r.slides.length, 0);
+    assert.equal(r.slideCount, listings);
+    assert.match(r.notes.join(" "), /could not be read/);
+    return n;
+  };
+  assert.equal(asks(1), 1, "a listing is tried");
+  assert.equal(asks(40), 1, "forty listings cost what one does");
+});
+
+test("the reader: a chart or a diagram that many frames point at is parsed once", T, () => {
+  const frame = (uri, inner, id) => "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"" + id + "\" name=\"f\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm/><a:graphic><a:graphicData uri=\"" + uri + "\">" + inner + "</a:graphicData></a:graphic></p:graphicFrame>";
+  const chart = (id) => frame("http://schemas.openxmlformats.org/drawingml/2006/chart", "<c:chart xmlns:c=\"c\" r:id=\"rId5\"/>", id);
+  const dgm = (id) => frame("http://schemas.openxmlformats.org/drawingml/2006/diagram", "<dgm:relIds xmlns:dgm=\"d\" r:dm=\"rId7\"/>", id);
+  const chartXml = XML + "<c:chartSpace xmlns:c=\"c\" xmlns:a=\"" + NS_A + "\"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Growth</a:t></a:r></a:p></c:rich></c:tx></c:title></c:chart></c:chartSpace>";
+  const modelXml = XML + "<dgm:dataModel xmlns:dgm=\"d\" xmlns:a=\"" + NS_A + "\"><dgm:ptLst><dgm:pt modelId=\"2\"><dgm:t><a:p><a:r><a:t>Node A</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>";
+  const drawnModelXml = XML + "<dgm:dataModel xmlns:dgm=\"d\"><dgm:extLst><a:ext xmlns:a=\"" + NS_A + "\"><dsp:dataModelExt xmlns:dsp=\"x\" relId=\"rId8\"/></a:ext></dgm:extLst></dgm:dataModel>";
+  const drawingXml = XML + "<dsp:drawing xmlns:dsp=\"x\" xmlns:a=\"" + NS_A + "\"><dsp:spTree><dsp:sp><dsp:txBody><a:p><a:r><a:t>Drawn A</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>";
+  const parses = (model, drawing, frames) => {
+    let shapes = "";
+    for (let i = 0; i < frames; i++) shapes += chart(10 + i) + dgm(100 + i);
+    const parts = deck([{ xml: sld(shapes), rels: [["rId5", "chart", "../charts/chart1.xml"], ["rId7", "diagramData", "../diagrams/data1.xml"], ["rId8", "diagramDrawing", "../diagrams/drawing1.xml"]] }]);
+    parts["ppt/charts/chart1.xml"] = chartXml;
+    parts["ppt/diagrams/data1.xml"] = model;
+    if (drawing) parts["ppt/diagrams/drawing1.xml"] = drawing;
+    const real = X.parse;
+    const seen = { chart: 0, model: 0, drawing: 0 };
+    X.parse = function (xml, ...rest) {
+      const head = String(xml).slice(0, 300);
+      if (/chartSpace/.test(head)) seen.chart++;
+      else if (/dataModel/.test(head)) seen.model++;
+      else if (/dsp:drawing/.test(head)) seen.drawing++;
+      return real.call(this, xml, ...rest);
+    };
+    let r;
+    try { r = readParts(parts); } finally { X.parse = real; }
+    return { seen, text: r.text };
+  };
+  const plain = parses(modelXml, null, 40);
+  assert.deepEqual(plain.seen, { chart: 1, model: 1, drawing: 0 });
+  assert.equal(plain.text.split("\n").filter((l) => l === "[Chart: Growth]").length, 40, "each frame is still marked");
+  assert.equal(plain.text.split("\n").filter((l) => l === "- Node A").length, 40, "and each diagram still lists its text");
+  const drawn = parses(drawnModelXml, drawingXml, 40);
+  assert.deepEqual(drawn.seen, { chart: 1, model: 0, drawing: 1 });
+  assert.equal(drawn.text.split("\n").filter((l) => l === "- Drawn A").length, 40);
+  // a drawing with no text sends the reader to the data model, once
+  const empty = parses(drawnModelXml.replace("</dgm:dataModel>", "<dgm:ptLst><dgm:pt modelId=\"2\"><dgm:t><a:p xmlns:a=\"" + NS_A + "\"><a:r><a:t>Model A</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>"), drawingXml.replace("<dsp:sp><dsp:txBody><a:p><a:r><a:t>Drawn A</a:t></a:r></a:p></dsp:txBody></dsp:sp>", ""), 40);
+  assert.deepEqual(empty.seen, { chart: 1, model: 1, drawing: 1 });
+  assert.equal(empty.text.split("\n").filter((l) => l === "- Model A").length, 40);
+});
+
+test("the reader: one notes part for several slides gives its notes to each of them", T, () => {
+  const notesXml = XML + "<p:notes xmlns:a=\"" + NS_A + "\" xmlns:p=\"" + NS_P + "\"><p:cSld><p:spTree>" + sp("type=\"body\" idx=\"1\"", para("shared note"), 3) + "</p:spTree></p:cSld></p:notes>";
+  const parts = deck([
+    { xml: sld(sp("", para("one"), 2)), rels: [["rId1", "notesSlide", "../notesSlides/notesSlide1.xml"]] },
+    { xml: sld(sp("", para("two"), 2)), rels: [["rId1", "notesSlide", "../notesSlides/notesSlide1.xml"]] },
+  ]);
+  parts["ppt/notesSlides/notesSlide1.xml"] = notesXml;
+  assert.equal(readParts(parts).text, "## Slide 1:\none\nNotes: shared note\n\n## Slide 2:\ntwo\nNotes: shared note");
+  // a notes part that is not there leaves the slides, without notes
+  const missing = deck([{ xml: sld(sp("", para("one"), 2)), rels: [["rId1", "notesSlide", "../notesSlides/none.xml"]] }]);
+  assert.equal(readParts(missing).text, "## Slide 1:\none");
+});
+
+// The text above would be the same if each slide read the notes part for itself: this counts the reads.
+test("the reader: one notes part for several slides is asked for once, and so is one that cannot be read", T, () => {
+  const notesXml = XML + "<p:notes xmlns:a=\"" + NS_A + "\" xmlns:p=\"" + NS_P + "\"><p:cSld><p:spTree>" + sp("type=\"body\" idx=\"1\"", para("shared note"), 3) + "</p:spTree></p:cSld></p:notes>";
+  const forty = (fail) => {
+    const parts = deck(lines(40, (i) => ({ xml: sld(sp("", para("slide " + (i + 1)), 2)), rels: [["rId1", "notesSlide", "../notesSlides/notesSlide1.xml"]] })));
+    parts["ppt/notesSlides/notesSlide1.xml"] = notesXml;
+    return readCountingAsks(zipOf(parts), /notesSlides\/notesSlide1\.xml$/, fail);
+  };
+  const ok = forty(false);
+  assert.equal(ok.result.slides.length, 40);
+  assert.equal(ok.result.text.split("\n").filter((l) => l === "Notes: shared note").length, 40, "each slide still has the notes");
+  assert.equal(ok.asks, 1, "forty slides, one read of the notes part");
+  // a notes part that cannot be read costs one try as well, and the slides are read without notes
+  const bad = forty(true);
+  assert.equal(bad.result.slides.length, 40);
+  assert.ok(!/Notes:/.test(bad.result.text));
+  assert.equal(bad.asks, 1, "forty slides, one try at the notes part");
+});
+
+test("numbered items: the hanging indent follows the widest number printed, not how many items there are", T, () => {
+  const hang = (text) => {
+    const xml = readZip(buildPptx("## Slide 1: T\n" + text), ".pptx").text("ppt/slides/slide1.xml");
+    const m = [...xml.matchAll(/<a:pPr marL="(\d+)" indent="(-\d+)"/g)].map((x) => Number(x[1]));
+    assert.ok(m.length > 0 && m.every((v) => v === m[0]), "one hang for the list: " + m.join(","));
+    return m[0];
+  };
+  const small = hang("1. a\n2. b\n3. c");
+  assert.ok(hang("98. a\n99. b\n100. c") > small, "three digits are wider than one");
+  assert.ok(hang("99. a\n100. b") > small, "two items, three digits");
+  assert.ok(hang("10. a\n11. b") > small, "two items, two digits");
+  assert.ok(hang("9. a\n10. b") > small, "a list that reaches 10 has two digits for all its items");
+  assert.equal(hang("1. a\n2. b"), small, "a short list from 1 is as before");
+  assert.equal(hang("98. a\n99. b\n100. c"), hang("100. a\n101. b\n102. c"), "three digits are three digits");
+  assert.ok(hang("98. a\n99. b\n100. c") > hang("98. a\n99. b"), "100 is wider than 99");
+  // a long list from 1 grows with the digits it reaches
+  const long = lines(12, (i) => (i + 1) + ". x").join("\n");
+  assert.ok(hang(long) > small);
+  assert.equal(hang(long), hang(lines(12, (i) => (i + 10) + ". x").join("\n")), "10 to 21 and 1 to 12 both reach two digits");
 });
 
 test("the reader: groups, nested groups, AlternateContent (the first choice only), hidden slides, notes", T, () => {
@@ -904,4 +1213,30 @@ test("hostile: reading a big deck of the writer's own size stays fast", T, () =>
   assert.equal(r.slideCount, 500);
   assert.equal(r.text, deckText);
   assert.ok(Date.now() - t0 < 5000, "reading 500 slides took " + (Date.now() - t0) + " ms");
+});
+
+// ---------- F073: a long run of spaces in a line is not read in quadratic time ----------
+
+test("a body line with 150,000 spaces in its middle is parsed in linear time, and its end is still trimmed (F073)", T, () => {
+  const run = " ".repeat(150000);
+  const t0 = Date.now();
+  const r = parseSlidesText("## S\na" + run + "b" + run + "\n- c" + run + "d  " + chr(0xa0) + " ");
+  const ms = Date.now() - t0;
+  assert.ok(ms < 2000, "took " + ms + " ms");
+  const [para, bullet] = r.slides[0].blocks;
+  assert.deepEqual([para.type, para.text], ["paragraph", "a" + run + "b"]);
+  assert.deepEqual([bullet.type, bullet.text], ["bullet", "c" + run + "d"]);
+});
+
+test("a table row with 150,000 spaces in a cell is parsed in linear time; trailing spaces go, a trailing tab (an empty cell) stays (F073)", T, () => {
+  const run = " ".repeat(150000);
+  const t0 = Date.now();
+  const r = parseSlidesText("## S\na" + run + "b\tc\nd\te  \n");
+  const ms = Date.now() - t0;
+  assert.ok(ms < 2000, "took " + ms + " ms");
+  assert.deepEqual(r.slides[0].blocks[0].rows, [["a" + run + "b", "c"], ["d", "e"]]);
+  // what the trimming of a line has always done: spaces at the end of a row are not cells
+  const small = parseSlidesText("## S\npara" + chr(0xa0) + " \na\tb  \nc\t");
+  assert.equal(small.slides[0].blocks[0].text, "para");
+  assert.deepEqual(small.slides[0].blocks[1].rows, [["a", "b"], ["c", ""]]);
 });

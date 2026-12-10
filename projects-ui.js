@@ -184,6 +184,7 @@
 
   window.closeProjectDialog = closeDialog; // Esc closes it first (closeOverlay in renderer.js)
   window.Projects = { systemFor, inView, newChatFields, projectOf, refresh, paintChatSelect, list: all, view };
-  paintPicker();
-  paintChatSelect();
+  // renderer.js drew the list before this script was loaded, without the filter: draw it again,
+  // so that it agrees with the picker (which shows the project last viewed).
+  refresh();
 })();

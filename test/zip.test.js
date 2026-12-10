@@ -158,6 +158,106 @@ test("a part that inflates to more than it states is refused (a zip bomb states 
   assert.throws(() => readZip(buf, ".xlsx").get("b.xml"), /damaged/);
 });
 
+// Runs fn with zlib.inflateRawSync counted; the count is what the reader paid in inflations.
+function countingInflates(fn) {
+  const real = zlib.inflateRawSync;
+  let calls = 0;
+  zlib.inflateRawSync = (...args) => { calls++; return real.apply(zlib, args); };
+  try { fn(); } finally { zlib.inflateRawSync = real; }
+  return calls;
+}
+
+// A ZIP whose central directory lists `names` as separate entries, all of them pointing at the
+// one local entry that holds `comp` (deflate data) and each stating `size` bytes and `crc`.
+function sharedDataZip(names, comp, size, crc) {
+  const first = b(names[0]);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(comp.length, 18);
+  local.writeUInt32LE(size, 22);
+  local.writeUInt16LE(first.length, 26);
+  const cds = [];
+  for (const n of names) {
+    const name = b(n);
+    const cent = Buffer.alloc(46);
+    cent.writeUInt32LE(0x02014b50, 0);
+    cent.writeUInt16LE(20, 4);
+    cent.writeUInt16LE(20, 6);
+    cent.writeUInt16LE(8, 10);
+    cent.writeUInt32LE(crc, 16);
+    cent.writeUInt32LE(comp.length, 20);
+    cent.writeUInt32LE(size, 24);
+    cent.writeUInt16LE(name.length, 28);
+    cent.writeUInt32LE(0, 42);
+    cds.push(cent, name);
+  }
+  const central = Buffer.concat(cds);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(names.length, 8);
+  end.writeUInt16LE(names.length, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(30 + first.length + comp.length, 16);
+  return Buffer.concat([local, first, comp, central, end]);
+}
+
+test("a part that failed to inflate fails again without inflating again (F092)", T, () => {
+  const buf = sharedDataZip(["bad.xml"], Buffer.from([0x07, 0, 0, 0]), 5000, 123); // block type 3: not deflate
+  const zip = readZip(buf, ".pptx");
+  const errors = [];
+  const calls = countingInflates(() => {
+    for (let i = 0; i < 5; i++) {
+      try { zip.get("bad.xml"); assert.fail("must not read"); } catch (e) { errors.push(e); }
+    }
+  });
+  assert.equal(calls, 1, "five asks, one inflation");
+  assert.ok(errors[0] instanceof ZipError && /\.pptx file is damaged/.test(errors[0].message));
+  for (const e of errors) assert.equal(e, errors[0], "the same ZipError each time");
+  // text() goes through get(), so it is no way round it
+  assert.throws(() => zip.text("BAD.xml"), (e) => e === errors[0]);
+});
+
+test("a stored part whose CRC is wrong is remembered as damaged too", T, () => {
+  const buf = writeZip([{ name: "s.txt", data: crandom(200) }, { name: "ok.txt", data: "fine" }]);
+  buf[buf.indexOf(b("s.txt")) + 5 + 10] ^= 1;
+  const zip = readZip(buf, ".docx");
+  let first;
+  assert.throws(() => zip.get("s.txt"), (e) => { first = e; return /damaged/.test(e.message); });
+  assert.throws(() => zip.get("s.txt"), (e) => e === first);
+  assert.equal(zip.text("ok.txt"), "fine", "the other parts are still there");
+});
+
+test("many entries over the same damaged data are paid for out of the shared inflate budget (F092)", T, () => {
+  // 12 central-directory entries, each stating 100 MB, all at the same data that is not deflate:
+  // the budget is 400 MB, so four are inflated and tried, the rest are refused unread
+  const names = [];
+  for (let i = 0; i < 12; i++) names.push("m/" + i + ".xml");
+  const zip = readZip(sharedDataZip(names, Buffer.from([0x07, 0, 0, 0]), 100 << 20, 1), ".xlsx");
+  const outcome = [];
+  const calls = countingInflates(() => {
+    for (const n of names) {
+      try { zip.get(n); outcome.push("read"); } catch (e) { outcome.push(/too large/.test(e.message) ? "large" : /damaged/.test(e.message) ? "damaged" : e.message); }
+    }
+  });
+  assert.equal(calls, 4, "400 MB / 100 MB inflations, not one per entry");
+  assert.deepEqual(outcome, ["damaged", "damaged", "damaged", "damaged", "large", "large", "large", "large", "large", "large", "large", "large"]);
+});
+
+test("a failed part counts once, however often it is asked for", T, () => {
+  // three entries of 150 MB stated size at damaged data; the budget is 400 MB
+  const zip = readZip(sharedDataZip(["a.xml", "b.xml", "c.xml"], Buffer.from([0x07, 0, 0, 0]), 150 << 20, 1), ".xlsx");
+  for (let i = 0; i < 10; i++) assert.throws(() => zip.get("a.xml"), /damaged/);
+  // a was charged once (150 MB), not ten times, so b still fits (300 MB) and is tried
+  assert.throws(() => zip.get("b.xml"), /damaged/);
+  // c would make 450 MB: refused unread, and that answer is not remembered as "damaged"
+  assert.throws(() => zip.get("c.xml"), /too large/);
+  assert.throws(() => zip.get("a.xml"), /damaged/);
+  assert.throws(() => zip.get("c.xml"), /too large/);
+});
+
 test("parts larger than the limit are refused before they are inflated", T, () => {
   const buf = writeZip([{ name: "b.xml", data: "0".repeat(1000) }]);
   const c = buf.indexOf(b("PK\x01\x02"));

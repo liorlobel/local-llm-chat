@@ -81,12 +81,14 @@ function asPptxError(e, what) {
 // ============================================================================================
 
 const MARKER = /^\[(?:Picture|Chart|Diagram|Embedded object|Video|Audio)(?::[^\]]*)?\]$/;
-// A plain line that the writer would take for something else.
-const SPECIAL_START = /^\\*(?:#|---|notes:|[-*•][ \t]|\d{1,4}[.)][ \t]|\|)/i;
+// A plain line that the writer would take for something else (a bullet sign alone on a line too).
+const SPECIAL_START = /^\\*(?:#|---|notes:|[-*•](?:[ \t]|$)|\d{1,4}[.)][ \t]|\|)/i;
 
 // Whitespace in one line of text: newlines, tabs and the like become spaces; characters XML
-// cannot hold go.
-const flat = (s) => X.clean(s).replace(/[\t\r\n\v\f]+/g, " ");
+// cannot hold go. The line and paragraph separators (U+2028, U+2029) are among them, because
+// the writer takes them for line breaks (LINE_BREAKS below).
+const SPACE_RUN = new RegExp("[\\t\\r\\n\\v\\f" + String.fromCharCode(0x2028, 0x2029) + "]+", "g");
+const flat = (s) => X.clean(s).replace(SPACE_RUN, " ");
 
 // Whether text starts (by its first strongly directional letter) in a right-to-left script.
 function isRtl(text) {
@@ -376,8 +378,17 @@ const alt = (nvCNv) => {
   return s.length > 300 ? s.slice(0, 300) + "..." : s;
 };
 
+// Whether a tab-separated row would be taken for something else by the writer, which looks at
+// a line for a header, a rule, "Notes:", a bullet or a "| ... |" row before it looks for tabs.
+function rowReadsAsMarkup(cells) {
+  const line = cells.join("\t");
+  const t = line.trim();
+  return !t || HEADER.test(t) || RULE.test(t) || NOTES.test(t) || PIPE_ROW.test(t) || BULLET.test(line);
+}
+
 // Lines for a table: tab-separated rows, or "| a | b |" rows where tabs could not show it
-// (one row, one column, a first cell that looks like a bullet, an empty row).
+// (one row, one column, a row that would read as a header, a bullet, "Notes:" and the like, an
+// empty row).
 function tableLines(rows) {
   let cols = 1;
   for (const r of rows) cols = Math.max(cols, r.length);
@@ -386,7 +397,7 @@ function tableLines(rows) {
     while (c.length < cols) c.push("");
     return c;
   });
-  const tabs = full.length >= 2 && cols >= 2 && !full.some((r) => /^[-*•][ \t]/.test(r[0]) || r.every((c) => c === ""));
+  const tabs = full.length >= 2 && cols >= 2 && !full.some(rowReadsAsMarkup);
   if (tabs) return full.map((r) => r.join("\t"));
   return full.map((r) => "| " + r.map((c) => c.replace(/\\/g, "\\\\").replace(/\|/g, "\\|")).join(" | ") + " |");
 }
@@ -417,8 +428,17 @@ function frameTable(tbl, st) {
   return rows;
 }
 
-// The title of a chart part, or "".
+// The title of a chart part, or "". A part is read once, however many frames point at it.
 function chartTitle(ctx, part) {
+  let title = ctx.charts.get(part);
+  if (title === undefined) {
+    title = readChartTitle(ctx, part);
+    ctx.charts.set(part, title);
+  }
+  return title;
+}
+
+function readChartTitle(ctx, part) {
   let buf;
   try { buf = ctx.zip.get(part); } catch (e) {
     if (e instanceof ZipError) return "";
@@ -467,20 +487,33 @@ function diagramNodes(ctx, rels, ids) {
     }
     return out;
   };
+  // A part is read and parsed once, however many frames point at it: what is kept per part is
+  // the id of its drawing and its nodes (ctx.models), and the nodes of a drawing (ctx.drawings).
   const dm = ids && rels.get(X.relAttr(ids, "dm") || "");
-  const dmXml = dm && !dm.external ? text(dm.target) : null;
-  if (dmXml) {
-    const m = /\brelId\s*=\s*"([^"]+)"/.exec(dmXml);
-    const dr = m && rels.get(m[1]);
-    const drXml = dr && !dr.external ? text(dr.target) : null;
-    if (drXml) {
-      const out = nodesOf(drXml, "sp");
-      if (out.length) return out;
+  if (!dm || dm.external) return [];
+  let model = ctx.models.get(dm.target);
+  if (model === undefined) {
+    const dmXml = text(dm.target);
+    const m = dmXml && /\brelId\s*=\s*"([^"]+)"/.exec(dmXml);
+    model = dmXml ? { relId: m ? m[1] : null, nodes: null } : null;
+    ctx.models.set(dm.target, model);
+  }
+  if (!model) return [];
+  const dr = model.relId && rels.get(model.relId);
+  if (dr && !dr.external) {
+    let drawn = ctx.drawings.get(dr.target);
+    if (drawn === undefined) {
+      const drXml = text(dr.target);
+      drawn = drXml ? nodesOf(drXml, "sp") : [];
+      ctx.drawings.set(dr.target, drawn);
     }
+    if (drawn.length) return drawn;
+  }
+  if (model.nodes === null) {
     // the data model: its points that are nodes (not the connections or the parts of layout)
     const out = [];
     try {
-      const root = X.parse(dmXml, { maxNodes: 400000 });
+      const root = X.parse(text(dm.target) || "", { maxNodes: 400000 });
       for (const pt of X.walk(root)) {
         if (pt.local !== "pt" || (pt.attrs.type && pt.attrs.type !== "node")) continue;
         const t = X.child(pt, "t");
@@ -491,9 +524,9 @@ function diagramNodes(ctx, rels, ids) {
     } catch (err) {
       if (!(err instanceof X.XmlError)) throw err;
     }
-    return out;
+    model.nodes = out;
   }
-  return [];
+  return model.nodes;
 }
 
 // Reads one slide part: { title, hidden, layout, lines, notes, cut, ... }.
@@ -511,8 +544,8 @@ function readSlide(ctx, part, n) {
   }
   const info = layoutPart ? layoutInfo(ctx, layoutPart) : null;
   const st = {
-    title: null, lines: [], chars: 0, more: false, cells: 0,
-    pictures: 0, charts: 0, tables: 0, diagrams: 0, objects: 0, media: 0, deep: false,
+    title: null, lines: [], chars: 0, more: false, cells: 0, tableEnd: -1,
+    pictures: 0, charts: 0, tables: 0, diagrams: 0, objects: 0, media: 0, deep: false, skipped: false,
   };
   const push = (line) => {
     if (st.chars + line.length + 1 > LIMITS.readSlideChars) {
@@ -541,6 +574,7 @@ function readSlide(ctx, part, n) {
     }
     const bulletsByDefault = !!ph && (ph.type === "body" || ph.type === "obj");
     const counters = []; // per level: the list under way, { first number, how many so far }
+    const run = []; // the bullets of the run under way, { level, depth }: depth is how far in each is shown
     for (const p of paras) {
       const text = paraText(p);
       if (!text) continue;
@@ -549,7 +583,25 @@ function readSlide(ctx, part, n) {
       let kind = bulletKind(pPr);
       if (kind === null) kind = bulletsByDefault && !layoutNoBullet(info, ph, lvl) ? "bullet" : "none";
       if (lvl > LIMITS.levels - 1) st.deep = true;
-      const pad = "  ".repeat(Math.min(lvl, LIMITS.levels - 1));
+      // A bullet is shown at most one step (two spaces) in from the bullet it follows under: a
+      // bigger gap (levels 1 and 3, nothing at 2) would print as four spaces, which the writer
+      // reads as a four-space style (levels 1 and 2) and writes back one level up. Bullets of one
+      // level stay at one depth, so siblings after a gap (levels 1, 3, 3) are not read as a chain.
+      // A line with no bullet shows no indent and ends the run.
+      const level = Math.min(lvl, LIMITS.levels - 1);
+      let depth = 0;
+      if (kind === "none") run.length = 0;
+      else {
+        while (run.length && run[run.length - 1].level > level) run.pop();
+        const top = run[run.length - 1];
+        if (top && top.level === level) depth = top.depth;
+        else {
+          depth = top ? top.depth + 1 : Math.min(level, 1);
+          run.push({ level, depth });
+        }
+        if (depth < level) st.skipped = true;
+      }
+      const pad = "  ".repeat(depth);
       if (kind === "num") {
         counters.length = lvl + 1;
         // a different first number starts a new list, as PowerPoint numbers them
@@ -594,7 +646,10 @@ function readSlide(ctx, part, n) {
       const rows = frameTable(tbl, st);
       if (rows.length) {
         st.tables++;
+        // a blank line ends the table: without it two tables one under the other are written back as one
+        if (st.tableEnd === st.lines.length) push("");
         for (const line of tableLines(rows)) push(line);
+        st.tableEnd = st.lines.length;
       }
       return;
     }
@@ -631,12 +686,19 @@ function readSlide(ctx, part, n) {
   const hidden = !!scan.root && /^(0|false)$/i.test(scan.root.show || "");
   const out = { title: st.title, hidden, layout: info ? info.name : "", lines: st.lines, notes: [], st, cut: scan.cut, moreText: st.more, notesCut: false };
   if (notesPart && ctx.zip.has(notesPart)) {
-    try {
-      const nt = readNotes(ctx, notesPart);
+    // a notes part that many slides point at is read once, and so is the failure to read it
+    let nt = ctx.notes.get(notesPart);
+    if (nt === undefined) {
+      try { nt = readNotes(ctx, notesPart); } catch (e) {
+        if (!(e instanceof ZipError) && !(e instanceof X.XmlError)) throw e;
+        nt = e;
+      }
+      ctx.notes.set(notesPart, nt);
+    }
+    if (nt instanceof X.XmlError) throw nt; // the slide is then left out, as it always was
+    if (!(nt instanceof ZipError)) {
       out.notes = nt.paras;
       out.notesCut = nt.cut;
-    } catch (e) {
-      if (!(e instanceof ZipError)) throw e;
     }
   }
   return out;
@@ -690,7 +752,7 @@ function readDeck(buf) {
   const rels = readRels(zip, main);
   const list = X.child(root, "sldIdLst");
   const ids = list ? X.kids(list, "sldId") : [];
-  const ctx = { zip, layouts: new Map() };
+  const ctx = { zip, layouts: new Map(), charts: new Map(), models: new Map(), drawings: new Map(), notes: new Map() };
   const notes = [];
   const total = ids.length;
 
@@ -705,6 +767,7 @@ function readDeck(buf) {
   let objects = 0;
   let media = 0;
   let deep = 0;
+  let skipped = 0;
   const cache = new Map();
   const unread = [];
   const trim = [];
@@ -715,7 +778,7 @@ function readDeck(buf) {
     const rel = rels.get(X.relAttr(ids[i], "id") || "");
     if (!rel || rel.external || !zip.has(rel.target)) { unread.push(n); continue; }
     let s = cache.get(rel.target);
-    if (!s) {
+    if (s === undefined) { // false is a slide that could not be read: not read again for each time it is listed
       try { s = readSlide(ctx, rel.target, n); } catch (e) {
         if (e instanceof ZipError || e instanceof X.XmlError) s = null;
         else throw e;
@@ -744,6 +807,7 @@ function readDeck(buf) {
     objects += s.st.objects;
     media += s.st.media;
     if (s.st.deep) deep++;
+    if (s.st.skipped) skipped++;
     if (s.cut === "shapes") trim.push("Slide " + n + " has more than " + fmt(LIMITS.readShapes) + " shapes; only the first " + fmt(LIMITS.readShapes) + " are shown.");
     else if (s.cut === "cells") trim.push("A table on slide " + n + " has more than " + fmt(LIMITS.readCells) + " cells; it is cut there and the rest of the slide is not shown.");
     else if (s.cut) trim.push("Slide " + n + " is larger than this tool reads; the rest of it is not shown.");
@@ -759,6 +823,7 @@ function readDeck(buf) {
   if (objects) notes.push("Embedded objects are not shown (" + objects + " found); each is marked [Embedded object].");
   if (media) notes.push("Videos and audio are not shown (" + media + " found); each is marked.");
   if (deep) notes.push(deep === 1 ? "One slide has bullets nested deeper than 5 levels; they are shown at level 5." : deep + " slides have bullets nested deeper than 5 levels; they are shown at level 5.");
+  if (skipped) notes.push(skipped === 1 ? "One slide has bullets that skip a level (level 1, then level 3); they are shown only one step in from the bullet above." : skipped + " slides have bullets that skip a level (level 1, then level 3); they are shown only one step in from the bullet above.");
   if (unread.length) {
     const show = unread.slice(0, 10).join(", ") + (unread.length > 10 ? " and " + (unread.length - 10) + " more" : "");
     notes.push((unread.length === 1 ? "Slide " : "Slides ") + show + (unread.length === 1 ? " could not be read (its part is missing or damaged) and is left out." : " could not be read (their parts are missing or damaged) and are left out."));
@@ -820,6 +885,14 @@ const splitPipes = (s) => {
   cells.push(cur);
   return cells.slice(1, -1).map((x) => x.trim()); // between the outer pipes
 };
+
+// A line without the spaces (and carriage returns) at its end. A tab there is an empty cell, so
+// it stays. A loop, not /[ \r]+$/: that takes time quadratic in a long run of spaces in the line.
+function withoutSpacesAtEnd(line) {
+  let e = line.length;
+  while (e > 0 && (line.charCodeAt(e - 1) === 32 || line.charCodeAt(e - 1) === 13)) e--;
+  return e === line.length ? line : line.slice(0, e);
+}
 
 // The deck in `text` as { slides: [{ title, hidden, blocks, notes }], notes } (see the top of
 // this file). `notes` lists what was changed on the way (such as bullet levels that were too deep).
@@ -885,7 +958,7 @@ function parseSlidesText(text) {
 
   // one line of body text that is not a table row
   function body(line) {
-    const s = flat(line).replace(/\s+$/, "");
+    const s = flat(line).trimEnd(); // not /\s+$/, which takes time quadratic in a long run of spaces in the line
     if (!s.trim()) return;
     let m = BULLET.exec(s);
     if (m) {
@@ -899,7 +972,7 @@ function parseSlidesText(text) {
       return;
     }
     const t = s.trim();
-    raw.push({ type: "paragraph", indent: 0, text: /^\\+(?:#|---|notes:|[-*•][ \t]|\d{1,4}[.)][ \t]|\|)/i.test(t) ? t.slice(1) : t });
+    raw.push({ type: "paragraph", indent: 0, text: /^\\+(?:#|---|notes:|[-*•](?:[ \t]|$)|\d{1,4}[.)][ \t]|\|)/i.test(t) ? t.slice(1) : t });
   }
 
   for (let i = 0; i < lines.length; i++) {
@@ -943,7 +1016,7 @@ function parseSlidesText(text) {
     if (kind) {
       if (table && table.kind !== kind) flushTable();
       if (!table) table = { kind, lines: [] };
-      table.lines.push(kind === "tab" ? line.replace(/[ \r]+$/, "") : line);
+      table.lines.push(kind === "tab" ? withoutSpacesAtEnd(line) : line);
       continue;
     }
     flushTable();
@@ -1176,8 +1249,18 @@ function bodyAt(blocks, S, widthPt) {
   const sizes = LEVEL_SIZES[S];
   let height = 0;
   let lines = 0;
+  // the most digits a number has at each level: a label is as wide as the biggest number printed
+  // (a list that starts at 98 has three digits from its third item on, whatever its length)
   const digitsAt = {};
-  for (const b of blocks) if (b.type === "number") digitsAt[b.level] = (digitsAt[b.level] || 0) + 1;
+  const running = []; // per level: the numbered list under way, { first number, items so far }
+  for (const b of blocks) {
+    const at = b.type === "paragraph" ? 1 : b.level;
+    if (b.type !== "number") { running.length = Math.min(running.length, at - 1); continue; }
+    running.length = at;
+    if (running[at - 1] === undefined) running[at - 1] = { first: b.start > 1 ? b.start : 1, items: 0 };
+    const label = running[at - 1].first + running[at - 1].items++;
+    digitsAt[at] = Math.max(digitsAt[at] || 1, String(label).length);
+  }
   const paras = [];
   const lists = []; // the numbered list under way at each level: its first number
   for (const b of blocks) {
@@ -1188,7 +1271,7 @@ function bodyAt(blocks, S, widthPt) {
     let startAt = 0;
     if (b.type === "bullet") { marL = bulletMarL(level); indent = -18; }
     if (b.type === "number") {
-      const hang = Math.ceil(size * (0.507 * String(digitsAt[level]).length + 0.252 + 0.35));
+      const hang = Math.ceil(size * (0.507 * digitsAt[level] + 0.252 + 0.35));
       marL = (level - 1) * 36 + hang;
       indent = -hang;
       // a list goes on across deeper lines; every item of it carries the first number (PowerPoint

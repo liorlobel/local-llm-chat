@@ -40,9 +40,11 @@ function defs(fn, str) {
       "Create an Excel workbook (.xlsx) from text, or replace one, in a folder the user lets you write to. Missing folders on " +
         "the way are created. Write each sheet as a line \"## Sheet name\" followed by one line per row, with the cells separated by " +
         "commas (CSV) or by tabs; a single sheet needs no \"## \" line. Numbers, TRUE/FALSE and dates such as 2026-01-15 become " +
-        "real numbers, booleans and dates; a cell starting with = is a formula (it is calculated when the file is opened in Excel); " +
-        "start a cell with ' to keep it as plain text. The first row of each sheet is the header (bold). Formatting, charts and " +
-        "pictures cannot be written; to read a workbook, use read_xlsx.",
+        "real numbers, booleans and dates; a cell starting with = is a formula, calculated when the file is opened in Excel: write it " +
+        "without quotes even when it holds commas, =SUM(A1,B1), because a quoted \"=...\" is plain text. A function cannot be passed " +
+        "by name: write =MAP(A1:A3,LAMBDA(x,ABS(x))), not =MAP(A1:A3,ABS). Start a cell with ' to keep it as plain text. " +
+        "The first row of each sheet is the header (bold). Formatting, charts and pictures cannot be written; to read a workbook, " +
+        "use read_xlsx.",
       {
         path: str("The .xlsx file to write: a full path, or a path relative to the chosen folders (the first folder where it " +
           "already exists, otherwise the first writable folder)."),
@@ -79,7 +81,11 @@ function contentOf(args, spec, w, ft) {
     if (json.length > w.WRITE_LIMITS.contentChars) {
       throw new ft.ToolError("content is too long (" + ft.fmtNum(json.length) + " characters; the limit is " + ft.fmtNum(w.WRITE_LIMITS.contentChars) + ").");
     }
-    if (Array.isArray(v)) return { sheets: [{ name: "Sheet1", rows: v }] };
+    // A list of sheets ({ name, rows }) is the sheets; any other list is the rows of one sheet.
+    if (Array.isArray(v)) {
+      const sheets = v.length > 0 && v.every((s) => s !== null && typeof s === "object" && !Array.isArray(s) && Array.isArray(s.rows));
+      return { sheets: sheets ? v : [{ name: "Sheet1", rows: v }] };
+    }
     return v;
   }
   return w.textValue(v, "content", w.WRITE_LIMITS.contentChars, false);
@@ -95,7 +101,10 @@ function describe(name, m, buf, ft) {
     return { detail: ft.plural(r.sheets.length, "sheet") + ": " + shown, notes: r.notes || [] };
   }
   const r = m.readPptx(buf);
-  return { detail: ft.plural(r.slideCount, "slide") + (r.tables ? ", " + ft.plural(r.tables, "table") : ""), notes: [] };
+  // What the writer changed on the way (bullets nested deeper than 5 levels are moved up to 5)
+  // travels with the buffer: the user hears it in the card, the model in the reply.
+  const changed = Array.isArray(buf.notes) ? buf.notes : [];
+  return { detail: ft.plural(r.slideCount, "slide") + (r.tables ? ", " + ft.plural(r.tables, "table") : ""), notes: changed, warnings: changed };
 }
 
 async function run(name, args, ctx, opts, w) {
@@ -143,7 +152,8 @@ async function run(name, args, ctx, opts, w) {
     previewCut: text.length > w.WRITE_LIMITS.previewChars ? text.length - ft.cutAt(text, w.WRITE_LIMITS.previewChars).length : 0,
   };
   if (t.folder.missing.length) card.newFolders = true;
-  if (t.st) card.warnings = ["This " + spec.noun + " is replaced by a new one made from the text below. " + spec.lost];
+  const warnings = (t.st ? ["This " + spec.noun + " is replaced by a new one made from the text below. " + spec.lost] : []).concat(what.warnings || []);
+  if (warnings.length) card.warnings = warnings;
   if (opts.mode === "check") return Object.assign(ft.ok("", action + " " + t.name), { card, expect: w.expectOf(t.st, t.target) });
 
   const { target, saved } = await w.saveBytes(t, buf, ctx, opts);
