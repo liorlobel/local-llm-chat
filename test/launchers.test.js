@@ -6,8 +6,8 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const net = require("net");
-const { spawnSync } = require("child_process");
-const { createLaunchers, parseConfig, splitArgs, slug, commandFor, findPwsh, listenerFrom, defaultSys, loadedLauncher } = require("../launchers");
+const { spawn, spawnSync } = require("child_process");
+const { createLaunchers, parseConfig, splitArgs, slug, commandFor, launchCommand, findPwsh, listenerFrom, defaultSys, loadedLauncher } = require("../launchers");
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-launch-"));
 const until = async (fn, ms = 4000) => {
@@ -99,6 +99,28 @@ test("commandFor: PowerShell for .ps1, cmd for .cmd, the file itself otherwise",
   const b = commandFor("C:\\x\\s.cmd", ["1"]);
   assert.deepStrictEqual(b.args, ["/d", "/c", "call", "C:\\x\\s.cmd", "1"]);
   assert.deepStrictEqual(commandFor("C:\\x\\s.exe", ["1"]), { file: "C:\\x\\s.exe", args: ["1"] });
+});
+
+test("launchCommand: a PowerShell launcher goes through cmd start, quoted by hand; others are started directly", () => {
+  const a = launchCommand("C:\\x y\\s.ps1", ["-A", "b c", "a&b", "", "D:\\dir with space\\"]);
+  assert.strictEqual(a.detached, false, "a detached PowerShell ends at once without running the script");
+  assert.strictEqual(a.verbatim, true, "cmd does not read quotes the way Node writes them");
+  assert.match(a.file, /cmd\.exe$/i);
+  assert.deepStrictEqual(a.args.slice(0, 4), ["/d", "/v:off", "/s", "/c"]);
+  assert.strictEqual(a.args.length, 5);
+  const line = a.args[4];
+  assert.ok(line.startsWith('"start "" /b /wait "') && line.endsWith('"'), line);
+  assert.ok(line.includes('"-NoProfile" "-NonInteractive" "-ExecutionPolicy" "Bypass" "-File" "C:\\x y\\s.ps1" "-A" "b c" "a&b" "" '), line);
+  assert.ok(line.endsWith('"D:\\dir with space\\\\""'), "a backslash before the closing quote is doubled: " + line);
+  const b = launchCommand("C:\\x\\s.exe", ["1"]);
+  assert.deepStrictEqual([b.file, b.args, b.detached, b.verbatim], ["C:\\x\\s.exe", ["1"], true, false]);
+  const c = launchCommand("C:\\x\\s.cmd", ["1"]);
+  assert.deepStrictEqual([c.args, c.detached, c.verbatim], [["/d", "/c", "call", "C:\\x\\s.cmd", "1"], true, false]);
+  // What cmd would expand or end the quote with is refused, and the message names the part.
+  for (const bad of ['a"b', "100%", "x\ny", "x\0y"]) {
+    assert.throws(() => launchCommand("C:\\x\\s.ps1", [bad]), /cannot pass on safely/, JSON.stringify(bad));
+  }
+  assert.throws(() => launchCommand("C:\\100%\\s.ps1", []), /cannot pass on safely/);
 });
 
 test("PowerShell 7 is also found on PATH (a Store, scoop or portable install), before falling back to 5.1", () => {
@@ -595,6 +617,106 @@ require("http").createServer((q, r) => {
     let mine = 0;
     try { mine = Number(fs.readFileSync(pidFile, "utf8")); } catch (e) { /* it never started */ }
     if (mine > 0) spawnSync("taskkill.exe", ["/PID", String(mine), "/F", "/T"]);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
   }
+});
+
+// The same, with a PowerShell launcher, which is what Qwen4 and Inkling use. This is the test that was
+// missing: a PowerShell started "detached" ends at once, with exit code 0, without running the script
+// and without writing a line to its logs, so the model never loaded and nothing said why.
+test("real processes: a .ps1 launcher runs, writes its log, starts a server, the app sees it, unloads it", { skip: process.platform !== "win32" }, async () => {
+  const dir = tmp();
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => { const p = probe.address().port; probe.close(() => resolve(p)); });
+  });
+  const server = path.join(dir, "fake-server.js");
+  const pidFile = path.join(dir, "server.pid");
+  fs.writeFileSync(server, `const t0 = Date.now();
+require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+require("http").createServer((q, r) => {
+  const ok = Date.now() - t0 > 1500;
+  if (q.url === "/health") { r.writeHead(ok ? 200 : 503); r.end("{}"); }
+  else if (q.url === "/v1/models") { r.writeHead(200, { "content-type": "application/json" }); r.end(JSON.stringify({ data: [{ id: "Inkling-2-Mini-test.gguf" }] })); }
+  else { r.writeHead(404); r.end(); }
+}).listen(${port}, "127.0.0.1");
+`);
+  const script = path.join(dir, "start fake model.ps1");               // a space in the path, as on a real machine
+  fs.writeFileSync(script, `Write-Host ('started with ' + ($args -join ' '))\r\n& '${process.execPath}' '${server}'\r\n`);
+  fs.writeFileSync(path.join(dir, "launchers.json"), JSON.stringify({ port, serverProcess: "node", logDir: path.join(dir, "logs"),
+    launchers: [{ name: "Inkling-2-Mini", script, args: ["-NoPrompt", "two words"] }] }));
+  const events = [];
+  const L = createLaunchers({
+    userDataDir: dir, homeDir: dir, configFile: path.join(dir, "launchers.json"), getWindow: () => null, send: (e) => events.push(e),
+    isBusy: () => false, dialog: { showMessageBox: async () => ({ response: 0 }) }, shell: { openPath: async () => "" }, pollMs: 200,
+  });
+  try {
+    assert.deepStrictEqual(await L.start("inkling"), { ok: true });
+    await until(() => events.some((e) => e.phase === "ready" || e.phase === "failed"), 30000);
+    assert.strictEqual(events[events.length - 1].phase, "ready", JSON.stringify(events));
+    assert.match(fs.readFileSync(path.join(dir, "logs", "chat-start.log"), "utf8"), /started with -NoPrompt two words/);
+    assert.deepStrictEqual(await L.stop(), { ok: true });
+    await until(() => events.some((e) => e.phase === "unloaded"), 30000);
+    assert.strictEqual(await defaultSys.listenerPid(port), 0, "the port is free again");
+  } finally {
+    let mine = 0;
+    try { mine = Number(fs.readFileSync(pidFile, "utf8")); } catch (e) { /* it never started */ }
+    if (mine > 0) spawnSync("taskkill.exe", ["/PID", String(mine), "/F", "/T"]);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+  }
+});
+
+// The launcher must also go on when the app that started it ends (the app quits, or is killed). What is
+// watched is the launcher SCRIPT, not a server it started: a server one level down outlives the app anyway
+// (libuv's job object does not reach grandchildren), so a test that only looks at the server passes for a
+// launcher that dies with the app.
+test("real processes: a .ps1 launcher keeps running after the app that started it ends", { skip: process.platform !== "win32" }, async () => {
+  const dir = tmp();
+  const beat = path.join(dir, "beat.txt");
+  const pidFile = path.join(dir, "script.pid");
+  const read = (f) => { try { return fs.readFileSync(f, "utf8").trim(); } catch (e) { return ""; } };
+  const script = path.join(dir, "start fake model.ps1");
+  fs.writeFileSync(script, `Write-Host 'launcher up'\r\nSet-Content -LiteralPath '${pidFile}' -Value $PID\r\n` +
+    `while ($true) { Set-Content -LiteralPath '${beat}' -Value ([string][DateTime]::UtcNow.Ticks); Start-Sleep -Milliseconds 100 }\r\n`);
+  // The "app": a process that starts the launcher the way the chat app does, then idles until it is ended.
+  const appFile = path.join(dir, "app.js");
+  fs.writeFileSync(appFile, `const { defaultSys } = require(${JSON.stringify(path.join(__dirname, "..", "launchers.js"))});
+defaultSys.spawnLauncher({ script: ${JSON.stringify(script)}, args: [], cwd: ${JSON.stringify(dir)}, env: process.env,
+  outPath: ${JSON.stringify(path.join(dir, "out.log"))}, errPath: ${JSON.stringify(path.join(dir, "err.log"))} });
+setInterval(() => {}, 1000);
+`);
+  const app = spawn(process.execPath, [appFile], { stdio: "ignore", windowsHide: true });
+  const appGone = new Promise((resolve) => app.once("exit", resolve));
+  try {
+    await until(() => read(beat) !== "", 30000);
+    assert.match(read(path.join(dir, "out.log")), /launcher up/, "its output reaches the log");
+    app.kill();                                   // the app quits: only it is ended, not its children
+    await appGone;
+    await new Promise((r) => setTimeout(r, 1000)); // a closing job ends its members within milliseconds
+    const before = read(beat);
+    await until(() => read(beat) !== before, 5000).catch(() => assert.fail("the launcher ended with the app: its heartbeat stopped"));
+  } finally {
+    if (app.exitCode === null) spawnSync("taskkill.exe", ["/PID", String(app.pid), "/F", "/T"]);
+    const mine = Number(read(pidFile));
+    if (mine > 0) spawnSync("taskkill.exe", ["/PID", String(mine), "/F", "/T"]);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });   // the script's folder is its working folder: it may still be closing
+  }
+});
+
+// A launcher that would be refused (a quote or a % in its arguments) is found before the model that is
+// loaded is unloaded, not after: refusing it later would leave nothing loaded at all.
+test("a launcher that cannot be started is refused before the loaded model is unloaded", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Qwen4-35B-A3B-UD-Q3_K_XL.gguf"], loading: 0 } });
+  await a.L.status();                                     // writes the usual launchers.json
+  const cfg = JSON.parse(fs.readFileSync(a.L.configFile, "utf8"));
+  cfg.launchers[1].args = ["-Note", "50%"];
+  fs.writeFileSync(a.L.configFile, JSON.stringify(cfg));
+  const r = await a.L.start("inkling");
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /Inkling-2-Mini.*cannot pass on safely/);
+  assert.strictEqual(a.asked.length, 0, "no question about unloading was asked");
+  assert.deepStrictEqual(a.s.killed, [], "nothing was ended");
+  assert.ok(a.s.server, "the loaded model is still loaded");
+  assert.deepStrictEqual(a.s.spawned, []);
 });

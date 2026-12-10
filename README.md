@@ -126,7 +126,12 @@ default, so give each launcher a longer `match` when two names start with the sa
 (8080), `serverProcess` (`llama-server`) and `logDir`. The file may be saved as UTF-8 (with or
 without a byte order mark) or UTF-16, as Notepad does. A `.ps1` is run with PowerShell 7 when it
 is installed (in its usual folder or on `PATH`), else Windows PowerShell, and with
-`-ExecutionPolicy Bypass` for that one run, so a machine's script policy does not stop it. The
+`-ExecutionPolicy Bypass` for that one run, so a machine's script policy does not stop it. A
+`.ps1` entry's path and arguments may not contain a double quote, a `%` or a line break (Windows
+cannot pass them through `cmd`, which starts the script, safely): such an entry is refused, before
+anything is unloaded, with a message that says which. A script on a network share
+(`\\server\share`) starts with `C:\Windows` as its working folder, so it should use
+`$PSScriptRoot`. The
 scripts run hidden and keep running if the app closes; their output goes to `chat-start.log` and
 the server's own log, in a `logs` folder beside the script (or the app's data folder). A load or
 unload is refused while a reply is being written, and the app only ever ends a process that is
