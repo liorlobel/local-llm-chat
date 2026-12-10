@@ -70,4 +70,11 @@ contextBridge.exposeInMainWorld("api", {
     openFile: () => ipcRenderer.invoke("launchers:open-file"),
     onState: (cb) => ipcRenderer.on("launcher:state", (_e, d) => cb(d)),
   },
+  // The status icon in the system tray (indicator.js): its settings for Settings > Local models.
+  // The page can only switch the documented options; what the icon does is the main process's.
+  indicator: {
+    get: () => ipcRenderer.invoke("indicator:get"),
+    set: (patch) => ipcRenderer.invoke("indicator:set", patch),
+    login: (on) => ipcRenderer.invoke("indicator:login", on),
+  },
 });

@@ -78,7 +78,7 @@ function loadMain(opts) {
     m.get(name).push(fn);
   };
   const emit = (where, name, ...args) => {
-    for (const fn of listeners[where].get(name) || []) fn(...args);
+    for (const fn of (listeners[where].get(name) || []).slice()) fn(...args);   // a copy: once() takes itself out while this runs
   };
 
   let window = null;
@@ -92,6 +92,8 @@ function loadMain(opts) {
   }];
   // What window-state.json holds before main.js starts, for a test of the saved position.
   if (opts && opts.windowState) fs.writeFileSync(path.join(paths.userData, "window-state.json"), JSON.stringify(opts.windowState));
+  // opts.launchersJson: what launchers.json holds (the tray indicator shows only when it lists a model).
+  if (opts && opts.launchersJson) fs.writeFileSync(path.join(paths.userData, "launchers.json"), JSON.stringify(opts.launchersJson));
   class BrowserWindow {
     constructor(options) {
       window = this;
@@ -99,6 +101,7 @@ function loadMain(opts) {
       // which a test can change: bounds, normalBounds (the restored size while maximized),
       // maximized.
       this.options = options || {};
+      this.visible = this.options.show !== false;   // show: false = made hidden (started with Windows)
       this.bounds = { x: 0, y: 0, width: 1100, height: 750 };
       this.normalBounds = null;
       this.maximized = false;
@@ -111,15 +114,26 @@ function loadMain(opts) {
         send: (channel, data) => sent.push({ channel, data: JSON.parse(JSON.stringify(data)) }),
       };
     }
-    maximize() { this.maximizeCalls = (this.maximizeCalls || 0) + 1; }
+    // As in Electron, maximizing a window that is not shown shows it.
+    maximize() { this.maximizeCalls = (this.maximizeCalls || 0) + 1; this.maximized = true; this.visible = true; }
     loadFile() {}
     on(name, fn) { listen("window", name, fn); }
+    once(name, fn) {
+      const wrapper = (...args) => { const l = listeners.window.get(name) || []; const i = l.indexOf(wrapper); if (i >= 0) l.splice(i, 1); fn(...args); };
+      listen("window", name, wrapper);
+    }
     isDestroyed() { return false; }
     isMaximized() { return this.maximized === true; }
     // A second start of the installed app brings the window forward.
     isMinimized() { return this.minimized === true; }
     restore() { this.minimized = false; }
     focus() { this.focused = (this.focused || 0) + 1; }
+    // Showing and hiding (the tray): visible by default, like a window that was made with show: true.
+    show() { this.visible = true; this.shownCalls = (this.shownCalls || 0) + 1; emit("window", "show"); }
+    hide() { this.visible = false; }
+    // Electron on Windows: a minimized window is not "visible" either.
+    isVisible() { return this.visible !== false && this.minimized !== true; }
+    isFocused() { return this.focusedNow === true; }
     getBounds() { return this.bounds; }
     // Electron: the restored size, whatever the window is doing now (maximized, minimized).
     getNormalBounds() { return this.normalBounds || this.bounds; }
@@ -170,6 +184,12 @@ function loadMain(opts) {
       quitLog.push(event.defaultPrevented ? "prevented" : "quit");
     },
   };
+  // The login item (start with Windows): what main.js set, and what it reads back.
+  const loginSets = [];
+  const login = { openAtLogin: false, args: [] };
+  // As on Windows, the entry is read back only with the arguments it was written with.
+  app.getLoginItemSettings = (o) => ({ openAtLogin: login.openAtLogin && JSON.stringify((o && o.args) || []) === JSON.stringify(login.args) });
+  app.setLoginItemSettings = (o) => { loginSets.push(JSON.parse(JSON.stringify(o))); login.openAtLogin = o.openAtLogin; login.args = o.args || []; };
   Object.assign(app, opts && opts.app);
 
   const electron = {
@@ -181,17 +201,46 @@ function loadMain(opts) {
     ipcMain: { handle: (channel, fn) => handlers.set(channel, fn), on() {} },
     shell: { openExternal(url) { externalLinks.push(url); }, openPath: async () => "", showItemInFolder() {} },
     // The displays: getAllDisplays and getPrimaryDisplay, each with a workArea.
+    // (the tray classes are added below, only when opts.tray: most tests have no use for an icon)
     screen: { getAllDisplays: () => displays, getPrimaryDisplay: () => displays[0] },
   };
+
+  // The tray icon and its notices, when a test asks (opts.tray): recorded, never shown.
+  const trays = [];
+  const notifications = [];
+  if (opts && opts.tray) {
+    // The real LLM Tray program may be running on this machine: the icon must not depend on that.
+    process.env.LLMCHAT_TRAY_EXE_NAME = "LLM Tray (no such test program).exe";
+    // And the graphics card is never touched from a test: no nvidia-smi, no driver setting (gpu.js honours this).
+    process.env.LLMCHAT_NO_GPU = "1";
+    electron.Tray = class {
+      constructor(image) { this.image = image; this.handlers = {}; this.destroyed = false; this.popped = []; trays.push(this); }
+      on(name, fn) { (this.handlers[name] = this.handlers[name] || []).push(fn); }
+      setImage(image) { this.image = image; }
+      setToolTip(text) { this.tooltip = text; }
+      popUpContextMenu(menu) { this.popped.push(menu); }
+      destroy() { this.destroyed = true; }
+    };
+    electron.nativeImage = { createFromBitmap: () => ({ addRepresentation() {} }) };
+    electron.Notification = class {
+      constructor(o) { this.options = o; this.handlers = {}; notifications.push(this); }
+      on(name, fn) { (this.handlers[name] = this.handlers[name] || []).push(fn); }
+      show() { this.shown = true; }
+      static isSupported() { return true; }
+    };
+  }
 
   const realLoad = Module._load;
   Module._load = function (request, ...rest) {
     return request === "electron" ? electron : realLoad.call(this, request, ...rest);
   };
+  // opts.hidden: started with --hidden, as the login item does (main.js reads it when it loads).
+  if (opts && opts.hidden) process.argv.push("--hidden");
   try {
     require(path.join(__dirname, "..", "..", "main.js"));
   } finally {
     Module._load = realLoad;
+    if (opts && opts.hidden) process.argv.splice(process.argv.lastIndexOf("--hidden"), 1);
   }
 
   return {
@@ -214,6 +263,9 @@ function loadMain(opts) {
     windowOpen: (url) => (windowOpenHandler ? windowOpenHandler({ url }) : null),
     reloads,
     externalLinks,
+    trays: () => trays,
+    notifications: () => notifications,
+    loginSets,
     displays,
     emitWebContents: (name, ...args) => emit("webContents", name, ...args),
     emitWindow: (name, ...args) => emit("window", name, ...args),

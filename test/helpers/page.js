@@ -131,7 +131,7 @@ async function load(opts = {}) {
   const doc = new Document();
   buildPage(doc);
   const storage = new FakeStorage(opts.storage);
-  const log = { launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [] };
+  const log = { indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [] };
   const cbs = {};
   const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
   const pendingRuns = new Map();
@@ -163,6 +163,12 @@ async function load(opts = {}) {
       stop: async (o) => { log.launcherStops.push(clone(o === undefined ? null : o)); return clone(opts.launchers.stopResult || { ok: true }); },
       openFile: async () => ({ ok: true }),
       onState: (fn) => { cbs.launcherState = fn; },
+    } : undefined,
+    // Status icon settings (indicator-ui.js): only when a test gives opts.indicator = the snapshot the main process answers with.
+    indicator: opts.indicator ? {
+      get: async () => clone(opts.indicator),
+      set: async (patch) => { log.indicatorSets.push(clone(patch)); Object.assign(opts.indicator.settings, patch); return clone(opts.indicator); },
+      login: async (on) => { log.indicatorLogins.push(on); opts.indicator.loginItem = on === true; return clone(opts.indicator); },
     } : undefined,
     setFileAccess: async (patch) => { Object.assign(tools, patch); return clone(tools); },
     addFileRoot: async () => ({ added: false, state: clone(tools) }),
@@ -263,7 +269,7 @@ async function load(opts = {}) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
-  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "projects-ui.js", "compare-ui.js"]) {
+  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "projects-ui.js", "compare-ui.js"]) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);

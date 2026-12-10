@@ -7,7 +7,7 @@ const path = require("path");
 const http = require("http");
 const net = require("net");
 const { spawnSync } = require("child_process");
-const { createLaunchers, parseConfig, splitArgs, slug, commandFor, findPwsh, listenerFrom, defaultSys } = require("../launchers");
+const { createLaunchers, parseConfig, splitArgs, slug, commandFor, findPwsh, listenerFrom, defaultSys, loadedLauncher } = require("../launchers");
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-launch-"));
 const until = async (fn, ms = 4000) => {
@@ -370,6 +370,44 @@ test("a manual unload still asks, also when called with no options", async () =>
   assert.deepStrictEqual(await a.L.stop({ auto: false }), { ok: false, cancelled: true });
   assert.strictEqual(a.asked.length, 1);
   assert.deepStrictEqual(a.s.killed, []);
+});
+
+// What the tray indicator (indicator.js) needs from the manager.
+test("loadedLauncher picks the launcher whose whole name is in the model id, then the longer match text", () => {
+  const cfg = parseConfig(JSON.stringify({ launchers: [
+    { name: "Qwen4-35B-A3B", script: "a.ps1" },
+    { name: "Qwen4-14B", script: "b.ps1" },
+  ] }), "C:\\base");
+  assert.strictEqual(loadedLauncher(cfg, ["Qwen4-14B-Q4_K_M.gguf"]).name, "Qwen4-14B");
+  assert.strictEqual(loadedLauncher(cfg, ["qwen4-35b-a3b-ud-q3.gguf"]).name, "Qwen4-35B-A3B");
+  assert.strictEqual(loadedLauncher(cfg, ["something-else.gguf"]), null);
+  assert.strictEqual(loadedLauncher(cfg, []), null);
+});
+
+test("logPaths says where the logs are without making the folder", () => {
+  const a = setup();
+  const l = { script: path.join(a.llm, "start-inkling.ps1"), log: "inkling-server.log" };
+  const p = a.L.logPaths({ logDir: "", launchers: [l] }, l);
+  assert.strictEqual(p.dir, path.join(a.dir, "data", "logs"));
+  assert.strictEqual(p.server, path.join(a.dir, "data", "logs", "inkling-server.log"));
+  assert.strictEqual(p.start, path.join(p.dir, "chat-start.log"));
+  assert.strictEqual(p.startErr, path.join(p.dir, "chat-start.err.log"));
+  assert.strictEqual(fs.existsSync(p.dir), false, "asking makes nothing");
+  fs.mkdirSync(path.join(a.llm, "logs"));
+  assert.strictEqual(a.L.logPaths({ logDir: "", launchers: [l] }, l).dir, path.join(a.llm, "logs"), "a logs folder beside the script is used");
+  assert.strictEqual(a.L.logPaths({ logDir: path.join(a.dir, "mine"), launchers: [l] }, l).dir, path.join(a.dir, "mine"), "and launchers.json can say");
+});
+
+test("an unload carries the caller's warning on its question", async () => {
+  const a = setup({ server: { pid: 77, image: "llama-server.exe", models: ["Inkling-2-Mini-UD-Q3_K_XL.gguf"], loading: 0 } });
+  a.answers.confirm = false;
+  await a.L.stop({ warn: "The model is in the middle of an answer." });
+  assert.strictEqual(a.asked[0].detail.startsWith("The model is in the middle of an answer.\n\n"), true);
+  assert.match(a.asked[0].detail, /removed from the graphics card/);
+  await a.L.stop({ warn: 5 });
+  await a.L.stop({ warn: "  " });
+  await a.L.stop({});
+  for (const q of a.asked.slice(1)) assert.strictEqual(q.detail.startsWith("It is removed"), true, "a warning that is not text adds nothing");
 });
 
 test("openFile writes a first launchers.json and opens it", async () => {
