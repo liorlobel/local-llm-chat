@@ -235,6 +235,25 @@ function tailLines(file, n) {
   } catch (e) { return []; }
 }
 
+// The launcher whose model the server lists. An entry matches when its match text is in a model
+// id. Where several do (they share a first word), the one whose whole name is in the id wins
+// (Qwen4-14B in Qwen4-14B-Q4_K_M.gguf, not Qwen4-35B-A3B), then the longer match text; a tie
+// goes to the one listed first.
+function loadedLauncher(cfg, ids) {
+  const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const served = ids.map((m) => String(m).toLowerCase());
+  const servedFlat = ids.map(flat);
+  let best = null;
+  let bestScore = -1;
+  for (const x of cfg.launchers) {
+    if (!served.some((m) => m.includes(x.match))) continue;
+    const whole = flat(x.name);
+    const score = (whole && servedFlat.some((m) => m.includes(whole)) ? 1000 + whole.length : 0) + x.match.length;
+    if (score > bestScore) { best = x; bestScore = score; }
+  }
+  return best;
+}
+
 function createLaunchers(deps) {
   const { userDataDir, homeDir, getWindow, dialog, shell, send, isBusy } = deps;
   const sys = deps.sys || defaultSys;
@@ -273,25 +292,6 @@ function createLaunchers(deps) {
   }
 
   const unknownPort = (cfg) => "Could not tell what is using port " + cfg.port + " (the netstat program did not answer). Nothing was changed; try again in a moment.";
-
-  // The launcher whose model the server lists. An entry matches when its match text is in a model
-  // id. Where several do (they share a first word), the one whose whole name is in the id wins
-  // (Qwen4-14B in Qwen4-14B-Q4_K_M.gguf, not Qwen4-35B-A3B), then the longer match text; a tie
-  // goes to the one listed first.
-  function loadedLauncher(cfg, ids) {
-    const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
-    const served = ids.map((m) => String(m).toLowerCase());
-    const servedFlat = ids.map(flat);
-    let best = null;
-    let bestScore = -1;
-    for (const x of cfg.launchers) {
-      if (!served.some((m) => m.includes(x.match))) continue;
-      const whole = flat(x.name);
-      const score = (whole && servedFlat.some((m) => m.includes(whole)) ? 1000 + whole.length : 0) + x.match.length;
-      if (score > bestScore) { best = x; bestScore = score; }
-    }
-    return best;
-  }
 
   const isServerImage = (cfg, image) =>
     String(image).toLowerCase().replace(/\.exe$/, "") === cfg.serverProcess.toLowerCase().replace(/\.exe$/, "");
@@ -355,11 +355,17 @@ function createLaunchers(deps) {
     throw new Error("The server (pid " + pid + ") did not end within " + Math.round(stopWaitMs / 1000) + " seconds.");
   }
 
-  function logFiles(cfg, l) {
+  // Where a launcher's logs are (nothing is made): beside its script in a "logs" folder when there
+  // is one, else in the app's data folder, or where launchers.json says.
+  function logPaths(cfg, l) {
     const beside = path.join(path.dirname(l.script), "logs");
     const dir = cfg.logDir || (fs.existsSync(beside) ? beside : path.join(userDataDir, "logs"));
-    fs.mkdirSync(dir, { recursive: true });
     return { dir, server: path.join(dir, l.log), start: path.join(dir, "chat-start.log"), startErr: path.join(dir, "chat-start.err.log") };
+  }
+  function logFiles(cfg, l) {
+    const files = logPaths(cfg, l);
+    fs.mkdirSync(files.dir, { recursive: true });
+    return files;
   }
 
   async function launch(cfg, l, replace) {
@@ -444,7 +450,9 @@ function createLaunchers(deps) {
     if (isBusy()) return fail("A reply is still being written. Wait for it, or press Stop, then unload the model.");
     const now = st.running.name || "the model";
     if (!auto) {
-      if (!(await confirm("Unload " + now + "?", "It is removed from the graphics card. Load it again from the same menu.", "Unload"))) return { ok: false, cancelled: true };
+      // opts.warn: a line the caller wants on the question (the tray says the model is answering now).
+      const warn = opts && typeof opts.warn === "string" && opts.warn.trim() ? opts.warn.trim() + "\n\n" : "";
+      if (!(await confirm("Unload " + now + "?", warn + "It is removed from the graphics card. Load it again from the same menu.", "Unload"))) return { ok: false, cancelled: true };
       // The question can stay open for as long as the user likes, and the idle timer, a load or
       // another program may act meanwhile: what was true when it was asked is checked again, so
       // that the answer ends this model and nothing else, once.
@@ -478,7 +486,7 @@ function createLaunchers(deps) {
     return err ? fail(err) : { ok: true, path: configFile };
   }
 
-  return { status, start, stop, openFile, getConfig, configFile };
+  return { status, start, stop, openFile, getConfig, configFile, logPaths };
 }
 
-module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, findPwsh, isThere, listenerFrom, defaultSys };
+module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, findPwsh, isThere, listenerFrom, defaultSys, loadedLauncher };

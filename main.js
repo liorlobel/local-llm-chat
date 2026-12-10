@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, screen } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, dialog, screen, Tray, Menu, nativeImage, Notification } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -24,12 +24,26 @@ const fileAccess = require("./fileaccess-main");
 const { createUpdates } = require("./updates");
 // Loading, switching and unloading models from the chat (launchers.js, launchers.json in the data folder).
 const { createLaunchers } = require("./launchers");
+// The status icon in the system tray: the model server's state, and the Models menu without the window (indicator.js).
+const { createIndicator } = require("./indicator");
 // The chats as files in the data folder, with backups (store.js).
 const { createStore } = require("./store");
 const sampling = require("./sampling");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
+// Set when the app is really quitting, so that closing the window is not turned into "hide it in
+// the tray" (see the close handler in createWindow).
+let reallyQuitting = false;
+// A window that is meant to start maximized but has not been shown yet (a start with Windows, hidden in the tray)
+// is not maximized yet, and what is saved on quitting must still say it will be.
+let pendingMaximize = false;
+// The window was hidden by this app (closing to the tray). A minimized window that is hidden reports the same
+// as one that is only minimized, so this is remembered instead of worked out.
+let hiddenByApp = false;
+// "Start with Windows" starts the app with this argument: it comes up in the tray, without a window.
+const START_HIDDEN = process.argv.includes("--hidden");
+let indicator = null;
 
 // ---------- window state (remembers size/position) ----------
 
@@ -60,7 +74,7 @@ function saveState() {
       stateFile(),
       JSON.stringify({
         x: b.x, y: b.y, width: b.width, height: b.height,
-        maximized: mainWindow.isMaximized(),
+        maximized: mainWindow.isMaximized() || pendingMaximize,
       })
     );
   } catch (e) { /* ignore */ }
@@ -124,6 +138,9 @@ function windowPlacement(saved) {
   return out;
 }
 
+// The first window of this run is the one that may start hidden.
+let firstWindow = true;
+
 function createWindow() {
   const saved = loadState();
   const opts = {
@@ -133,6 +150,9 @@ function createWindow() {
     minHeight: 520,
     backgroundColor: "#242422",
     title: "Local LLM Chat",
+    // Started with Windows: no window until the icon in the tray is clicked (start-up shows it
+    // if the icon turns out not to be there).
+    show: !START_HIDDEN || !firstWindow,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -141,8 +161,18 @@ function createWindow() {
   };
   Object.assign(opts, windowPlacement(saved));
 
+  pendingMaximize = false;
+  hiddenByApp = false;
   mainWindow = new BrowserWindow(opts);
-  if (saved.maximized) mainWindow.maximize();
+  mainWindow.on("show", () => { hiddenByApp = false; });
+  if (saved.maximized) {
+    // maximize() on a window that is not shown also shows it (Electron), so a start that is meant to be
+    // hidden (with Windows, in the tray) maximizes it at its first show instead.
+    if (opts.show === false) {
+      pendingMaximize = true;
+      mainWindow.once("show", () => { pendingMaximize = false; mainWindow.maximize(); });
+    } else mainWindow.maximize();
+  }
 
   // External links open in the default browser, never in a new app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -166,8 +196,24 @@ function createWindow() {
     recoverPage(details);
   });
 
+  firstWindow = false;
   mainWindow.loadFile("index.html");
-  mainWindow.on("close", saveState);
+  // With "keep running in the tray" on, closing the window hides it: what a closed window ends
+  // (replies, tool actions) is stopped as before, the app and its icon stay. Quitting, and a
+  // Windows shutdown or sign-out, are not turned into a hide.
+  mainWindow.on("close", (e) => {
+    saveState();
+    if (!reallyQuitting && indicator && indicator.keepsRunning()) {
+      e.preventDefault();
+      stopEverything();
+      mainWindow.hide();
+      hiddenByApp = true;
+      indicator.hiddenToTray();
+    }
+  });
+  // Windows ends the process right after this (no "close"), so it is only a safeguard: nothing that runs
+  // then is turned into a hide. (The graphics setting is not put back on a shutdown: README, "Quitting".)
+  mainWindow.on("session-end", () => { reallyQuitting = true; });
   mainWindow.on("maximize", saveState);
   mainWindow.on("unmaximize", saveState);
   mainWindow.on("closed", () => {
@@ -806,11 +852,14 @@ ipcMain.handle("update:install", () => updates.install());
 const launchers = createLaunchers({
   userDataDir: app.getPath("userData"),
   homeDir: app.getPath("home"),
-  getWindow: () => mainWindow,
+  // The questions (unload X and load Y?) belong to the window while it is there; a hidden window
+  // (the app is in the tray) cannot show them, so they come up on their own.
+  getWindow: () => (mainWindow && !mainWindow.isDestroyed() && !hiddenInTray() ? mainWindow : null),
   dialog,
   shell,
   send: (state) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("launcher:state", state);
+    if (indicator) indicator.onLauncherState(state);
   },
   // A reply, or a tool the model is running, would be cut off by unloading its model.
   isBusy: () => activeStreams.size > 0 || fileAccess.anyRunning(),
@@ -819,6 +868,52 @@ ipcMain.handle("launchers:status", () => launchers.status());
 ipcMain.handle("launchers:start", (_e, id) => launchers.start(String(id || "")));
 ipcMain.handle("launchers:stop", (_e, opts) => launchers.stop({ auto: !!(opts && opts.auto === true) }));
 ipcMain.handle("launchers:open-file", () => launchers.openFile());
+
+// ---------- the status icon in the tray ----------
+
+// True while the window is hidden in the tray. A minimized window is not: Electron's isVisible() is false for
+// that too, but it is on the taskbar for the user to restore.
+function hiddenInTray() {
+  return !!(mainWindow && !mainWindow.isDestroyed() && (hiddenByApp || (!mainWindow.isVisible() && !mainWindow.isMinimized())));
+}
+
+// Brings the window forward, from the tray, from a second start, or from a hidden state.
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) { createWindow(); return; }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+// The login item starts the app with --hidden, in the installed app only.
+const LOGIN_ARGS = ["--hidden"];
+indicator = createIndicator({
+  electron: { Tray, Menu, nativeImage, Notification },
+  launchers,
+  supported: process.platform === "win32" && !!Tray,
+  settingsFile: path.join(app.getPath("userData"), "indicator.json"),
+  logDir: path.join(app.getPath("userData"), "logs"),
+  host: {
+    packaged: !!app.isPackaged,
+    showWindow: showMainWindow,
+    quit: () => app.quit(),
+    windowFocused: () => !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()),
+    windowHidden: hiddenInTray,
+    openPath: (p) => shell.openPath(p),
+    loginItem: () => { try { return !!app.getLoginItemSettings({ args: LOGIN_ARGS }).openAtLogin; } catch (e) { return false; } },
+    setLoginItem: (on) => { try { app.setLoginItemSettings({ openAtLogin: !!on, args: LOGIN_ARGS }); } catch (e) { /* the menu shows what is set */ } },
+  },
+});
+const INDICATOR_KEYS = ["tray", "keepRunning", "gpuRouting", "gpuIdle", "vramWarnMiB", "notices"];
+ipcMain.handle("indicator:get", () => indicator.snapshot());
+ipcMain.handle("indicator:set", (_e, patch) => {
+  const clean = {};
+  if (patch && typeof patch === "object") for (const k of INDICATOR_KEYS) if (k in patch) clean[k] = patch[k];
+  return indicator.setSettings(clean);
+});
+ipcMain.handle("indicator:login", (_e, on) => {
+  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: on === true, args: LOGIN_ARGS });
+  return indicator.snapshot();
+});
 
 // ---------- where the chats are kept ----------
 
@@ -885,12 +980,19 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
   setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
+  // The icon in the tray. A copy started hidden (with Windows) has no window until it is clicked;
+  // when the icon cannot be there (switched off, the separate LLM Tray program runs, no model in
+  // launchers.json) the window is shown after all, so that the app is never invisible.
+  const shownTimer = START_HIDDEN ? setTimeout(() => showMainWindow(), 15000) : null;
+  indicator.start().catch(() => false).then((active) => {
+    if (shownTimer) clearTimeout(shownTimer);
+    if (START_HIDDEN && !active) showMainWindow();
+  });
 });
 
 app.on("second-instance", () => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.focus();
+  showMainWindow();
 });
 
 app.on("window-all-closed", () => {
@@ -904,8 +1006,10 @@ app.on("window-all-closed", () => {
 // (closeAll), and no new request goes to the model (chat:start).
 let quitStage = "";  // "" -> "stopping" -> "go"
 app.on("before-quit", (e) => {
-  if (quitStage === "go" || (quitStage === "" && !fileAccess.anyRunning())) {
+  if (quitStage === "go" || (quitStage === "" && !fileAccess.anyRunning() && !indicator.owesGpu())) {
+    reallyQuitting = true;             // the window's close is now a close, not a hide
     sweepLibraryCopies({ all: true }); // the quit goes ahead: no library call is left to need its copy
+    try { indicator.dispose(); } catch (err) { /* the icon goes with the process */ }
     return;
   }
   e.preventDefault();
@@ -915,7 +1019,9 @@ app.on("before-quit", (e) => {
     quitStage = "go";
     app.quit();
   };
-  stopEverything(true).then(go, go);
+  // The graphics setting is put back first if the model is not running (indicator.js says when), so that the
+  // quit does not leave new apps on the Intel GPU with nothing left to change it.
+  Promise.all([stopEverything(true).catch(() => {}), indicator.releaseGpu().catch(() => {})]).then(go, go);
 });
 
 // PHASE1

@@ -142,6 +142,68 @@ is and the settings read before are used; it is only written when it does not ex
 Because a script is run, a page can only ask for an entry by its id; the script and arguments come
 from the file.
 
+## The status icon in the system tray (Windows)
+
+The app can show the model server's state as an icon in the system tray, the same job as the
+separate LLM Tray program, built in so that one program does both. It is shown when
+`launchers.json` lists at least one model:
+
+| Icon | Meaning |
+| --- | --- |
+| grey ring | the server is stopped |
+| amber | starting, or loading the model |
+| green | ready (with a white dot while it is answering) |
+| red | another program holds the server's port |
+
+Click the icon for a menu: **Start** each model (**Switch to** when another is loaded), **Stop the
+server**, the options below, **Open Local LLM Chat**, the server log, **Edit launchers.json**, and
+**Quit** (the model keeps running). Loading, switching and unloading are the Models button's own code
+(`launchers.js`), so the same questions are asked and the same safeguards hold: nothing is unloaded
+while a reply is being written, and only a process called `serverProcess` on `port` is ever ended.
+
+Desktop notices say when a model has loaded, when the server stopped without being asked to (with
+the end of its log; click to open it), why a start did not work, and when something else starts
+using the graphics card's memory (click to stop the server). While the chat window is in front it
+shows what it does itself (a model that loaded, a start that did not work), so those are not sent
+twice; a server that stopped by itself, the memory warning, a failed graphics setting and a refused
+menu command are always sent, because the window shows nothing about them.
+
+**Settings > Local models > Status icon in the system tray** has the options. Everything that
+changes how the computer behaves is **off until you tick it**:
+
+- **Show the status icon** (on). Not shown without a model in `launchers.json`, outside Windows,
+  or while the separate `LLM Tray.exe` is running (it stays off so that there are not two; close that
+  program to use this one).
+- **Keep running in the tray when the window is closed** (off). Closing the window hides it, ends
+  the replies and tool runs it started as closing always does, and says once that the app is still in
+  the tray. Quitting, and a Windows shutdown or sign-out, still quit.
+- **Start with Windows, hidden in the tray** (off, installed app only). The app starts with
+  `--hidden` and shows no window until the icon is clicked; if the icon cannot be there, the window
+  is shown after all.
+- **Move new apps to the Intel GPU while the model runs** (off). While the model runs, NVIDIA's
+  global "Preferred graphics processor" is set to the Intel GPU, so that the card's memory is the
+  model's; when the server stops it is set back (to the NVIDIA GPU, or to what Windows picks: your
+  choice). This is the setting NVIDIA Control Panel changes under Manage 3D settings, written through
+  NVAPI by `gpu.ps1`, and each write is read back and checked. Only apps started after a change are
+  affected; the model itself never is. A failure is shown and logged, and is not retried until the
+  state changes. Nothing is written until the icon has looked at the server once, so an app that
+  starts while a model is already running does not flip the setting back and forth. Turning the option
+  or the icon off puts the setting back. **Quitting the app while the model runs leaves it on the Intel
+  GPU**, on purpose (the model is still using the card): stop the model from this app, or from
+  `LLM Tray.exe`, or set it in NVIDIA Control Panel (Manage 3D settings > Preferred graphics
+  processor); starting this app again sets it right. Quitting with the model stopped, or while it is
+  being stopped, puts it back first (the quit waits up to 12 seconds for that). **A Windows shutdown or
+  sign-out with the model running is the same**: Windows ends the app without letting it clean up, so
+  the setting stays on the Intel GPU until this app (with the option on) or `LLM Tray.exe` starts
+  again, or you change it in NVIDIA Control Panel. While `LLM Tray.exe` has the icon, this app leaves
+  the setting alone.
+- **Warn when GPU memory rises by N MB** (400; 0 = off) while the model is ready; the programs holding
+  the most memory are named.
+- **Desktop notices** (on).
+
+The options are in `indicator.json` in the app's data folder, and the icon's log is
+`logs/indicator.log` (`gpu-route.log` for the graphics setting).
+
 ## Prompts and settings
 
 The global system prompt, temperature and context length live in **Settings**. The **Prompt**
@@ -638,6 +700,7 @@ of bug that syntax checks and unit tests cannot see.
 | `dataio.js`, `data-ui.js` | Export and import of chats (pure functions, tested without a window); Settings > Your chats |
 | `contextmeter.js` | The context line under the message box, and compression of old messages into a summary |
 | `launchers.js`, `launchers-ui.js`, `launchers.css` | Loading, switching and unloading the local model from the Models button (`launchers.json`); the idle unload |
+| `indicator.js`, `indicator-ui.js`, `trayicons.js`, `gpu.js`, `gpu.ps1` | The status icon in the system tray: its states, menu and notices, the icons drawn in code, the graphics routing and memory warning, and Settings > Local models > Status icon |
 | `compare-ui.js`, `projects-ui.js`, `sampling.js`, `sampling-ui.js`, `speed.js` | Compare, projects, per-model sampling settings, and the speed figures of a reply |
 | `mathml.js`, `diagram.js` | LaTeX math to MathML, and the Mermaid flowchart drawer |
 | `docx.js`, `librarytools.js` | Reading and writing `.docx` files; the Zotero library tools |

@@ -26,7 +26,7 @@ function refsOf(rel) {
   };
   if (rel.endsWith(".js")) {
     for (const m of text.matchAll(/require\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)/g)) add(m[1]);
-    for (const m of text.matchAll(/__dirname\s*,\s*["']([\w.-]+\.(?:js|html|css))["']/g)) add(m[1]);
+    for (const m of text.matchAll(/__dirname\s*,\s*["']([\w.-]+\.(?:js|html|css|ps1))["']/g)) add(m[1]);
     for (const m of text.matchAll(/loadFile\(\s*["']([\w.-]+\.html)["']/g)) add(m[1]);
   } else if (rel.endsWith(".html")) {
     for (const m of text.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) add(m[1]);
