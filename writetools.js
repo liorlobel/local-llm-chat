@@ -23,6 +23,9 @@
 //    checked as the file it opens, and the file keeps its name;
 //  - only text: a name such as .pdf, .docx or .exe is refused, and so is a file whose bytes
 //    look binary (a NUL byte anywhere in a file without a BOM, not only in its first 8 KB);
+//  - not what runs by itself: a Git hook, Git's configuration, a shell or PowerShell profile, a
+//    VS Code task file and a file in a Startup folder are refused (codeBearingOf), whatever the
+//    approval says; a script (.bat, .ps1, .sh, ...) is written, and its card says it can run code;
 //  - before a file is replaced or edited, the original is copied to the app's backup folder
 //    (opts.backupDir), and the result says where;
 //  - an existing file is replaced in one step (written next to it, then renamed over it), so
@@ -297,18 +300,48 @@ const officeName = (name, exts) => !!exts && exts.includes(path.extname(name).sl
 
 const binaryError = (name) => new ToolError(name + " looks like a binary file, not text, and these tools write text files only.");
 
+// Files that make something run later (filetools.js codeBearing says what a name is). "Allow
+// writing for this chat" skips the approval card, so the kind that runs by itself is not written
+// at all: a Git hook, Git's configuration, a shell or PowerShell profile, a VS Code task file, a
+// file in a Startup folder. A change there runs outside this app, and no review of the project
+// looks at it. A script (.bat, .ps1, .sh, ...) is written like any text, and its card says that
+// it can run code. Of the paths given (the name as typed, and where it really is) the worst counts.
+function codeBearingOf(...paths) {
+  let found = null;
+  for (const p of paths) {
+    const c = ft.codeBearing(p);
+    if (c && (!found || c.kind === "autorun")) found = c;
+  }
+  return found;
+}
+
+function refuseAutorun(code, file) {
+  if (!code || code.kind !== "autorun") return;
+  throw new ToolError(file + " is " + code.reason + ", so these tools do not write it: a change there runs later, outside this app, " +
+    "and nobody reviews it. Nothing was written. The user can make the change themselves.");
+}
+
+// The card's first line for a script.
+const codeWarning = (code) => (code && code.kind === "script" ? "This file can run code: " + code.reason + ". Read the text below before you allow it." : null);
+
 // Marks each chosen folder writable or not (opts.writable). Without it (undefined) every
 // folder is writable; anything else that is not a list (null, a single path) counts as an
 // empty list, so a mistake in the options never makes more folders writable.
 // prepareContext leaves out the chosen folders that are missing now; they are kept here as
 // ctx.gone ({ path, where, writable }), so that a write does not make a read-only one again.
+// A chosen folder that prepareContext left out with a note (ctx.skipped: it did not answer, it
+// cannot be opened, it is a private folder) is not looked at again here: the look is a realpath
+// that is not given up on, and on a share that does not answer it would hold up the write the
+// way prepareContext no longer does.
 async function markWritable(ctx, o) {
   const writable = o.writable;
+  const left = new Set((ctx.skipped || []).map((s) => sameCase(path.resolve(String(s.path)))));
   const named = new Set();
   const reals = new Set();
   for (const w of Array.isArray(writable) ? writable : []) {
     if (typeof w !== "string" || !path.isAbsolute(w)) continue;
     named.add(sameCase(path.resolve(w)));
+    if (left.has(sameCase(path.resolve(w)))) continue;
     try { reals.add(await fsp.realpath(w)); } catch (e) { /* gone */ }
   }
   const may = (p, real) => writable === undefined || named.has(sameCase(p)) || (!!real && reals.has(real));
@@ -317,7 +350,7 @@ async function markWritable(ctx, o) {
   for (const p of Array.isArray(o.roots) ? o.roots : []) {
     if (typeof p !== "string" || !path.isAbsolute(p)) continue;
     const abs = path.resolve(p);
-    if (ctx.roots.some((r) => r.path === abs)) continue;
+    if (ctx.roots.some((r) => r.path === abs) || left.has(sameCase(abs))) continue;
     // null: it is there, but left out for another reason (a file, the app's data, a second
     // name for a folder in the list).
     const where = await whereItWouldBe(abs);
@@ -464,9 +497,11 @@ async function pickPath(p, ctx) {
 }
 
 // Turns a path from the model into the file to write, after every check on the path and
-// without writing anything. Returns { target, name, st, folder }: the file's real path (for a
+// without writing anything. Returns { target, name, st, folder, code }: the file's real path (for a
 // new file, the real path of the nearest existing folder, then the names still to make), its
-// name, the lstat of an existing file (or null), and the nearest existing folder.
+// name, the lstat of an existing file (or null), the nearest existing folder, and what
+// filetools.js codeBearing says of the file (null, or { kind: "script", reason }: a file that
+// runs by itself is refused here).
 // exts is for the tools that write one kind of binary file (write_xlsx: ["xlsx"]): the name must
 // end in one of them, and it then passes the check that refuses binary kinds.
 async function resolveForWrite(input, ctx, exts) {
@@ -493,6 +528,8 @@ async function resolveForWrite(input, ctx, exts) {
     }
   }
   const typed = names[names.length - 1];
+  // By the name as typed first, before anything about the file is looked at.
+  refuseAutorun(codeBearingOf(abs), abs);
   const kind = ft.kindOf(typed);
   if (exts && !officeName(typed, exts)) {
     throw new ToolError(typed + " does not end in ." + exts[0] + ". Choose a name ending in ." + exts[0] + ".");
@@ -540,8 +577,11 @@ async function resolveForWrite(input, ctx, exts) {
   } else {
     target = path.join(folder.real, ...folder.missing, typed);
   }
+  // And by where the file really is: a folder that is a link to a hooks folder, another name for a file.
+  const code = codeBearingOf(abs, target);
+  refuseAutorun(code, target);
   await checkWritable(target, ctx);
-  return { target, name: path.basename(target), st, folder };
+  return { target, name: path.basename(target), st, folder, code };
 }
 
 // What the approval card compares against: the file the card shows, whether it exists, and
@@ -660,10 +700,18 @@ async function restoreBackup(backupDir, copy) {
   if (!dirOk) throw new ToolError("The folder " + path.dirname(target) + " is not there any more, so the file cannot be put back.");
   let saved = null;
   let st = null;
-  try { st = await fsp.lstat(target); } catch (e) { /* the file is gone: restored as a new file */ }
+  try {
+    st = await fsp.lstat(target);
+  } catch (e) {
+    // Only a file that is not there is restored as a new file. Any other failure (a share that blinks)
+    // says nothing about the file, and it must not be replaced without its backup.
+    if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) {
+      throw new ToolError("Cannot look at " + target + " (" + ft.codeOf(e) + "), so it was not replaced.");
+    }
+  }
   if (st) {
     if (!st.isFile() || st.isSymbolicLink()) throw new ToolError(target + " is not a plain file, so it was not replaced.");
-    saved = await backup(target, backupDir);
+    saved = await backup(target, backupDir, true);
   }
   const tmp = target + ".restore-" + process.pid + ".tmp";
   try {
@@ -671,13 +719,19 @@ async function restoreBackup(backupDir, copy) {
     await fsp.rename(tmp, target);
   } catch (e) {
     await fsp.unlink(tmp).catch(() => {});
+    // The file was not changed, so the copy of it is not a version that was replaced.
+    if (saved) await fsp.unlink(saved).catch(() => {});
     throw new ToolError("The file could not be put back (" + (e.code || e.message) + ").");
   }
+  if (saved) await recordBackup(backupDir, saved, target);
   return { restored: target, previous: saved };
 }
 
-// Copies the file about to be replaced into the backup folder; returns the copy's path.
-async function backup(file, backupDir) {
+// Copies the file about to be replaced into the backup folder; returns the copy's path. The
+// copy is written to the list of backups (recordBackup) here, unless the caller does it: a
+// caller whose replace may still fail records the copy only once the file is replaced, so that
+// the list has no row for a version that was never replaced.
+async function backup(file, backupDir, later) {
   if (!backupDir) return null;
   const s = stamp(new Date());
   const dir = path.join(backupDir, s.day);
@@ -687,7 +741,7 @@ async function backup(file, backupDir) {
     const dest = path.join(dir, s.time + (n ? "-" + n : "") + "-" + name);
     try {
       await fsp.copyFile(file, dest, fs.constants.COPYFILE_EXCL);
-      await recordBackup(backupDir, dest, file);
+      if (!later) await recordBackup(backupDir, dest, file);
       return dest;
     } catch (e) {
       if (!e || e.code !== "EEXIST") {
@@ -839,11 +893,19 @@ async function replaceFile(target, buf, st) {
 async function backupAndReplace(target, buf, st, backupDir) {
   let saved;
   try {
-    saved = await backup(target, backupDir);
+    saved = await backup(target, backupDir, true);
   } catch (e) {
     throw new ToolError("The backup copy of " + target + " could not be made (" + ft.codeOf(e) + "), so nothing was written.");
   }
-  await replaceFile(target, buf, st);
+  try {
+    await replaceFile(target, buf, st);
+  } catch (e) {
+    // The file was not changed, so the copy of it is not a version that was replaced: no copy
+    // and no row in the list of replaced files for it, however often the model tries again.
+    if (saved) await fsp.unlink(saved).catch(() => {});
+    throw e;
+  }
+  if (saved) await recordBackup(backupDir, saved, target);
   return saved;
 }
 
@@ -951,6 +1013,8 @@ async function writeFileTool(args, ctx, opts) {
   let buf = encode(text, enc);
   let note = "";
   const warnings = [];
+  const runs = codeWarning(t.code);
+  if (runs) warnings.push(runs);
   if (!buf) {
     note = " It was saved as UTF-8, because the text has characters that Windows-1252 cannot hold.";
     warnings.push("The file is Windows-1252 now. It will be saved as UTF-8, because the new text has characters that Windows-1252 cannot hold.");
@@ -979,7 +1043,17 @@ async function writeFileTool(args, ctx, opts) {
     if (t.st && t.st.size <= WRITE_LIMITS.diffFileBytes) {
       try {
         const dec = decodeExact(await fsp.readFile(t.target));
-        if (dec) Object.assign(card, replaceDiff(dec.text, text));
+        if (dec) {
+          const d = replaceDiff(dec.text, text);
+          const longLines = d.longLines;
+          delete d.longLines;
+          Object.assign(card, d);
+          // The card says what it leaves out: lines that did not fit, and lines cut short.
+          const more = [];
+          if (d.diffCut) more.push(CUT_ROWS_WARNING);
+          if (longLines) more.push(CUT_LINES_WARNING);
+          if (more.length) card.warnings = (card.warnings || []).concat(more);
+        }
       } catch (e) { /* no diff: the card shows the new text */ }
     }
     return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
@@ -1078,6 +1152,8 @@ async function editFileTool(args, ctx, opts) {
   let note = "";
   let label = enc.label;
   const warnings = [];
+  const runs = codeWarning(t.code);
+  if (runs) warnings.push(runs);
   if (!out) {
     out = encode(result, UTF8);
     label = "UTF-8";
@@ -1085,6 +1161,7 @@ async function editFileTool(args, ctx, opts) {
     warnings.push(UTF8_WARNING);
   }
 
+  const shownDiff = diffLines(text, hits[0][0], hits[0][1], put);
   const card = {
     tool: "edit_file",
     action: "Edit",
@@ -1092,8 +1169,14 @@ async function editFileTool(args, ctx, opts) {
     count: use.length,
     encoding: label,
     oldEncoding: enc.label,
-    diff: diffLines(text, hits[0][0], hits[0][1], put),
+    diff: shownDiff.rows,
   };
+  // The card says what it leaves out: lines that did not fit, and lines cut short.
+  if (shownDiff.cut) {
+    card.diffCut = shownDiff.cut;
+    warnings.push(CUT_ROWS_WARNING);
+  }
+  if (shownDiff.longLines) warnings.push(CUT_LINES_WARNING);
   if (warnings.length) card.warnings = warnings;
   if (opts.mode === "check") return Object.assign(ok("", "Edit " + t.name), { card, expect: expectOf(t.st, t.target) });
 
@@ -1130,8 +1213,37 @@ function notFoundMessage(text, oldText, file) {
   return msg;
 }
 
+// A line for the approval card. A line longer than the card shows (CARD_LINE_CHARS) is cut,
+// and the cut says so, with how many characters it left out; so the user never sees a line
+// that looks whole when it is not. focus is where the line starts to differ from the one it is
+// compared with: the part shown starts a little before it, so a change far into a long line
+// (minified JSON, a CSV row) is on the card. Returns { text, cut }.
+const CARD_LINE_CHARS = 2000;
+function cardLine(s, focus) {
+  s = String(s);
+  if (s.length <= CARD_LINE_CHARS) return { text: s, cut: false };
+  let from = focus > CARD_LINE_CHARS - 200 ? focus - 100 : 0;
+  if (from > 0 && from < s.length) from = ft.safeStart(s, from);
+  const part = ft.cutAt(s.slice(from), CARD_LINE_CHARS);
+  const after = s.length - from - part.length;
+  return {
+    text: (from > 0 ? "[... " + from.toLocaleString("en-US") + " characters] " : "") + part +
+      (after > 0 ? " [... " + after.toLocaleString("en-US") + " more characters]" : ""),
+    cut: true,
+  };
+}
+
+const CUT_LINES_WARNING = "Some lines are longer than the card can show, so only part of each is shown, with a marker " +
+  "where the rest is. Open \"Arguments as sent\" to see more of it, or deny if that is not enough to decide.";
+const CUT_ROWS_WARNING = "Not all of this change is shown: the card has room for only some of the lines, and a marker says " +
+  "how many are not shown. Open \"Arguments as sent\" to see more of it, or deny if that is not enough to decide.";
+
 // The changed lines for the approval card: a few lines before, the old lines with "-", the
-// new ones with "+", a few after. start and end are where old_text is in text.
+// new ones with "+", a few after. start and end are where old_text is in text. The rows are
+// limited (WRITE_LIMITS.diffLines): when the old and the new lines do not both fit, each
+// side gets about half, so that the new lines are never left out because the old ones came
+// first, and a marker row says how many lines of a side are left out. Returns { rows, cut,
+// longLines }: the rows, how many lines are not shown, and how many shown lines are cut short.
 function diffLines(text, start, end, put) {
   const before = text.slice(0, start);
   const startLine = before.split("\n").length;
@@ -1141,13 +1253,41 @@ function diffLines(text, start, end, put) {
   const newBlock = text.slice(lineStart, start) + put + text.slice(end, lineEndAt === -1 ? text.length : lineEndAt);
   const strip = (l) => (l.endsWith("\r") ? l.slice(0, -1) : l);
   const all = ft.splitLines(text);
-  const out = [];
-  for (let n = Math.max(1, startLine - 2); n < startLine; n++) out.push({ n, t: " ", text: all[n - 1] });
-  oldBlock.split("\n").forEach((l, k) => out.push({ n: startLine + k, t: "-", text: strip(l) }));
-  newBlock.split("\n").forEach((l) => out.push({ n: null, t: "+", text: strip(l) }));
-  const oldEnd = startLine + oldBlock.split("\n").length - 1;
-  for (let n = oldEnd + 1; n <= Math.min(all.length, oldEnd + 2); n++) out.push({ n, t: " ", text: all[n - 1] });
-  return out.slice(0, WRITE_LIMITS.diffLines).map((d) => ({ n: d.n, t: d.t, text: ft.cutAt(String(d.text), 2000) }));
+  const column = start - lineStart; // where the change starts in the first line of both blocks
+  const head = [];
+  for (let n = Math.max(1, startLine - 2); n < startLine; n++) head.push({ n, t: " ", text: all[n - 1] });
+  const olds = oldBlock.split("\n").map((l, k) => ({ n: startLine + k, t: "-", text: strip(l), focus: k ? 0 : column }));
+  const news = newBlock.split("\n").map((l, k) => ({ n: null, t: "+", text: strip(l), focus: k ? 0 : column }));
+  const oldEnd = startLine + olds.length - 1;
+  const tail = [];
+  for (let n = oldEnd + 1; n <= Math.min(all.length, oldEnd + 2); n++) tail.push({ n, t: " ", text: all[n - 1] });
+
+  // How many rows each side may use.
+  const budget = Math.max(2, WRITE_LIMITS.diffLines - head.length - tail.length);
+  let shareOld = olds.length;
+  let shareNew = news.length;
+  if (olds.length + news.length > budget) {
+    if (olds.length <= budget / 2) { shareNew = budget - olds.length; }
+    else if (news.length <= budget / 2) { shareOld = budget - news.length; }
+    else { shareOld = Math.floor(budget / 2); shareNew = budget - shareOld; }
+  }
+  let hidden = 0;
+  const side = (rows, share, what) => {
+    if (rows.length <= share) return rows;
+    const shown = rows.slice(0, Math.max(0, share - 1));
+    const left = rows.length - shown.length;
+    hidden += left;
+    shown.push({ n: null, t: " ", text: "[... " + left.toLocaleString("en-US") + " more " + what + " lines]", marker: true });
+    return shown;
+  };
+  const out = head.concat(side(olds, shareOld, "removed"), side(news, shareNew, "added"), tail);
+  let longLines = 0;
+  const rows = out.map((d) => {
+    const c = d.marker ? { text: d.text, cut: false } : cardLine(d.text, d.focus || 0);
+    if (c.cut) longLines++;
+    return { n: d.n, t: d.t, text: c.text };
+  });
+  return { rows, cut: hidden, longLines };
 }
 
 // What write_file changes in a file it replaces, for the approval card: the lines that differ,
@@ -1203,16 +1343,43 @@ function replaceDiff(oldText, newText) {
     if (o[0] === " ") return;
     for (let x = Math.max(0, k - 2); x <= Math.min(all.length - 1, k + 2); x++) near[x] = true;
   });
+  // A removed line and the added line that takes its place (the k-th "-" and the k-th "+" of a
+  // run of "-" followed by a run of "+") start to differ at some column; a line too long for
+  // the card is shown from there, so that the change is on the card.
+  const focus = new Array(all.length).fill(0);
+  for (let k = 0; k < all.length;) {
+    if (all[k][0] !== "-") { k++; continue; }
+    let e1 = k;
+    while (e1 < all.length && all[e1][0] === "-") e1++;
+    let e2 = e1;
+    while (e2 < all.length && all[e2][0] === "+") e2++;
+    for (let x = 0; x < Math.min(e1 - k, e2 - e1); x++) {
+      const p = String(all[k + x][2]);
+      const q = String(all[e1 + x][2]);
+      let c = 0;
+      while (c < p.length && c < q.length && p.charCodeAt(c) === q.charCodeAt(c)) c++;
+      focus[k + x] = c;
+      focus[e1 + x] = c;
+    }
+    k = e2;
+  }
   const out = [];
+  const isCut = []; // for each row of out: whether its text was cut short
   let gap = false;
   all.forEach((o, k) => {
     if (!near[k]) { gap = true; return; }
-    if (gap && out.length) out.push({ n: null, t: " ", text: "..." });
+    if (gap && out.length) { out.push({ n: null, t: " ", text: "..." }); isCut.push(false); }
     gap = false;
-    out.push({ n: o[1] === null ? null : o[1] + 1, t: o[0], text: ft.cutAt(String(o[2]), 2000) });
+    const c = cardLine(o[2], focus[k]);
+    out.push({ n: o[1] === null ? null : o[1] + 1, t: o[0], text: c.text });
+    isCut.push(c.cut);
   });
   const cut = Math.max(0, out.length - WRITE_LIMITS.diffLines);
-  return { diff: out.slice(0, WRITE_LIMITS.diffLines), diffCut: cut };
+  const res = { diff: out.slice(0, WRITE_LIMITS.diffLines), diffCut: cut };
+  // Only the lines that are on the card count.
+  const longLines = isCut.slice(0, WRITE_LIMITS.diffLines).filter(Boolean).length;
+  if (longLines) res.longLines = longLines;
+  return res;
 }
 
 // ---------- write_docx ----------
@@ -1220,6 +1387,11 @@ function replaceDiff(oldText, newText) {
 const DOCX_WRITE_LIMITS = {
   contentChars: 1000000, // the text of one write_docx call
 };
+// What replacing a Word document loses: the new one is made from plain text alone.
+const DOCX_LOST = "The old document's formatting, images and tables, its comments and its tracked changes are lost: " +
+  "the new one is made from this text alone.";
+// The line docx.readDocx adds when it cuts a long document.
+const DOCX_CUT_MARK = /\n?\[\.\.\. the document is longer than this tool reads \.\.\.\]$/;
 
 async function writeDocxTool(args, ctx, opts) {
   const docx = require("./docx");
@@ -1229,7 +1401,7 @@ async function writeDocxTool(args, ctx, opts) {
   const overwrite = boolArg(pick(args, KEYS.overwrite));
   if (t.st && !overwrite) {
     throw new ToolError("The file " + t.target + " already exists (" + fmtSize(t.st.size) + "). To replace all of it, call write_docx " +
-      "again with overwrite: true; to read it first, use read_docx.");
+      "again with overwrite: true; to read it first, use read_docx. " + DOCX_LOST);
   }
   if (t.st && t.st.size > WRITE_LIMITS.replaceFileBytes) {
     throw new ToolError(t.target + " is " + fmtSize(t.st.size) + ", too large to replace with write_docx.");
@@ -1247,8 +1419,31 @@ async function writeDocxTool(args, ctx, opts) {
     throw new ToolError("The document built from that text could not be read back (" +
       String((e && e.message) || e) + "), so nothing was written.");
   }
-  const lines = back.text ? back.text.split("\n") : [];
-  const paragraphs = lines.filter((l) => l.trim()).length;
+  // The paragraphs written, as the reader counts them before it cuts a long document (the text
+  // it returns stops at 20,000 paragraphs or 400,000 characters; read_docx shows no more).
+  const readBack = (back.text || "").replace(DOCX_CUT_MARK, "");
+  const readable = readBack ? readBack.split("\n").filter((l) => l.trim()).length : 0;
+  const paragraphs = Number.isInteger(back.paragraphs) ? back.paragraphs : readable;
+  // Every line of the text that is not blank (once the characters XML cannot hold are dropped, as
+  // the builder does) is a paragraph that the reader must find again. A document that comes back
+  // with another number of them lost or gained text on the way, and is not written. (This is
+  // the reader's own count, made before it cuts a long document; the note a cut adds is not a
+  // paragraph.) buildDocx drops those characters from the whole text before it reads the
+  // list and heading markers, so a line of only a marker and such characters is still one
+  // paragraph (the marker itself): count it the same way here. Were the order the other way
+  // round, the line would come back empty and every such write would be refused (the test
+  // "a line of only a list or heading marker" fails then).
+  const xml = require("./xml");
+  const lines = content.split(/\r\n?|[\n\v\f]/).filter((l) => xml.clean(l).trim()).length;
+  if (paragraphs !== lines) {
+    throw new ToolError("The document built from that text could not be read back (it has " + fmtNum(paragraphs) + " paragraphs, but the text has " +
+      fmtNum(lines) + " that are not blank), so nothing was written.");
+  }
+  const warnings = [];
+  if (t.st) warnings.push("This document is replaced by a new one made from the text below. " + DOCX_LOST);
+  if (readable < paragraphs) {
+    warnings.push("The document has " + fmtNum(paragraphs) + " paragraphs, but read_docx shows only the first " + fmtNum(readable) + " of them.");
+  }
 
   const action = t.st ? "Replace" : "Create";
   const card = {
@@ -1264,6 +1459,7 @@ async function writeDocxTool(args, ctx, opts) {
     previewCut: content.length > WRITE_LIMITS.previewChars ? content.length - ft.cutAt(content, WRITE_LIMITS.previewChars).length : 0,
   };
   if (t.folder.missing.length) card.newFolders = true;
+  if (warnings.length) card.warnings = warnings;
   if (opts.mode === "check") return Object.assign(ok("", action + " " + t.name), { card, expect: expectOf(t.st, t.target) });
 
   checkExpect(opts.expect, t.st, t.target);
@@ -1302,7 +1498,8 @@ async function writeDocxTool(args, ctx, opts) {
     }
   }
   const what = (t.st ? "Replaced " : "Created ") + target + " (" + fmtSize(buf.length) + ", " + plural(paragraphs, "paragraph") + ").";
-  const text2 = what + (saved ? "\nThe previous version was saved as " + saved + "." : "");
+  const text2 = what + (readable < paragraphs ? "\nNote: read_docx shows only the first " + fmtNum(readable) + " of them." : "") +
+    (saved ? "\nThe previous version was saved as " + saved + "." : "");
   return ok(text2, (t.st ? "Replaced " : "Created ") + path.basename(target) + " (" + fmtSize(buf.length) + ")");
 }
 
@@ -1315,8 +1512,9 @@ async function runWriteTool(name, args, opts) {
   const o = opts || {};
   const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
   let r;
+  let ctx = null;
   try {
-    const ctx = await ft.prepareContext(o);
+    ctx = await ft.prepareContext(o);
     await markWritable(ctx, o);
     if (!ctx.roots.some((x) => x.writable)) throw noWriteFolders();
     if (officeWrite.NAMES.includes(name)) r = await officeWrite.run(name, a, ctx, o, INTERNALS);
@@ -1327,7 +1525,10 @@ async function runWriteTool(name, args, opts) {
   } catch (e) {
     r = failure(e);
   }
-  const res = { ok: r.ok, text: wellFormed(String(r.text)), summary: wellFormed(String(r.summary || "")) };
+  // A call that failed says which chosen folders were left out of it: the cause may be one of them
+  // ("outside the folders you may write to", "no folder you may write to").
+  const left = r.ok ? "" : ft.skippedNote(ctx);
+  const res = { ok: r.ok, text: wellFormed(String(r.text) + (left ? "\n[" + left + "]" : "")), summary: wellFormed(String(r.summary || "")) };
   if (r.card) res.card = JSON.parse(JSON.stringify(r.card, (k, v) => (typeof v === "string" ? wellFormed(v) : v)));
   if (r.expect) res.expect = r.expect;
   return res;

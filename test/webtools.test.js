@@ -112,6 +112,10 @@ const routes = {
   "/to-badport": redirect("http://127.0.0.1:25/"),
   "/to-creds": redirect(() => "http://user:pw@127.0.0.1:" + port + "/page"),
   "/to-name": redirect(() => "http://evil.example:" + port + "/page"),
+  // The same site under its other name (www. or none), and a hop to the same site that leads on.
+  "/to-www": redirect(() => "http://www.site.example:" + port + "/page"),
+  "/to-apex": redirect(() => "http://site.example:" + port + "/page"),
+  "/to-www-name": redirect(() => "http://www.site.example:" + port + "/to-name"),
   "/to-data": redirect("data:text/html,<p>x</p>"),
   "/to-js": redirect("javascript:alert(1)"),
   // An absolute URL with the scheme "localhost", not a host and a port. (Read as a host, it
@@ -714,11 +718,12 @@ test("every redirect hop is checked again: scheme, credentials, port and address
     assert.match(r.text, re, p);
     assert.ok(r.text.includes("(" + base + p + " redirected to "), r.text);
   }
-  // A host name met in a redirect is looked up and checked like any other.
+  // A redirect to another host name is not followed at all (see the tests on other sites below),
+  // so that name is not even looked up.
   const lookup = stubLookup({ "evil.example": ["192.168.1.10"] });
   const r = await get("/to-name", Object.assign({ lookup }, only127));
-  assert.match(r.text, /^Error: Refused: evil\.example is on this computer/);
-  assert.equal(lookup.calls.length, 1);
+  assert.match(r.text, /^Error: http:\/\/127\.0\.0\.1:\d+\/to-name redirected to http:\/\/evil\.example:\d+\/page, a different site/);
+  assert.equal(lookup.calls.length, 0);
   assert.equal(seen.filter((s) => s.url === "/page" && s.headers.host !== "127.0.0.1:" + port).length, 0);
 });
 
@@ -1193,4 +1198,107 @@ test("links stay fast under a huge <base> or a long page address, and resolve as
   // Under a long <base>, a link whose target would be over linkUrlChars keeps only its text.
   assert.equal(md("<base href=\"https://x.org/" + "x".repeat(3000) + "/\"><a href=rel>rel</a> <a href=\"https://x.org/a\">abs</a> " +
     "<a href=\"//y.org/p\">proto</a> <a href=/q>root</a>"), "rel [abs](https://x.org/a) [proto](https://y.org/p) [root](https://x.org/q)");
+});
+
+// ---------- audit fixes: a redirect to another site is the model's to ask for ----------
+
+const SITES = (extra) => stubLookup(Object.assign({
+  "site.example": ["127.0.0.1"], "www.site.example": ["127.0.0.1"], "evil.example": ["127.0.0.1"],
+}, extra));
+const ONLY127 = { allowPrivate: (ip) => ip === "127.0.0.1" };
+
+test("a redirect to another site is not followed: the model is told the address and must ask for it", NET, async () => {
+  const lookup = SITES();
+  const mark = seen.length;
+  const from = "http://site.example:" + port + "/to-name";
+  const to = "http://evil.example:" + port + "/page";
+  const r = await get("/to-name", Object.assign({ lookup }, ONLY127), { url: from });
+  assert.equal(r.ok, false);
+  assert.equal(r.text, "Error: " + from + " redirected to " + to + ", a different site, so it was not fetched. " +
+    "To read that page, call fetch_url again with that address.");
+  assert.equal(r.summary, "Redirected to evil.example");
+  assert.deepEqual(seen.slice(mark).map((s) => s.url), ["/to-name"], "only the first site was asked");
+  assert.deepEqual(lookup.calls.map((c) => c.host), ["site.example"], "the other site was not even looked up");
+  assert.equal(r.finalUrl, undefined);
+
+  // The answer to a call that names the new address is the page itself.
+  const again = await get("/page", Object.assign({ lookup }, ONLY127), { url: "http://evil.example:" + port + "/page" });
+  assert.equal(again.ok, true, again.text);
+});
+
+test("the site a redirect is compared with is the one the call named, hop after hop", NET, async () => {
+  const lookup = SITES();
+  const mark = seen.length;
+  // site.example -> www.site.example (the same site) -> evil.example (another one).
+  const r = await get("/to-www-name", Object.assign({ lookup }, ONLY127), { url: "http://site.example:" + port + "/to-www-name" });
+  assert.equal(r.ok, false);
+  assert.match(r.text, /^Error: http:\/\/www\.site\.example:\d+\/to-name redirected to http:\/\/evil\.example:\d+\/page, a different site/);
+  assert.deepEqual(seen.slice(mark).map((s) => s.url), ["/to-www-name", "/to-name"]);
+  assert.ok(!lookup.calls.some((c) => c.host === "evil.example"));
+});
+
+test("a redirect between a site and its www. name is the same site, and is followed", NET, async () => {
+  const lookup = SITES();
+  let r = await get("/to-www", Object.assign({ lookup }, ONLY127), { url: "http://site.example:" + port + "/to-www" });
+  assert.equal(r.ok, true, r.text);
+  assert.equal(r.finalUrl, "http://www.site.example:" + port + "/page");
+  r = await get("/to-apex", Object.assign({ lookup }, ONLY127), { url: "http://www.site.example:" + port + "/to-apex" });
+  assert.equal(r.ok, true, r.text);
+  assert.equal(r.finalUrl, "http://site.example:" + port + "/page");
+});
+
+test("a hop to the same site is checked again, so a name that now points somewhere private is refused", NET, async () => {
+  // The first lookup answers with the test server; the second, for the next hop, with a LAN address.
+  const lookup = stubLookup((host, n) => (n === 1 ? ["127.0.0.1"] : ["10.0.0.1"]));
+  const mark = seen.length;
+  const from = "http://site.example:" + port + "/r/1";
+  const r = await get("/r/1", Object.assign({ lookup }, ONLY127), { url: from });
+  assert.equal(r.ok, false);
+  assert.match(r.text, /^Error: Refused: site\.example is on this computer or a private network/);
+  assert.ok(r.text.includes("(" + from + " redirected to http://site.example:" + port + "/r/0.)"), r.text);
+  assert.deepEqual(seen.slice(mark).map((s) => s.url), ["/r/1"]);
+});
+
+// The same guard with the adapters faked, so that it is tested on every machine (a CI runner
+// has only private addresses, and the test above skips itself there).
+test("the own-address guard, with fake adapters: own addresses, /24 and /64 networks, and wide ones by address only", NET, async (t) => {
+  const real = os.networkInterfaces;
+  t.after(() => { os.networkInterfaces = real; });
+  os.networkInterfaces = () => ({
+    eth0: [
+      { address: "93.184.216.34", family: "IPv4", internal: false, cidr: "93.184.216.34/24" },
+      { address: "2606:4700:4700::1111", family: "IPv6", internal: false, cidr: "2606:4700:4700::1111/64" },
+    ],
+    wide4: [{ address: "45.10.20.30", family: "IPv4", internal: false, cidr: "45.10.20.30/15" }],
+    wide6: [{ address: "2a00:1450:4001::2", family: "IPv6", internal: false, cidr: "2a00:1450:4001::2/47" }],
+    lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, cidr: "127.0.0.1/8" }],
+  });
+  const refusedAt = (url) => assert.throws(() => w.checkUrl(url), { message: REFUSED }, url);
+  const allowedAt = (url) => assert.doesNotThrow(() => w.checkUrl(url), url);
+  // The adapter's own address, and the rest of its network, are refused...
+  refusedAt("http://93.184.216.34/");
+  refusedAt("http://93.184.216.200/");
+  refusedAt("http://[::ffff:93.184.216.35]/");
+  refusedAt("http://[2606:4700:4700::1111]/");
+  refusedAt("http://[2606:4700:4700::2222]/");
+  refusedAt("http://[2606:4700:4700:0:1:2:3:4]/");
+  // ...and the next network over is public, so it is not.
+  allowedAt("http://93.184.217.1/");
+  allowedAt("http://[2606:4700:4701::1]/");
+  // A network wider than /16 (IPv4) or /48 (IPv6) is not taken as "local": only the address.
+  refusedAt("http://45.10.20.30/");
+  allowedAt("http://45.10.20.31/");
+  allowedAt("http://45.11.0.1/");
+  refusedAt("http://[2a00:1450:4001::2]/");
+  allowedAt("http://[2a00:1450:4001::3]/");
+
+  // A host name that points there is refused too, before any connection.
+  const before = seen.length;
+  for (const answer of [["93.184.216.34"], ["93.184.216.99"], ["2606:4700:4700::abcd"], ["93.184.217.1", "93.184.216.7"]]) {
+    const lookup = stubLookup({ "my-pc.example": answer });
+    const r = await w.fetchUrl({ url: "http://my-pc.example:" + port + "/page" }, { lookup, timeoutMs: 5000 });
+    assert.equal(r.ok, false, answer.join());
+    assert.equal(r.text, "Error: Refused: my-pc.example is on this computer or a private network; fetch_url only reaches public web sites.", answer.join());
+  }
+  assert.equal(seen.length, before, "nothing reached the server");
 });

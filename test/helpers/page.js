@@ -61,11 +61,39 @@ function defaultCheck(req) {
     case "write_docx": {
       const content = String(a.content || "");
       const paragraphs = content.split("\n").filter((l) => l.trim()).length;
-      return pass({
+      const card = {
         tool: "write_docx", action: a.overwrite === true ? "Replace" : "Create", path: given, exists: a.overwrite === true,
         oldSize: a.overwrite === true ? 120 : 0, newSize: content.length, newLines: paragraphs,
-        preview: content, previewCut: 0,
-      }, a.overwrite === true ? now(given) : { exists: false, path: given });
+        encoding: "Office Open XML", preview: content, previewCut: 0,
+      };
+      if (a.overwrite === true) card.warnings = ["This document is replaced by a new one made from the text below."];
+      return pass(card, a.overwrite === true ? now(given) : { exists: false, path: given });
+    }
+    // The other Office tools (officetools.js, officewrite.js), as their checks give them. Additive.
+    case "read_xlsx": {
+      if (!given) return fail("A path is needed.", "A path is needed.");
+      const card = { tool: req.name, path: given, folders: null };
+      if (typeof a.sheet === "string" && a.sheet) card.sheet = a.sheet;
+      if (typeof a.range === "string" && a.range) card.range = a.range;
+      return pass(card, shown);
+    }
+    case "read_pptx": {
+      if (!given) return fail("A path is needed.", "A path is needed.");
+      const card = { tool: req.name, path: given, folders: null };
+      if (Number(a.slide)) card.slide = Number(a.slide);
+      card.start = Number(a.start_line) || null;
+      card.end = Number(a.end_line) || null;
+      return pass(card, shown);
+    }
+    case "write_xlsx":
+    case "write_pptx": {
+      const text = String(a.content || "");
+      const card = {
+        tool: req.name, action: a.overwrite === true ? "Replace" : "Create", path: given, exists: a.overwrite === true,
+        oldSize: a.overwrite === true ? 120 : 0, newSize: text.length, detail: "1 sheet", preview: text, previewCut: 0,
+      };
+      if (a.overwrite === true) card.warnings = ["This file is replaced by a new one made from the text below."];
+      return pass(card, a.overwrite === true ? now(given) : { exists: false, path: given });
     }
     case "edit_file":
       return pass({
@@ -176,7 +204,8 @@ async function load(opts = {}) {
     const backups = clone(opts.backups || []);
     diskFiles = files;
     api.storage = {
-      load: () => ({ dir: "C:\\data\\chats", backups: "C:\\data\\chat-backups", notice: disk.notice, ...files }),
+      // unreadable: the keys of a file that is there but could not be read, as store.js load() names them (opts.disk.unreadable).
+      load: () => ({ dir: "C:\\data\\chats", backups: "C:\\data\\chat-backups", notice: disk.notice, unreadable: clone(disk.unreadable || []), ...files }),
       save: async (key, text) => {
         log.saves.push({ key, text });
         if (opts.saveFails) return { ok: false, error: opts.saveFails };

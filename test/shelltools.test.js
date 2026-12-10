@@ -1013,16 +1013,28 @@ test("the command does not get NODE_OPTIONS, ELECTRON_RUN_AS_NODE or the variabl
   assert.equal(body(r), sh("[][][yes][]\n[%LOCAL_LLM_CHAT_COMMAND%]", "[][][yes][]"));
 });
 
+// A command that writes the PID of its shell to a file, then sleeps: whether the shell is gone,
+// and how soon, tells a kill from a run that merely stopped waiting (which would end only after
+// the limit and killWaitMs).
+const sleepingShell = (file) => sh(
+  "Set-Content -LiteralPath " + psq(file) + " -Value $PID; Write-Output before; Start-Sleep -Seconds 30",
+  "echo $$ > " + shq(file) + "; echo before; sleep 30");
+
 test("a time limit stops a command that runs too long", { timeout: 30000 }, async () => {
-  const { r, ms } = await timed({ command: sh("Write-Output before; Start-Sleep -Seconds 30", "echo before; sleep 30"), timeout_seconds: 1 });
+  const file = pidFile("limit-shell.pid");
+  const { r, ms } = await timed({ command: sleepingShell(file), timeout_seconds: 3 });
   assert.equal(r.ok, false);
   assert.equal(r.timedOut, true);
   assert.equal(r.stopped, undefined);
   assert.equal(r.exitCode, undefined);
   // A slow start can leave no output before the limit.
-  assert.match(r.text, /^Stopped after 1 second \(the time limit\)\. Output so far:\n(before|\(no output\))$/);
-  assert.equal(r.summary, "Timed out after 1 s");
-  assert.ok(ms >= 900 && ms < 7000, ms + " ms");
+  assert.match(r.text, /^Stopped after 3 seconds \(the time limit\)\. Output so far:\n(before|\(no output\))$/);
+  assert.equal(r.summary, "Timed out after 3 s");
+  // The shell was killed, and at once: not left to run while the result waited for killWaitMs.
+  assert.ok(ms >= 2900 && ms < 3000 + SHELL_LIMITS.killWaitMs - 1500, ms + " ms");
+  const pid = readPid(file);
+  assert.ok(pid > 0, "the command did not write its shell's PID");
+  assert.ok(await waitFor(() => !isAlive(pid), 5000), "process " + pid + " is still running");
 });
 
 test("the time limit kills the whole process tree", { timeout: 40000 }, async () => {
@@ -1058,9 +1070,10 @@ test("cancel kills the whole process tree", { timeout: 40000 }, async () => {
 });
 
 test("cancel: during a sleep, at once, twice, and after the end", { timeout: 40000 }, async () => {
-  const long = sh("Write-Output before; Start-Sleep -Seconds 30", "echo before; sleep 30");
-  const h = st.runCommand({ command: long }, { defaultCwd: base });
-  await sleep(700);
+  const file = pidFile("cancel-sleep.pid");
+  const h = st.runCommand({ command: sleepingShell(file) }, { defaultCwd: base });
+  assert.ok(await waitFor(() => readPid(file) > 0, 15000), "the command did not start");
+  const pid = readPid(file);
   let t0 = Date.now();
   h.cancel();
   h.cancel();
@@ -1068,17 +1081,25 @@ test("cancel: during a sleep, at once, twice, and after the end", { timeout: 400
   assert.equal(r.stopped, true);
   assert.match(r.text, /^Stopped by the user\. Output so far:\n/);
   assert.equal(r.summary, "Stopped");
-  assert.ok(Date.now() - t0 < 7000);
+  // The shell was killed, and at once: not left to run while the result waited for killWaitMs.
+  assert.ok(Date.now() - t0 < SHELL_LIMITS.killWaitMs - 1500, (Date.now() - t0) + " ms");
+  assert.ok(await waitFor(() => !isAlive(pid), 5000), "process " + pid + " is still running");
   h.cancel(); // after the end: nothing happens
 
-  // At once, before the shell has had a chance to start.
-  const h2 = st.runCommand({ command: long }, { defaultCwd: base });
+  // At once, before the shell has had a chance to start: no shell is started at all, not even
+  // later, when the folder has been looked at.
+  const never = pidFile("cancel-at-once.pid");
+  const h2 = st.runCommand({ command: sleepingShell(never) }, { defaultCwd: base });
   h2.cancel();
   t0 = Date.now();
   const r2 = shape(await h2.promise);
   assert.equal(r2.stopped, true);
   assert.match(r2.text, /^Stopped by the user\. Output so far:\n/);
-  assert.ok(Date.now() - t0 < 7000);
+  assert.ok(Date.now() - t0 < SHELL_LIMITS.killWaitMs - 1500, (Date.now() - t0) + " ms");
+  await sleep(3000); // long enough for a shell started late to have written its PID
+  const late = readPid(never);
+  if (late > 0) { try { process.kill(late, "SIGKILL"); } catch (e) { /* gone */ } }
+  assert.equal(late, 0, "a shell was started after the run had been stopped (PID " + late + ")");
 
   // After a run that ended by itself, cancel changes nothing.
   const h3 = st.runCommand({ command: sh("Write-Output done", "echo done") }, { defaultCwd: base });
@@ -1147,4 +1168,213 @@ test("Windows PowerShell 5.1 follows the same rules", { ...ps51Only, timeout: 60
     // Errors come as text, not as CLIXML.
     assert.ok(!r.text.includes("CLIXML"), r.text);
   });
+});
+
+// ---------- audit fixes: Windows PowerShell 5.1's own habits, and programs that do not speak UTF-8 ----------
+
+// Hebrew, an accented letter and an em dash, built here so that no editor can change them.
+const E_ACUTE = String.fromCharCode(0xe9);
+const SHALOM = String.fromCharCode(0x5e9, 0x5dc, 0x5d5, 0x5dd);
+const HEB = SHALOM + " caf" + E_ACUTE + " " + String.fromCharCode(0x2014) + " x";
+const FFFD = String.fromCharCode(0xfffd);
+
+// A program's stderr merged by 2>&1 is a failure to Windows PowerShell 5.1 even when the program
+// exited 0, and each line of it prints as six lines of error record. Both shells must give the
+// program's own exit code and its plain text.
+const STDERR_CASES = sh(
+  [
+    ["cmd /c \"echo done & echo a warning 1>&2\" 2>&1", 0, "done\na warning"],
+    ["cmd /c \"echo only stderr 1>&2\" 2>&1", 0, "only stderr"],
+    ["cmd /c \"echo bad 1>&2 & exit 3\" 2>&1", 3, "bad"],
+    ["cmd /c \"echo w 1>&2\" 2>&1; Get-Item " + psq(path.join(base, "missing-1.txt")), 1, null],
+    ["Get-Item " + psq(path.join(base, "missing-2.txt")) + "; cmd /c \"echo w 1>&2\" 2>&1", 0, null],
+    // Two or more lines on stderr: Windows PowerShell 5.1 then names the latest error record
+    // NativeCommandErrorMessage, not NativeCommandError (git push, pip, npm and docker do this).
+    ["cmd /c \"echo a 1>&2 & echo b 1>&2\" 2>&1", 0, "a\nb"],
+    ["cmd /c \"echo a 1>&2 & echo b 1>&2 & echo c 1>&2\" 2>&1", 0, "a\nb\nc"],
+    ["cmd /c \"echo out & echo a 1>&2 & echo b 1>&2 & echo c 1>&2\" 2>&1", 0, "out\na\nb\nc"],
+    ["cmd /c \"echo a 1>&2 & echo b 1>&2 & exit 3\" 2>&1", 3, "a\nb"],
+    ["cmd /c \"echo a 1>&2 & echo b 1>&2\" 2>&1; Get-Item " + psq(path.join(base, "missing-3.txt")), 1, null],
+  ],
+  [
+    ["sh -c 'echo done; echo a warning 1>&2' 2>&1", 0, "done\na warning"],
+    ["sh -c 'echo bad 1>&2; exit 3' 2>&1", 3, "bad"],
+    ["sh -c 'echo a 1>&2; echo b 1>&2; echo c 1>&2' 2>&1", 0, "a\nb\nc"],
+  ]);
+
+function checkStderrCase(r, [command, code, text]) {
+  assert.equal(r.exitCode, code, command + "\n" + r.text);
+  assert.equal(r.ok, code === 0, command);
+  if (text === null) return;
+  // cmd's echo leaves a space at the end of each line.
+  assert.equal(body(r).replace(/ +$/gm, ""), text, command);
+  assert.ok(!/NativeCommandError|CategoryInfo|At line:/.test(r.text), command + "\n" + r.text);
+}
+
+test("a program that writes to stderr under 2>&1 keeps its own exit code and a plain text", { timeout: 60000 }, async () => {
+  const results = await Promise.all(STDERR_CASES.map(([command]) => run({ command })));
+  results.forEach((r, i) => checkStderrCase(r, STDERR_CASES[i]));
+});
+
+test("Windows PowerShell 5.1: stderr under 2>&1 is no failure, and prints as plain text", { ...ps51Only, timeout: 60000 }, async () => {
+  const shell = { exe: PS51, kind: "powershell" };
+  const results = await Promise.all(STDERR_CASES.map(([command]) => run({ command }, { shell })));
+  results.forEach((r, i) => checkStderrCase(r, STDERR_CASES[i]));
+  // The failure that is real still is one: a cmdlet that fails after the program.
+  assert.match(results[3].text, /Cannot find path/);
+});
+
+test("Windows PowerShell 5.1: a Write-Error does not quote the whole command, or the line this app adds", { ...ps51Only, timeout: 60000 }, async () => {
+  const shell = { exe: PS51, kind: "powershell" };
+  const command = ["$items = 1..3", "foreach ($i in $items) {", "  Write-Error \"bad $i\"", "}", "Write-Output finished"].join("\n");
+  const r = await run({ command }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  for (const k of [1, 2, 3]) assert.ok(r.text.includes("bad " + k), "bad " + k + "\n" + r.text);
+  assert.ok(r.text.includes("finished"), r.text);
+  assert.ok(!r.text.includes("foreach ($i in $items)"), "the command is not repeated:\n" + r.text);
+  assert.ok(!r.text.includes("__llmchat_ok"), "nothing of this app's own lines:\n" + r.text);
+  // What an error costs does not grow with the length of the command (it did: the whole
+  // command came back with each of them).
+  const padded = await run({ command: "# " + "x".repeat(3000) + "\n" + command }, { shell });
+  assert.equal(padded.exitCode, 0, padded.text);
+  assert.ok(Math.abs(padded.text.length - r.text.length) < 60, r.text.length + " characters, and " + padded.text.length + " with a longer command");
+  // The command's own exit still ends the run with its code and its output.
+  const exit = await run({ command: "Write-Output a; exit 4" }, { shell });
+  assert.equal(exit.exitCode, 4);
+  assert.equal(body(exit), "a");
+});
+
+test("Windows PowerShell 5.1: files are read and written as UTF-8, and curl needs no -UseBasicParsing", { ...ps51Only, timeout: 60000 }, async (t) => {
+  const shell = { exe: PS51, kind: "powershell" };
+  const dir = path.join(base, "enc51");
+  fs.mkdirSync(dir);
+  // A UTF-8 file with no byte order mark, as write_file makes one.
+  fs.writeFileSync(path.join(dir, "u8.txt"), HEB, "utf8");
+  // Get-Content shows what is in the file, not mojibake.
+  let r = await run({ command: "Get-Content -LiteralPath u8.txt", cwd: dir }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.equal(body(r), HEB);
+  // Set-Content, Add-Content, Out-File, > and Export-Csv keep every letter, as UTF-8.
+  r = await run({
+    command: ["$t = Get-Content -LiteralPath u8.txt", "Set-Content -LiteralPath a.txt -Value $t", "Add-Content -LiteralPath a.txt -Value $t",
+      "$t | Out-File -LiteralPath b.txt", "$t > c.txt", "[pscustomobject]@{ name = $t } | Export-Csv -LiteralPath d.csv -NoTypeInformation"].join("\n"),
+    cwd: dir,
+  }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  for (const f of ["a.txt", "b.txt", "c.txt", "d.csv"]) {
+    const bytes = fs.readFileSync(path.join(dir, f));
+    assert.ok(bytes.slice(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), f + " starts with " + bytes.slice(0, 3).toString("hex"));
+    assert.ok(bytes.toString("utf8").includes(HEB), f + " holds " + JSON.stringify(bytes.toString("utf8")));
+  }
+  assert.equal(fs.readFileSync(path.join(dir, "a.txt"), "utf8").replace(/^\uFEFF/, ""), HEB + "\r\n" + HEB + "\r\n");
+  // An explicit -Encoding still wins over the default.
+  r = await run({ command: "Set-Content -LiteralPath e.txt -Value 'abc' -Encoding Ascii", cwd: dir }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.deepEqual([...fs.readFileSync(path.join(dir, "e.txt"))], [0x61, 0x62, 0x63, 0x0d, 0x0a]);
+  // What the tool text offers for a script or JSON file that another program reads: no byte order mark.
+  r = await run({ command: "[IO.File]::WriteAllText((Join-Path (Get-Location) 'f.json'), '{}')", cwd: dir }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.deepEqual([...fs.readFileSync(path.join(dir, "f.json"))], [0x7b, 0x7d]);
+
+  // Invoke-WebRequest, and curl and wget (its aliases), run without the first-run prompt that
+  // -NonInteractive refuses.
+  const server = http.createServer((req, res) => { res.setHeader("Content-Type", "text/plain"); res.end("pong"); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  const url = "http://127.0.0.1:" + server.address().port + "/";
+  for (const word of ["Invoke-WebRequest", "curl", "wget"]) {
+    r = await run({ command: "(" + word + " " + url + ").Content" }, { shell });
+    assert.equal(r.exitCode, 0, word + "\n" + r.text);
+    assert.equal(body(r), "pong", word);
+  }
+});
+
+test("Windows PowerShell 5.1: an ANSI file reads as U+FFFD with a note that says how to read it, and -Encoding Default does", { ...ps51Only, timeout: 60000 }, async () => {
+  const shell = { exe: PS51, kind: "powershell" };
+  const dir = path.join(base, "ansi51");
+  fs.mkdirSync(dir);
+  // No byte order mark, and a byte that is not UTF-8 (e with an acute accent in code page 1252).
+  fs.writeFileSync(path.join(dir, "ansi.txt"), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0d, 0x0a]));
+  let r = await run({ command: "Get-Content -LiteralPath ansi.txt", cwd: dir }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.ok(r.text.includes("caf" + FFFD), JSON.stringify(r.text));
+  // The note blames the program, or this file: it names the way to read the file as it is.
+  assert.match(r.text, /Get-Content -Encoding Default/);
+  r = await run({ command: "Get-Content -LiteralPath ansi.txt -Encoding Default", cwd: dir }, { shell });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.match(body(r), new RegExp("^caf[^" + FFFD + "]$"));
+  assert.ok(!r.text.includes("not valid UTF-8"), r.text);
+});
+
+test("the tool text for Windows PowerShell 5.1 says its files carry a byte order mark, and the way around it", () => {
+  const d = st.shellSentence("powershell");
+  assert.match(d, /Windows PowerShell 5\.1/);
+  assert.match(d, /byte order mark/);
+  assert.match(d, /-Encoding Default/);
+  assert.match(d, /-Encoding ASCII/);
+  assert.match(d, /WriteAllText/);
+  // PowerShell 7 reads and writes UTF-8 without one; its text says nothing of it.
+  assert.doesNotMatch(st.shellSentence("pwsh"), /byte order mark/);
+  assert.equal(st.shellSentence(), st.shellSentence(st.shellInfo().kind));
+});
+
+test("Windows PowerShell 5.1 runs script files (npm, a venv's Activate.ps1) under the stock Restricted policy", { ...ps51Only, timeout: 60000 }, async () => {
+  const shell = { exe: PS51, kind: "powershell" };
+  fs.writeFileSync(path.join(base, "hello.ps1"), "Write-Output 'hello from a script'\r\n");
+  // A process-scope policy from the environment stands in for the stock one.
+  const env = Object.assign({}, process.env, { PSExecutionPolicyPreference: "Restricted" });
+  const r = await run({ command: ".\\hello.ps1" }, { shell, env });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.equal(body(r), "hello from a script");
+});
+
+test("the command's environment has Python's UTF-8 mode on, unless the user's own says otherwise", { timeout: 30000 }, async () => {
+  const show = sh("Write-Output \"[$env:PYTHONUTF8]\"", "echo \"[$PYTHONUTF8]\"");
+  const keep = Object.assign({}, process.env);
+  delete keep.PYTHONUTF8;
+  delete keep.pythonutf8;
+  let r = await run({ command: show }, { env: keep });
+  assert.equal(body(r), "[1]", r.text);
+  r = await run({ command: show }, { env: Object.assign({}, keep, { PYTHONUTF8: "0" }) });
+  assert.equal(body(r), "[0]", "the user's own setting stays");
+  if (WIN) {
+    r = await run({ command: show }, { env: Object.assign({}, keep, { pythonutf8: "0" }) });
+    assert.equal(body(r), "[0]", "a variable is the same one whatever its case on Windows");
+  }
+});
+
+test("Python prints non-ASCII text through a pipe as UTF-8", { timeout: 60000 }, async (t) => {
+  const { spawnSync } = require("child_process");
+  const py = WIN ? "python" : "python3";
+  const probe = spawnSync(py, ["-c", "print(1)"], { encoding: "utf8" });
+  if (probe.error || probe.status !== 0) { t.skip("no Python on PATH"); return; }
+  const r = await run({ command: py + " -c \"print('caf' + chr(0xe9) + ' ' + chr(0x5e9) + chr(0x5dc))\"" });
+  assert.equal(r.exitCode, 0, r.text);
+  assert.equal(body(r), "caf" + E_ACUTE + " " + String.fromCharCode(0x5e9, 0x5dc));
+});
+
+test("a program that does not write UTF-8 gets a note: the replaced bytes show as U+FFFD, and the model is told", () => {
+  const out = new st.ShellOutput(SHELL_LIMITS.keepChars);
+  const w = out.stream();
+  w.write(Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a])); // "caf" and the cp1252 byte for e with an acute accent
+  w.end();
+  const text = out.render();
+  assert.ok(text.startsWith("caf" + FFFD + "\n"), JSON.stringify(text));
+  assert.match(text, /\n\[Some output was not valid UTF-8 and shows as U\+FFFD/);
+  assert.match(text, /system's code page/);
+  // A file read can be in that code page too, and the note says how to read it.
+  if (WIN) assert.match(text, /Get-Content -Encoding Default/);
+  // Clean text, even with other non-ASCII characters in it, gets none.
+  const fine = new st.ShellOutput(SHELL_LIMITS.keepChars);
+  const w2 = fine.stream();
+  w2.write(Buffer.from("caf" + E_ACUTE + " " + SHALOM + "\n", "utf8"));
+  w2.end();
+  assert.equal(fine.render(), "caf" + E_ACUTE + " " + SHALOM);
+});
+
+test("the tool description tells the model about console tools that write names in the system's code page", { ...winOnly }, () => {
+  const d = st.SHELL_TOOL_DEFS[0].function.description;
+  assert.match(d, /tree, attrib, robocopy, findstr/);
+  // Still short (the model reads it with every request); Windows PowerShell 5.1 has more to say.
+  assert.ok(d.length < (st.shellInfo().kind === "powershell" ? 800 : 600), d.length + " characters");
 });

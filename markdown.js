@@ -4,7 +4,8 @@
  *
  * Handles what local models commonly produce: paragraphs, # headings, fenced code
  * blocks, inline code, bold and italic, http(s) links, bullet and numbered lists
- * (nested, loose, keeping their start number), block quotes, tables and rules.
+ * (nested, loose, keeping their start number), block quotes, tables, rules and backslash
+ * escapes (\$ \* \_ and the rest of ASCII punctuation). Tables are capped (columns, and cells per message).
  * Anything else is shown as plain text.
  *
  * Safety model: source text is always HTML-escaped before any markup is added, and
@@ -17,6 +18,9 @@
 (function (root) {
   const NUL = "\u0000";
   const MAX_DEPTH = 12; // nesting limit for lists and block quotes
+  const MAX_TABLE_COLS = 64; // a wider header is not a table
+  const MAX_TABLE_CELLS = 20000; // cells in all the tables of one message
+  let cellBudget = 0; // what is left of MAX_TABLE_CELLS while one message is rendered
 
   // Formulas (mathml.js) and diagrams (diagram.js) are optional: without them the source stays text.
   const lib = (name, file) => root[name] || (typeof module === "object" && module.exports ? require(file) : null);
@@ -28,10 +32,15 @@
 
   /* ---------------- inline ---------------- */
 
-  // A run of N backticks, the shortest text that follows, then a run of exactly N.
-  const CODE_SPAN = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
+  // A run of N backticks, the shortest text that follows, then a run of exactly N. The run cannot open
+  // after a backslash that is itself not escaped (an odd number of them: \` is a plain backtick, \\`
+  // is a backslash and a code span). The (?=`) first keeps the look-behind off every other position.
+  const CODE_SPAN = /(?=`)(?<!`)(?<!(?<!\\)(?:\\\\)*\\)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
   // [text](url) or ![alt](url), http(s) only; one level of (...) allowed in the URL.
   const LINK = /!?\[([^\[\]]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/gi;
+  // A backslash and the ASCII punctuation it escapes, in already-escaped text (so & < > " appear
+  // as entities).
+  const ESCAPED = /\\(&(?:amp|lt|gt|quot);|[!#$%'()*+,\-./:;=?@\[\\\]^_`{|}~])/g;
 
   // Delimiters must hug the text ("2 * 3 * 4" is not emphasis), and a single * does
   // not open or close inside a word ("a*b*c" is not emphasis either). The length cap
@@ -62,9 +71,12 @@
     // escaped, so what the formula holds is unescaped for the parser, which escapes it again.
     const T = lib("TexMath", "./mathml.js");
     if (T && /[$\\]/.test(s)) {
+      // A formula that is not understood is held as typed, so the passes after this one (backslash
+      // escapes, emphasis) leave it alone. A held code span inside it (a NUL placeholder) cannot go
+      // through the parser, so that formula stays as typed too.
       const put = (m, body, display) => {
-        const html = T.texToMathML(unescapeHtml(body), display);
-        return html ? hold(html) : m;
+        const html = body.indexOf(NUL) < 0 ? T.texToMathML(unescapeHtml(body), display) : null;
+        return hold(html || m);
       };
       s = s.replace(/(?<!\\)\$\$([^$\n]{1,500}?)\$\$/g, (m, b) => put(m, b, true));
       s = s.replace(/\\\[([\s\S]{1,500}?)\\\]/g, (m, b) => put(m, b, true));
@@ -74,26 +86,31 @@
       s = s.replace(/(?<![\\$\w])\$(?=[^\s$])((?:[^$\n\\]|\\.){1,300}?)(?<=[^\s\\])\$(?![\d$])/g, (m, b) => put(m, b, false));
     }
 
+    // A backslash before ASCII punctuation is dropped and the character is kept as text (CommonMark),
+    // held so that emphasis does not read it as a marker. Code and formulas are already held.
+    const unescape = (t) => t.replace(ESCAPED, (match, ch) => hold(ch));
+
     // Then links, so that emphasis markers inside a URL are left alone. The text is
     // already escaped here; a URL that contained a quote or angle bracket is not a link.
     s = s.replace(LINK, (match, text, url) => {
       if (/&(?:quot|lt|gt);/.test(url)) return match;
-      return hold('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + emphasis(text) + "</a>");
+      return hold('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + emphasis(unescape(text)) + "</a>");
     });
 
-    s = emphasis(s);
+    s = emphasis(unescape(s));
 
-    // Put the held pieces back. A link can hold code spans, hence more than one pass.
-    for (let pass = 0; pass < 3 && s.indexOf(NUL) >= 0; pass++) {
+    // Put the held pieces back. A link or a formula that was not understood can hold other pieces,
+    // hence more than one pass; a placeholder still left after that is dropped.
+    for (let pass = 0; pass < 8 && s.indexOf(NUL) >= 0; pass++) {
       s = s.replace(/\u0000(\d+)\u0000/g, (match, n) => held[+n] || "");
     }
-    return s;
+    return s.indexOf(NUL) >= 0 ? s.replace(/\u0000\d+\u0000/g, "") : s;
   }
 
   /* ---------------- blocks ---------------- */
 
   const FENCE_OPEN = /^([ \t]*)(`{3,}|~{3,})[ \t]*(.*)$/;
-  const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+  const HEADING_OPEN = /^ {0,3}(#{1,6})([ \t]+)/;
   const RULE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
   const QUOTE = /^ {0,3}>[ \t]?(.*)$/;
   const LIST_ITEM = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(.*)$/;
@@ -124,6 +141,24 @@
       i++;
     }
     return line.slice(i);
+  }
+
+  // "## Title ##" -> [2, "Title"]; null when the line is not a heading. Done with string
+  // operations: one regex with a lazy text and an optional closing run of #s backtracks
+  // quadratically over a long run of white space.
+  function headingAt(line) {
+    const open = HEADING_OPEN.exec(line);
+    if (!open) return null;
+    const rest = line.slice(open[0].length);
+    const isWhite = (c) => c === " " || c === "\t";
+    let end = rest.length;
+    while (end > 0 && isWhite(rest[end - 1])) end--;
+    let k = end;
+    while (k > 0 && rest[k - 1] === "#") k--;
+    // A closing run of #s counts only after white space ("C#" is text); the text stops before that space.
+    let stop = end;
+    if (k < end && k > 0 && isWhite(rest[k - 1])) { stop = k; while (stop > 0 && isWhite(rest[stop - 1])) stop--; }
+    return [open[1].length, rest.slice(0, stop)];
   }
 
   function closesFence(line, fence) {
@@ -178,7 +213,11 @@
     const head = splitRow(lines[start]);
     const delimiter = splitRow(lines[start + 1]);
     if (delimiter.length !== head.length) return null;
+    // Every row gets one cell per header column, so a wide header with many short rows would
+    // grow without bound: refuse a header that is too wide, and stop at the message's cell budget.
+    if (head.length > MAX_TABLE_COLS || head.length > cellBudget) return null;
     for (const cell of delimiter) if (!TABLE_DELIMITER_CELL.test(cell)) return null;
+    cellBudget -= head.length;
 
     const align = delimiter.map((cell) => {
       const left = cell[0] === ":";
@@ -191,8 +230,9 @@
     let html = '<div class="tablewrap"><table><thead>' + row("th", head) + "</thead>";
     let i = start + 2;
     const body = [];
-    while (i < lines.length && !isBlank(lines[i]) && lines[i].indexOf("|") >= 0) {
+    while (i < lines.length && !isBlank(lines[i]) && lines[i].indexOf("|") >= 0 && cellBudget >= head.length) {
       body.push(row("td", splitRow(lines[i])));
+      cellBudget -= head.length;
       i++;
     }
     if (body.length) html += "<tbody>" + body.join("") + "</tbody>";
@@ -290,7 +330,8 @@
           i++;
         }
         if (i < lines.length) i++; // the closing fence
-        out.push(codeBlock(m[3].trim(), code.join("\n")));
+        // the language is the first word of the info string ("python title=x.py" is python)
+        out.push(codeBlock(/^\S*/.exec(m[3].trim())[0], code.join("\n")));
         continue;
       }
 
@@ -318,13 +359,22 @@
         }
         const html = body !== null ? T.texToMathML(body, true) : null;
         if (html) { flush(); out.push('<div class="math-block">' + html + "</div>"); i = end + 1; continue; }
+        // A closed formula over several lines that is not understood stays as typed. Through inline() it
+        // would lose the backslash of \\ \{ and \[. (On one line inline() holds it as typed, and it also
+        // copes with two formulas on a line that starts with one.)
+        if (body !== null && end > i && first.indexOf(closer) < 0) {
+          flush();
+          const typed = lines.slice(i, end + 1).map(escapeHtml).join("<br>");
+          out.push(tight ? typed : "<p>" + typed + "</p>");
+          i = end + 1;
+          continue;
+        }
       }
 
-      m = line.match(HEADING);
-      if (m) {
+      const heading = headingAt(line);
+      if (heading) {
         flush();
-        const level = m[1].length;
-        out.push("<h" + level + ">" + inline(m[2]) + "</h" + level + ">");
+        out.push("<h" + heading[0] + ">" + inline(heading[1]) + "</h" + heading[0] + ">");
         i++;
         continue;
       }
@@ -364,6 +414,7 @@
 
   function render(src) {
     const text = String(src == null ? "" : src).replace(/\u0000/g, "").replace(/\r\n?/g, "\n");
+    cellBudget = MAX_TABLE_CELLS;
     return blocks(text.split("\n"), 0, false).join("\n");
   }
 

@@ -29,9 +29,13 @@
 // The used range of a sheet is the box around the cells that hold something (a value, a
 // formula or text), counted from the cells themselves, not from the file's <dimension> tag.
 //
-// Writing: one sheet per `## name` section, rows from CSV or tab-separated lines, typed by
-// fixed rules (see parseSheetsText). Formulas that could contact another computer or run a
-// program when the file is opened are refused.
+// Writing: one sheet per `## name` section (a `# name` line too, unless it holds a comma or a
+// tab: that is a row), rows from CSV or tab-separated lines, typed by fixed rules (see
+// parseSheetsText). A formula in a CSV sheet may hold commas: =SUM(A1,B1). Formulas that could
+// contact another computer (a web address, an online service) or run a program when the file is
+// opened are refused, and so are formulas Excel could not read (unbalanced parentheses, a
+// trailing operator, ; between arguments). A formula that can spill (UNIQUE, SORT, FILTER ...)
+// is written as a dynamic array formula, so Excel shows all its values.
 
 const { readZip, writeZip, isZip, ZipError } = require("./zip");
 const X = require("./xml");
@@ -618,6 +622,7 @@ function scanSheet(xml, want, room) {
         if (a !== undefined && parseA1(a)) { cr = pr; cc = pc; }
         else if (a === undefined && prevCol < MAX_COL) { cr = rowNo || 1; cc = prevCol + 1; }
         else skip = true;
+        if (cr > MAX_ROW) skip = true; // a row number from a <row r> that Excel has no row for
         prevCol = cc;
         ct = t.attrs.t || "";
         cs = t.attrs.s || "";
@@ -639,7 +644,8 @@ function scanSheet(xml, want, room) {
       } else if (l === "row") {
         if (!inData) continue;
         if (inCell) end();
-        rowNo = intAttr(t.attrs.r) || rowNo + 1;
+        const given = intAttr(t.attrs.r);
+        rowNo = given && given <= MAX_ROW ? given : rowNo + 1; // Excel has no row past 1,048,576
         prevCol = 0;
         rowHidden = /^(1|true)$/i.test(t.attrs.hidden || "");
         rowData = false;
@@ -843,13 +849,21 @@ function read(buf, opts) {
       else if (sh.kind !== "worksheet") notes.push("Sheet \"" + sh.name + "\" is a " + (sh.kind === "chartsheet" ? "chart sheet" : sh.kind === "dialogsheet" ? "dialog sheet" : "sheet of another kind") + "; it has no cells to read.");
       continue;
     }
-    if (!info.chosen && scannedOthers >= LIMITS.scanTotal) {
-      const m = /<(?:[\w.-]+:)?dimension\s[^>]*?ref="([^"]*)"/.exec(zip.text(sh.part).slice(0, 4096));
-      if (m) info.used = parseBox(m[1]);
-      notes.push("Sheet \"" + sh.name + "\" was not scanned (the workbook is very large); its used range is the one the file states.");
+    let scan;
+    try {
+      if (!info.chosen && scannedOthers >= LIMITS.scanTotal) {
+        const m = /<(?:[\w.-]+:)?dimension\s[^>]*?ref="([^"]*)"/.exec(zip.text(sh.part).slice(0, 4096));
+        if (m) info.used = parseBox(m[1]);
+        notes.push("Sheet \"" + sh.name + "\" was not scanned (the workbook is very large); its used range is the one the file states.");
+        continue;
+      }
+      scan = scanSheet(zip.text(sh.part), info.chosen ? want : null, room);
+    } catch (e) {
+      // a sheet that was not asked for may be damaged or too large without spoiling the one that was
+      if (info.chosen || !(e instanceof ZipError || e instanceof X.XmlError)) throw e;
+      notes.push("Sheet \"" + sh.name + "\" could not be read (its part is damaged or too large), so its used range is not known. It was not asked for.");
       continue;
     }
-    const scan = scanSheet(zip.text(sh.part), info.chosen ? want : null, room);
     info.scan = scan;
     if (!info.chosen) scannedOthers += scan.scanned;
     if (scan.any) info.used = { r1: scan.minR, c1: scan.minC, r2: scan.maxR, c2: scan.maxC };
@@ -924,17 +938,22 @@ function output(zip, info, used, want, caps, ctx, notes) {
       while (e < cells.length && cells[e][0] === row) e++;
       const texts = [];
       const found = [];
+      let empty = false; // the row holds a formula whose result is an empty text
       for (let i = k; i < e; i++) {
         const cell = cells[i];
         const c = cell[1];
         if (c < box.c1 || c > box.c2) continue;
         const t = display(cell, scan, ctx);
-        if (t === "") continue;
+        if (t === "") {
+          // =IF(A1=1,"",B1) is a formula even when it shows nothing: its formula is still listed
+          if (caps.wantFormulas && cell[5] !== null && formulaOf(cell, scan) !== null) { found.push([cell, t]); empty = true; }
+          continue;
+        }
         texts[c - box.c1] = t;
         if (caps.wantFormulas && cell[5] !== null) found.push([cell, t]);
       }
       k = e;
-      if (!texts.length) continue;
+      if (!texts.length && !empty) continue;
       if (res.lines.length >= caps.maxRows) { cut.rows = true; break; }
       const parts = new Array(texts.length);
       for (let i = 0; i < texts.length; i++) parts[i] = texts[i] === undefined ? "" : texts[i];
@@ -1088,18 +1107,20 @@ function typeCell(s, quoted) {
 function parseSheetsText(text) {
   if (typeof text !== "string") throw new XlsxError("The sheet text must be a string.");
   text = text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  const all = text.split("\n");
   const chunks = [];
-  let cur = { name: null, lines: [] };
-  let inQuote = false;
-  for (const line of text.split("\n")) {
-    if (!inQuote) {
-      const m = /^#{1,2}[ \t]+(.*\S)[ \t]*$/.exec(line);
-      if (m) { chunks.push(cur); cur = { name: m[1], lines: [] }; continue; }
-    }
-    cur.lines.push(line);
-    inQuote = endsInsideQuote(line, inQuote);
+  let name0 = null;
+  let at = 0;
+  for (;;) {
+    // A sheet that holds a tab is tab-separated. Where it ends depends on which cells open a
+    // quote, which depends on the delimiter: look as a comma sheet first, and again if it has a tab.
+    let end = sheetEnd(all, at, ",");
+    if (all.slice(at, end).some((l) => l.indexOf("\t") >= 0)) end = sheetEnd(all, at, "\t");
+    chunks.push({ name: name0, lines: all.slice(at, end) });
+    if (end >= all.length) break;
+    name0 = headingName(all[end]);
+    at = end + 1;
   }
-  chunks.push(cur);
   const sheets = [];
   for (let k = 0; k < chunks.length; k++) {
     const ch = chunks[k];
@@ -1113,8 +1134,60 @@ function parseSheetsText(text) {
   return { sheets };
 }
 
-// Whether a line ends inside a quoted cell (a quote opens at the start of a cell).
-function endsInsideQuote(line, inQuote) {
+// The name in a heading line: "## name", and "# name" too unless the rest of the line holds a
+// cell separator (then it is a row such as "# of attempts,3"). Null when the line is no heading.
+function headingName(line) {
+  // in two steps: one pattern for the hashes and blanks and the name together takes time
+  // quadratic in a line of "#" and a long run of blanks, as it gives blanks back one by one
+  const h = /^(#{1,2})[ \t]+/.exec(line);
+  const m = h && /^(.*\S)[ \t]*$/.exec(line.slice(h[0].length));
+  if (!m || (h[1] === "#" && /[,\t]/.test(m[1]))) return null;
+  return m[1];
+}
+
+// The line where the sheet that starts at line `from` ends: the next heading that is not inside
+// a quoted cell. delim is the delimiter the sheet is read with.
+function sheetEnd(lines, from, delim) {
+  let inQuote = false;
+  for (let i = from; i < lines.length; i++) {
+    if (!inQuote && headingName(lines[i]) !== null) return i;
+    inQuote = endsInsideQuote(lines[i], inQuote, delim);
+  }
+  return lines.length;
+}
+
+// Where an unquoted formula cell of a comma-separated sheet ends, from its "=" at i: at the
+// first comma or line end that is not inside parentheses, braces, brackets, text in "double
+// quotes" or a 'quoted sheet name', so that =SUM(A1,B1) stays one cell. A quote that is never
+// closed (or a bracket) holds the rest of the line, and checkFormula says so.
+function formulaEnd(s, i, n) {
+  let depth = 0;
+  while (i < n) {
+    const c = s.charCodeAt(i);
+    if (c === 10) break;
+    if (c === 34 || c === 39) {
+      let j = i + 1;
+      for (;;) {
+        while (j < n && s.charCodeAt(j) !== c && s.charCodeAt(j) !== 10) j++;
+        if (j >= n || s.charCodeAt(j) === 10) return j;
+        if (s.charCodeAt(j + 1) === c) { j += 2; continue; }
+        break;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (c === 40 || c === 123 || c === 91) depth++;
+    else if ((c === 41 || c === 125 || c === 93) && depth > 0) depth--;
+    else if (c === 44 && depth === 0) break;
+    i++;
+  }
+  return i;
+}
+
+// Whether a line ends inside a quoted cell (a quote opens at the start of a cell). What starts
+// a cell is the delimiter of the sheet; in a comma sheet a formula cell is skipped whole, as
+// parseTable reads it (its text in quotes is not a quoted cell).
+function endsInsideQuote(line, inQuote, delim) {
   const n = line.length;
   let i = 0;
   let atStart = !inQuote;
@@ -1130,11 +1203,21 @@ function endsInsideQuote(line, inQuote) {
     }
     const ch = line[i];
     if (atStart && ch === "\"") { inQuote = true; atStart = false; i++; continue; }
-    if (ch === "," || ch === "\t") atStart = true;
+    if (atStart && ch === "=" && delim === ",") { i = formulaEnd(line, i, n); atStart = false; continue; }
+    if (ch === delim) atStart = true;
     else if (ch !== " ") atStart = false;
     i++;
   }
   return inQuote;
+}
+
+// s from a to b without the spaces and tabs at both ends (and nothing else: a no-break space is
+// text). A loop, not /[ \t]+$/ on the slice, which takes time quadratic in a long run of spaces
+// inside the cell.
+function trimBlanks(s, a, b) {
+  while (a < b && (s.charCodeAt(a) === 32 || s.charCodeAt(a) === 9)) a++;
+  while (b > a && (s.charCodeAt(b - 1) === 32 || s.charCodeAt(b - 1) === 9)) b--;
+  return s.slice(a, b);
 }
 
 // The rows of one sheet's text; a cell in quotes may hold the delimiter, a quote (written
@@ -1172,8 +1255,10 @@ function parseTable(s, delim, sheet) {
       i = j;
     } else {
       let j = i;
-      while (j < n && s.charCodeAt(j) !== dc && s.charCodeAt(j) !== 10) j++;
-      row.push(typeCell(s.slice(i, j).replace(/^[ \t]+|[ \t]+$/g, ""), false));
+      // in a comma sheet a formula holds commas: =SUM(A1,B1), =IF(A1>1,"big","small")
+      if (dc === 44 && s.charCodeAt(k) === 61) j = formulaEnd(s, k, n);
+      else while (j < n && s.charCodeAt(j) !== dc && s.charCodeAt(j) !== 10) j++;
+      row.push(typeCell(trimBlanks(s, i, j), false));
       i = j;
     }
     if (i >= n) { rows.push(last(row)); break; }
@@ -1187,52 +1272,117 @@ function parseTable(s, delim, sheet) {
 
 // ---------- writing: checks ----------
 
-// Formulas that could contact another computer or run a program when the file is opened.
-const DANGEROUS_CALLS = /(?:^|[^A-Za-z0-9_.])(?:_xl[a-z]+\.)*(WEBSERVICE|HYPERLINK|CALL|REGISTER\.ID|REGISTER|EXEC|RTD|SQL\.REQUEST)\s*\(/i;
+// Formulas that could contact another computer or run a program when the file is opened:
+// WEBSERVICE, HYPERLINK and IMAGE fetch a web address, STOCKHISTORY, COPILOT, TRANSLATE and
+// DETECTLANGUAGE send cell text to an online service, CUBE* open a data connection, and the
+// rest run a program or a query.
+const DANGEROUS_CALLS = /(?:^|[^A-Za-z0-9_.])(?:_xl[a-z]+\.)*(WEBSERVICE|HYPERLINK|IMAGE|STOCKHISTORY|COPILOT|TRANSLATE|DETECTLANGUAGE|CUBE(?:VALUE|MEMBER|MEMBERPROPERTY|RANKEDMEMBER|SET|SETCOUNT|KPIMEMBER)|CALL|REGISTER\.ID|REGISTER|EXEC|RTD|SQL\.REQUEST)\s*\(/i;
+
+// What takes the place of a text or a sheet name that is taken out of a formula.
+const MASK = String.fromCharCode(1);
+
+// Whether the character code ends an operand: a letter, digit, name character, ), or a text
+// that was taken out.
+const endsOperand = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 41 || c === 1 || c > 127;
+
+// The formula as Excel reads its quotes: a text in "double quotes" (a quote inside it written
+// twice) and a 'sheet name' (an apostrophe inside it written twice) are each one piece, and a
+// quote of the other kind inside is only a character. plain has the texts taken out and the
+// sheet names left in; bare has both taken out.
+function scanFormula(f, where) {
+  let plain = "";
+  let bare = "";
+  let i = 0;
+  for (;;) {
+    let q = i;
+    while (q < f.length && f.charCodeAt(q) !== 34 && f.charCodeAt(q) !== 39) q++;
+    plain += f.slice(i, q);
+    bare += f.slice(i, q);
+    if (q >= f.length) break;
+    const quote = f.charCodeAt(q);
+    // a sheet name starts where a reference starts, not right after a name or a value
+    if (quote === 39 && q > 0 && endsOperand(bare.charCodeAt(bare.length - 1))) {
+      throw new XlsxError(where + ": the formula has an apostrophe that is not part of a quoted sheet name ('Sheet name'!A1). Put text in \"double quotes\".");
+    }
+    let j = q + 1;
+    for (;;) {
+      const e = f.indexOf(quote === 34 ? "\"" : "'", j);
+      if (e < 0) {
+        throw new XlsxError(where + (quote === 34 ? ": the formula has a text in quotes that is never closed." : ": the formula has a sheet name in single quotes that is never closed."));
+      }
+      if (f.charCodeAt(e + 1) === quote) { j = e + 2; continue; }
+      j = e + 1;
+      break;
+    }
+    plain += quote === 34 ? "\"\"" : f.slice(q, j);
+    bare += MASK;
+    i = j;
+  }
+  return { plain, bare };
+}
+
+// A formula that Excel cannot read would make it report the file as damaged when it is opened.
+// This is a light check of what is easy to get wrong, on the formula with its texts taken out:
+// parentheses and braces that match, no operator without a value beside it, commas only inside
+// parentheses and ; only inside {array constants}.
+function checkSyntax(bare, where) {
+  const bad = (why) => new XlsxError(where + ": the formula is not valid, " + why + ". Excel would report the file as damaged. Check the parentheses and the operators; arguments are separated by commas and text goes in \"double quotes\".");
+  let depth = 0;
+  let braces = 0;
+  let prev = 0; // 0 nothing yet, 1 after ( or {, 2 after , or ;, 3 after an operator, 4 after anything else
+  const n = bare.length;
+  for (let i = 0; i < n; i++) {
+    const c = bare[i];
+    const code = bare.charCodeAt(i);
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || (code > 127 && /\s/.test(c))) continue; // a space is the intersection operator, or nothing
+    if (c === "(") { depth++; prev = 1; }
+    else if (c === "{") { braces++; prev = 1; }
+    else if (c === ")" || c === "}") {
+      if (c === ")" ? --depth < 0 : --braces < 0) throw bad("a " + c + " has nothing before it to close");
+      if (prev === 3) throw bad("an operator stands right before a " + c);
+      prev = 4;
+    } else if (c === ",") {
+      if (depth === 0 && braces === 0) throw bad("a comma stands outside any parentheses");
+      if (prev === 3) throw bad("an operator stands right before a comma");
+      prev = 2;
+    } else if (c === ";") {
+      if (braces === 0) throw bad("a ; stands outside {array constants}, where arguments are separated by commas");
+      prev = 2;
+    } else if (c === "*" || c === "/" || c === "^" || c === "&" || c === "=" || c === "<" || c === ">") {
+      if (prev < 4) throw bad("the operator " + c + " has no value before it");
+      const next = bare[i + 1];
+      if ((c === "<" || c === ">") && next === "=") i++;
+      else if (c === "<" && next === ">") i++;
+      prev = 3;
+    } else if (c === "+" || c === "-" || c === "@" || c === ":") prev = 3;
+    else prev = 4;
+  }
+  if (depth > 0) throw bad("a ( is never closed");
+  if (braces > 0) throw bad("a { is never closed");
+  if (prev === 3) throw bad("it ends with an operator");
+}
 
 function checkFormula(f, where) {
   const refuse = (what) => new XlsxError(where + ": the formula is not allowed because it " + what + ". A formula like that can contact another computer or run a program when the file is opened. Ask the user to type that formula into the spreadsheet by hand.");
-  // text inside double quotes is data: take it out (a quote inside is written twice)
-  let plain = "";
-  let i = 0;
-  while (i < f.length) {
-    const q = f.indexOf("\"", i);
-    if (q < 0) { plain += f.slice(i); break; }
-    plain += f.slice(i, q) + "\"\"";
-    let j = q + 1;
-    for (;;) {
-      const e = f.indexOf("\"", j);
-      if (e < 0) throw new XlsxError(where + ": the formula has a text in quotes that is never closed.");
-      if (f.charCodeAt(e + 1) === 34) { j = e + 2; continue; }
-      i = e + 1;
-      break;
-    }
-  }
-  const m = DANGEROUS_CALLS.exec(plain);
+  const { plain, bare } = scanFormula(f, where);
+  // a call is looked for outside every text and sheet name, which hold only data
+  const m = DANGEROUS_CALLS.exec(bare);
   if (m) throw refuse("calls " + m[1].toUpperCase() + "()");
   if (/\[/.test(plain)) throw refuse("refers to another workbook (or to a table, which a new workbook does not have)");
   if (/\\\\/.test(plain)) throw refuse("contains a network path (\\\\server)");
   if (/(?:^|[^A-Za-z0-9_.])(?:file|https?|ftp):/i.test(plain)) throw refuse("contains a web or file address");
-  // names in single quotes are sheet names; the rest must not hold a DDE link (name|topic!item)
-  let names = "";
-  let open = false;
-  for (let k = 0; k < plain.length; k++) {
-    const c = plain[k];
-    if (c === "'") {
-      if (open && plain[k + 1] === "'") { k++; continue; }
-      open = !open;
-      continue;
-    }
-    if (!open) names += c;
-  }
-  if (open) throw new XlsxError(where + ": the formula has a sheet name in single quotes that is never closed.");
-  if (names.indexOf("|") >= 0) throw refuse("contains a DDE link (name|topic!item)");
+  // outside the sheet names there must be no DDE link (name|topic!item)
+  if (bare.indexOf("|") >= 0) throw refuse("contains a DDE link (name|topic!item)");
+  checkSyntax(bare, where);
 }
 
 // Functions that a file must spell with a prefix (_xlfn.NAME) or Excel reads them as unknown
-// names (#NAME?): all the functions added after Excel 2007. Checked against Excel 365: each
-// of these is recognised with the prefix and is #NAME? without it. FILTER and SORT take a
-// longer prefix (_xlfn._xlws.), and without it Excel refuses the whole file.
+// names (#NAME?): the functions added after Excel 2007 that this tool knows. Checked against
+// Excel 365: each of these is recognised with the prefix and is #NAME? without it, except the
+// last names (FORECAST.ETS and its family, FILTERXML, FIELDVALUE), which follow the list of
+// future functions in the file format and have not been tried in Excel. A function that is
+// not listed is written as typed. FILTER and SORT take a longer prefix (_xlfn._xlws.), and
+// without it Excel refuses the whole file.
 const NEWER = new Set(("BETA.DIST BETA.INV BINOM.DIST BINOM.DIST.RANGE BINOM.INV CHISQ.DIST CHISQ.DIST.RT CHISQ.INV CHISQ.INV.RT CHISQ.TEST " +
   "CONFIDENCE.NORM CONFIDENCE.T COVARIANCE.P COVARIANCE.S EXPON.DIST F.DIST F.DIST.RT F.INV F.INV.RT F.TEST GAMMA GAMMA.DIST GAMMA.INV " +
   "GAMMALN.PRECISE HYPGEOM.DIST LOGNORM.DIST LOGNORM.INV MODE.MULT MODE.SNGL NEGBINOM.DIST NORM.DIST NORM.INV NORM.S.DIST NORM.S.INV " +
@@ -1243,8 +1393,21 @@ const NEWER = new Set(("BETA.DIST BETA.INV BINOM.DIST BINOM.DIST.RANGE BINOM.INV
   "SHEET SHEETS FORMULATEXT NUMBERVALUE UNICHAR UNICODE IFNA XOR ENCODEURL FORECAST.LINEAR CONCAT TEXTJOIN IFS MAXIFS MINIFS SWITCH " +
   "XLOOKUP XMATCH SEQUENCE RANDARRAY UNIQUE SORTBY TEXTBEFORE TEXTAFTER TEXTSPLIT VSTACK HSTACK TOCOL TOROW WRAPCOLS WRAPROWS TAKE DROP " +
   "CHOOSECOLS CHOOSEROWS EXPAND ARRAYTOTEXT VALUETOTEXT REGEXTEST REGEXEXTRACT REGEXREPLACE TRIMRANGE " +
-  "LET LAMBDA MAP REDUCE SCAN MAKEARRAY BYROW BYCOL ISOMITTED GROUPBY PIVOTBY PERCENTOF").split(" "));
+  "LET LAMBDA MAP REDUCE SCAN MAKEARRAY BYROW BYCOL ISOMITTED GROUPBY PIVOTBY PERCENTOF " +
+  "FORECAST.ETS FORECAST.ETS.CONFINT FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT FILTERXML FIELDVALUE").split(" "));
 const NEWER_WS = new Set(["FILTER", "SORT"]);
+
+// Functions whose result can be a whole range of values. A plain <f> is read by Excel as an
+// old formula (shown as =@UNIQUE(...), one value, nothing spills); the cell must say it is a
+// dynamic array formula (see sheetXml and metadataXml).
+// Checked in the real Excel (Microsoft 365, 16.0 build 20625, 2026-12-10): a workbook with UNIQUE,
+// SORT, SORTBY, FILTER, SEQUENCE, XLOOKUP, LET, MAP, TEXTSPLIT and SUM(UNIQUE(...)) written this
+// way opened with every formula kept, the arrays spilled and the one-value formulas (XLOOKUP on
+// one column, LET, SUM(UNIQUE)) gave their value. (The same open call fails for a workbook whose
+// formula Excel cannot read, so it is a check for the repair prompt too.) A spilling function
+// that is not on this list is written as a plain formula, which Excel shows with an @.
+const SPILLS = new Set(("BYCOL BYROW CHOOSECOLS CHOOSEROWS DROP EXPAND FILTER GROUPBY HSTACK LET MAKEARRAY MAP MUNIT PIVOTBY RANDARRAY " +
+  "REGEXEXTRACT SCAN SEQUENCE SORT SORTBY TAKE TEXTSPLIT TOCOL TOROW TRIMRANGE UNIQUE VSTACK WRAPCOLS WRAPROWS XLOOKUP").split(" "));
 
 // The formula with its text in quotes and its quoted sheet names blanked, as long as it was.
 function maskFormula(f) {
@@ -1273,6 +1436,7 @@ function maskFormula(f) {
 
 // The formula as the file must spell it: newer function names with their prefix, and the
 // names that LET and LAMBDA define with _xlpm. (a LET without it is a file Excel refuses).
+// Returns { text, spill }: spill says that the formula calls a function from SPILLS.
 function filePrefixes(f) {
   const m = maskFormula(f);
   const at = new Map(); // position -> the text to put in front of what is there
@@ -1315,17 +1479,19 @@ function filePrefixes(f) {
   }
   const names = /[A-Za-z_\\\u0080-￿][A-Za-z0-9_.\\\u0080-￿]*(?=\s*\()/g;
   let n;
+  let spill = false; // the formula calls a function whose result can be a range of values
   while ((n = names.exec(m)) !== null) {
     if (n.index > 0 && word.test(m[n.index - 1])) continue;
+    if (SPILLS.has(n[0].replace(/^(?:_xl[a-z]+\.)+/i, "").toUpperCase())) spill = true;
     if (/^_xl/i.test(n[0]) || at.has(n.index)) continue;
     const up = n[0].toUpperCase();
     if (NEWER.has(up)) at.set(n.index, "_xlfn.");
     else if (NEWER_WS.has(up)) at.set(n.index, "_xlfn._xlws.");
   }
-  if (!at.size) return f;
+  if (!at.size) return { text: f, spill };
   let out = f;
   for (const pos of [...at.keys()].sort((a, b) => b - a)) out = out.slice(0, pos) + at.get(pos) + out.slice(pos);
-  return out;
+  return { text: out, spill };
 }
 
 // Excel formats the result of =TODAY() and =DATE(...) as a date when the formula is typed in; a
@@ -1388,7 +1554,8 @@ function normCell(v, where) {
         if (f === "") throw new XlsxError(where + ": the formula is empty.");
         if (f.length > LIMITS.formulaChars) throw new XlsxError(where + ": the formula is " + f.length + " characters; a formula holds at most " + LIMITS.formulaChars + ".");
         checkFormula(f, where);
-        return { k: "f", v: filePrefixes(f), s: formulaStyle(f) };
+        const written = filePrefixes(f);
+        return { k: "f", v: written.text, s: formulaStyle(f), dyn: written.spill };
       }
       break;
     }
@@ -1408,6 +1575,7 @@ function checkBook(book) {
   const out = [];
   let total = 0;
   let formulas = false;
+  let dynamic = false;
   book.sheets.forEach((sh, si) => {
     if (!sh || typeof sh !== "object") throw new XlsxError("Sheet " + (si + 1) + " must be an object { name, rows }.");
     if (sh.name !== undefined && sh.name !== null && typeof sh.name !== "string") throw new XlsxError("Sheet " + (si + 1) + ": the name must be text.");
@@ -1437,14 +1605,18 @@ function checkBook(book) {
       const row = new Array(w);
       for (let c = 0; c < w; c++) {
         const cell = normCell(src[c], "Sheet \"" + name + "\", cell " + cellName(r + 1, c + 1));
-        if (cell !== null) { row[c] = cell; total++; if (cell.k === "f") formulas = true; }
+        if (cell !== null) {
+          row[c] = cell;
+          total++;
+          if (cell.k === "f") { formulas = true; if (cell.dyn) dynamic = true; }
+        }
       }
       rows[r] = row;
     }
     if (total > LIMITS.cells) throw new XlsxError("A workbook can hold at most " + LIMITS.cells + " cells here; this one has more. Split the data over several files.");
     out.push({ name, header: sh.header !== false, rows });
   });
-  return { sheets: out, formulas };
+  return { sheets: out, formulas, dynamic };
 }
 
 const colsError = (name, row, n) =>
@@ -1476,6 +1648,13 @@ const STYLES = XML_HEAD + "<styleSheet xmlns=\"" + NS_MAIN + "\">" +
   "</cellXfs>" +
   "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>" +
   "<dxfs count=\"0\"/><tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>";
+
+// What a cell with cm="1" points at: one record of the type Excel uses for dynamic array
+// formulas (XLDAPR), written the way Excel writes it.
+const METADATA = XML_HEAD + "<metadata xmlns=\"" + NS_MAIN + "\" xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\">" +
+  "<metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/></metadataTypes>" +
+  "<futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\"><xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>" +
+  "<cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
 
 // How many characters wide a text is when shown: a wide (CJK, emoji) character counts as 2.
 function textWidth(s) {
@@ -1536,7 +1715,9 @@ function sheetXml(sh, first, strings) {
         case "f":
           style += cell.s;
           w = cell.s === 3 ? 19 : cell.s ? 10 : 12;
-          cells += "<c" + ref + (style ? " s=\"" + style + "\"" : "") + "><f>" + textOf(cell.v) + "</f></c>";
+          // a formula that can spill is a dynamic array formula of one cell, with the cell's metadata
+          cells += "<c" + ref + (style ? " s=\"" + style + "\"" : "") + (cell.dyn ? " cm=\"1\"" : "") + ">" +
+            (cell.dyn ? "<f t=\"array\" ref=\"" + colOf(c + 1) + (r + 1) + "\">" : "<f>") + textOf(cell.v) + "</f></c>";
           break;
         default: { // text, through the shared strings
           let idx = strings.map.get(cell.v);
@@ -1600,7 +1781,8 @@ function build(input) {
   const wbRels = XML_HEAD + "<Relationships xmlns=\"" + NS_PKG + "\">" +
     book.sheets.map((sh, i) => "<Relationship Id=\"rId" + (i + 1) + "\" Type=\"" + T + "worksheet\" Target=\"worksheets/sheet" + (i + 1) + ".xml\"/>").join("") +
     "<Relationship Id=\"rId" + (n + 1) + "\" Type=\"" + T + "styles\" Target=\"styles.xml\"/>" +
-    "<Relationship Id=\"rId" + (n + 2) + "\" Type=\"" + T + "sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>";
+    "<Relationship Id=\"rId" + (n + 2) + "\" Type=\"" + T + "sharedStrings\" Target=\"sharedStrings.xml\"/>" +
+    (book.dynamic ? "<Relationship Id=\"rId" + (n + 3) + "\" Type=\"" + T + "sheetMetadata\" Target=\"metadata.xml\"/>" : "") + "</Relationships>";
   const CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
   const types = XML_HEAD + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
     "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
@@ -1608,6 +1790,7 @@ function build(input) {
     book.sheets.map((sh, i) => "<Override PartName=\"/xl/worksheets/sheet" + (i + 1) + ".xml\" ContentType=\"" + CT + "worksheet+xml\"/>").join("") +
     "<Override PartName=\"/xl/styles.xml\" ContentType=\"" + CT + "styles+xml\"/>" +
     "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"" + CT + "sharedStrings+xml\"/>" +
+    (book.dynamic ? "<Override PartName=\"/xl/metadata.xml\" ContentType=\"" + CT + "sheetMetadata+xml\"/>" : "") +
     "<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>" +
     "<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/></Types>";
   const rootRels = XML_HEAD + "<Relationships xmlns=\"" + NS_PKG + "\">" +
@@ -1626,6 +1809,7 @@ function build(input) {
     { name: "xl/_rels/workbook.xml.rels", data: wbRels },
     { name: "xl/styles.xml", data: STYLES },
     { name: "xl/sharedStrings.xml", data: sst },
+    ...(book.dynamic ? [{ name: "xl/metadata.xml", data: METADATA }] : []),
     ...parts,
   ]);
 }

@@ -171,3 +171,108 @@ test("the done event's speed is stored with the model that made the reply", T, a
   assert.deepEqual(reply.speed, { decode: 40, prefill: 700, n: 60, promptN: 300, est: false, model: h.run("model") });
   assert.equal(h.doc.querySelectorAll(".speed-meter").length, 1);
 });
+
+// ---------- full browser storage (F132) ----------
+
+const fillStorage = (h) => {
+  h.run("localStorage").setItem = () => { throw Object.assign(new Error("QuotaExceededError"), { name: "QuotaExceededError" }); };
+};
+const toastOf = (h) => (h.doc.querySelector(".toast") ? h.doc.querySelector(".toast").textContent : "");
+
+test("with the browser storage full, Settings still closes and says why", T, async () => {
+  const h = await load({});
+  await openSettings(h);
+  fillStorage(h);
+  field(h, "setSystem").value = "x".repeat(5000);
+  field(h, "settingsDone").click();
+  assert.ok(field(h, "settingsOverlay").classList.contains("hidden"), "the dialog closes");
+  assert.match(toastOf(h), /storage is full/i);
+  assert.equal(h.run("settings.system.length"), 5000, "what was typed is kept for this session");
+  await openSettings(h);
+  await h.escape();
+  assert.ok(field(h, "settingsOverlay").classList.contains("hidden"), "Esc closes it too");
+});
+
+test("with the browser storage full, picking another model still applies to the chat", T, async () => {
+  const h = await load({ server: { baseUrl: "http://127.0.0.1:8080", backend: "openai", models: ["m1", "m2"] } });
+  await h.send("hi");
+  await h.done();
+  fillStorage(h);
+  await change(h, "modelSelect", "m2");
+  assert.equal(h.run("model"), "m2");
+  assert.equal(h.run("currentConv().model"), "m2", "the chat's own model follows the pick");
+  await h.send("again");
+  assert.equal(h.lastStart().model, "m2");
+  // The theme button is a write to the same storage.
+  field(h, "themeBtn").click();
+  assert.equal(h.doc.documentElement.getAttribute("data-theme"), "light");
+});
+
+// ---------- the start-up scan must not undo a server chosen meanwhile (F178) ----------
+
+test("a server connected from Settings while the first scan is still running is not replaced by its result", T, async () => {
+  const h = await load({});
+  const mine = { baseUrl: "http://127.0.0.1:9090", backend: "openai", models: ["custom"] };
+  const other = { baseUrl: "http://127.0.0.1:11434", backend: "ollama", models: ["llama3:8b"] };
+  h.run("window.api.detect = () => new Promise((r) => { window.finishDetect = r; });");
+  h.run("window.api.probe = async () => (" + JSON.stringify(mine) + ")");
+  h.run("boot()");
+  await h.settle();
+  await openSettings(h);
+  field(h, "setServerUrl").value = mine.baseUrl;
+  field(h, "connectBtn").click();
+  await h.settle();
+  assert.equal(h.run("server.baseUrl"), mine.baseUrl);
+  h.run("window.finishDetect(" + JSON.stringify(other) + ")");
+  await h.settle();
+  assert.equal(h.run("server.baseUrl"), mine.baseUrl, "the scan's answer came too late");
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(models)")), ["custom"]);
+  // With nothing connected meanwhile, the scan's answer is used as before.
+  const plain = await load({});
+  plain.run("window.api.detect = async () => (" + JSON.stringify(other) + ")");
+  plain.run("boot()");
+  await plain.settle();
+  assert.equal(plain.run("server.baseUrl"), other.baseUrl);
+});
+
+// ---------- the boxes follow the picked model (F016) ----------
+
+test("the model settings follow the picked model whichever way it changes while Settings is open", T, async () => {
+  const h = await load({ server: { baseUrl: "http://127.0.0.1:8080", backend: "openai", models: ["m1", "m2"] } });
+  await openSettings(h);
+  assert.match(field(h, "smpText").textContent, /For m1 /);
+  await change(h, "smp_top_p", "0.9");
+  // Connect, Auto-detect, or a model loaded from the Models menu: another server, other models.
+  h.run("setServer({ baseUrl: 'http://127.0.0.1:9090', backend: 'openai', models: ['x1', 'x2'] })");
+  assert.match(field(h, "smpText").textContent, /For x1 /);
+  assert.equal(field(h, "smp_top_p").value, "", "x1 has no values of its own");
+  // The drop-down at the top.
+  await change(h, "modelSelect", "x2");
+  assert.match(field(h, "smpText").textContent, /For x2 /);
+  await change(h, "smp_top_k", "20");
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(settings.sampling)")), { m1: { top_p: 0.9 }, x2: { top_k: 20 } }, "each edit went to the model the boxes showed");
+  // The server goes away: the boxes are asked to follow that too (the pick itself stays as it was).
+  h.run("window.refreshes = 0; window.refreshSampling = ((f) => () => { window.refreshes++; f(); })(window.refreshSampling)");
+  h.run("clearServer()");
+  assert.equal(h.run("window.refreshes"), 1);
+  assert.match(field(h, "smpText").textContent, /For x2 /);
+  // And comes back with the model the first one had: its values are in the boxes again.
+  h.run("setServer({ baseUrl: 'http://127.0.0.1:8080', backend: 'openai', models: ['m1'] })");
+  assert.match(field(h, "smpText").textContent, /For m1 /);
+  assert.equal(field(h, "smp_top_p").value, "0.9");
+});
+
+// ---------- Connect that finds nothing (F241) ----------
+
+test("when Connect finds nothing, it says that an address which redirects is not followed", T, async () => {
+  const h = await load({});
+  h.run("window.api.probe = async () => null");
+  await openSettings(h);
+  field(h, "setServerUrl").value = "http://example.test:8080";
+  field(h, "connectBtn").click();
+  await h.settle();
+  assert.match(h.doc.getElementById("statusText").textContent, /Could not connect to http:\/\/example\.test:8080/);
+  assert.match(toastOf(h), /redirect/i);
+  assert.match(toastOf(h), /address it (leads|points) to/i);
+  assert.equal(h.run("server.baseUrl"), "http://127.0.0.1:8080", "the server that was connected stays");
+});

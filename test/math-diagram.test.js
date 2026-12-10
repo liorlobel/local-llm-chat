@@ -153,3 +153,219 @@ test("a mermaid block it cannot draw stays an ordinary code block", () => {
   assert.match(html, /<div class="codeblock"><div class="codebar"><span>mermaid<\/span>/);
   assert.ok(!/<svg/.test(html));
 });
+
+// ---------------- audit fixes: math ----------------
+
+// Direct-child counts of the MathML elements that need a fixed number of children.
+function badArity(html) {
+  const need = { msub: 2, msup: 2, msubsup: 3, munder: 2, mover: 2, munderover: 3, mfrac: 2, mroot: 2 };
+  const stack = [];
+  const bad = [];
+  for (const m of html.matchAll(/<(\/?)([a-z]+)[^>]*>/g)) {
+    const close = m[1];
+    const tag = m[2];
+    if (close) {
+      const top = stack.pop();
+      if (need[tag] && top.kids !== need[tag]) bad.push(tag + ":" + top.kids);
+      continue;
+    }
+    if (stack.length) stack[stack.length - 1].kids++;
+    stack.push({ kids: 0 });
+  }
+  return bad;
+}
+
+test("escaped characters inside \\text, \\mathrm and \\operatorname stay as typed", () => {
+  assert.match(inline("\\text{learning\\_rate} = 0.01"), /<mtext>learning_rate<\/mtext>/);
+  assert.match(inline("\\text{95\\% CI}"), /<mtext>95% CI<\/mtext>/);
+  assert.match(inline("\\text{cost in \\$}"), /<mtext>cost in \$<\/mtext>/);
+  assert.match(inline("\\text{R\\&D}"), /<mtext>R&amp;D<\/mtext>/);
+  assert.match(inline("\\text{item \\#3}"), /<mtext>item #3<\/mtext>/);
+  assert.match(inline("\\operatorname{Var\\_x}"), /<mi mathvariant="normal">Var_x<\/mi>/);
+  assert.match(inline("\\mathrm{a\\#b}"), /<mi mathvariant="normal">a#b<\/mi>/);
+  assert.match(inline("\\text{\\{x\\}}"), /<mtext>\{x\}<\/mtext>/);
+  // the same escapes in math mode are unchanged
+  assert.match(inline("x\\_y"), /<mi>x<\/mi><mo>_<\/mo><mi>y<\/mi>/);
+});
+
+test("\\limits and \\nolimits modify the operator before them", () => {
+  assert.match(inline("\\sum\\limits_{i=1}^{n} x_i"),
+    /<munderover><mo largeop="true" movablelimits="true">∑<\/mo><mrow>.*<\/mrow><mi>n<\/mi><\/munderover><msub><mi>x<\/mi><mi>i<\/mi><\/msub>/);
+  assert.match(inline("\\int\\limits_a^b f"), /<munderover><mo largeop="true">∫<\/mo><mi>a<\/mi><mi>b<\/mi><\/munderover>/);
+  assert.match(inline("\\lim\\limits_{x\\to0} f(x)"), /<munder><mi mathvariant="normal">lim<\/mi><mrow>/);
+  assert.match(inline("\\sum\\nolimits_{i=1}^{n} i"), /<msubsup><mo largeop="true" movablelimits="true">∑<\/mo>/);
+  assert.match(inline("\\displaystyle\\sum_{i=1}^n i"), /<munderover>/);
+});
+
+test("an empty operand or base is refused instead of producing malformed MathML", () => {
+  assert.equal(inline("\\frac\\displaystyle 1"), null);
+  assert.equal(inline("x^2 \\displaystyle_3"), null);
+  assert.equal(inline("\\limits_a"), null);
+  for (const tex of [
+    "\\sum\\limits_{i=1}^{n} x_i", "\\int\\limits_a^b f", "\\lim\\limits_{x\\to0} f(x)", "\\sum\\nolimits_{i=1}^{n}",
+    "\\displaystyle\\sum_{i=1}^n i", "\\textstyle\\frac{a}{b}", "\\prod\\limits_{k=1}^{m} a_k", "\\bigcup\\limits_i A_i",
+    "\\max\\limits_{x} f", "x_i^2 + \\frac{1}{2}", "\\scriptstyle x^2",
+  ]) {
+    const out = inline(tex);
+    assert.notEqual(out, null, tex);
+    assert.deepEqual(badArity(out), [], tex + " -> " + out);
+  }
+});
+
+test("a bare dollar sign is not math", () => {
+  assert.equal(inline("a$b"), null);
+  assert.equal(inline("$$"), null);
+  assert.match(inline("\\$5"), /<mo>\$<\/mo><mn>5<\/mn>/);
+});
+
+test("starred environments, gather and \\hline are drawn", () => {
+  for (const env of ["align*", "equation*", "gather*", "gather", "align", "aligned", "equation"]) {
+    const out = inline("\\begin{" + env + "} a &= b \\\\ c &= d \\end{" + env + "}");
+    assert.notEqual(out, null, env);
+    assert.match(out, /<mtable/, env);
+  }
+  const align = inline("\\begin{align*} a &= b \\\\ c &= d \\end{align*}");
+  assert.match(align, /<mtable columnalign="left">/);
+  assert.equal((align.match(/<mtr>/g) || []).length, 2);
+  assert.equal((align.match(/<mtd>/g) || []).length, 4);
+  const table = inline("\\begin{array}{|c|c|} \\hline a & b \\\\ \\hline c & d \\\\ \\hline \\end{array}");
+  assert.notEqual(table, null);
+  assert.equal((table.match(/<mtr>/g) || []).length, 2);
+  assert.equal((table.match(/<mtd>/g) || []).length, 4);
+  // the \end must name the environment that was begun, and unknown ones are still refused
+  assert.equal(inline("\\begin{align*} a \\end{align}"), null);
+  assert.equal(inline("\\begin{foo*} a \\end{foo*}"), null);
+});
+
+// ---------------- audit fixes: diagrams ----------------
+
+const timed = (fn) => {
+  const started = process.hrtime.bigint();
+  const out = fn();
+  return [out, Number(process.hrtime.bigint() - started) / 1e6];
+};
+
+// Every point of every edge path and every label box, against the viewBox.
+function outsideViewBox(svg) {
+  const [vx, vy, vw, vh] = /viewBox="([^"]+)"/.exec(svg)[1].split(" ").map(Number);
+  const out = [];
+  const check = (x, y, what) => { if (x < vx || x > vx + vw || y < vy || y > vy + vh) out.push(what + " " + x + "," + y); };
+  for (const m of svg.matchAll(/<path class="dg-edge[^"]*" d="([^"]+)"/g)) {
+    let cx = 0;
+    let cy = 0;
+    for (const seg of m[1].matchAll(/([MLCc])([^MLCc]*)/g)) {
+      const nums = seg[2].trim().split(/[\s,]+/).map(Number);
+      const rel = seg[1] === "c";
+      let lx = cx;
+      let ly = cy;
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        lx = (rel ? cx : 0) + nums[i];
+        ly = (rel ? cy : 0) + nums[i + 1];
+        check(lx, ly, "path");
+      }
+      cx = lx;
+      cy = ly;
+    }
+  }
+  for (const m of svg.matchAll(/<rect class="dg-labelbg" x="([-\d.]+)" y="([-\d.]+)" width="([\d.]+)" height="([\d.]+)"/g)) {
+    const [x, y, w, h] = m.slice(1).map(Number);
+    check(x, y, "label");
+    check(x + w, y + h, "label");
+  }
+  return out;
+}
+
+test("back edges, self-loops and their labels stay inside the viewBox", () => {
+  for (const src of [
+    "graph TD\n A[Start] --> B[Process]\n B -->|retry| A",
+    "flowchart TD\n A[Start] --> B{ok?}\n B -->|yes| C[Done]\n C -->|no| B",
+    "graph TD\n A -->|again| A",
+    "graph LR\n A --> B\n B -->|back| A",
+    "graph BT\n A --> B\n B -->|back| A",
+    "graph RL\n A --> B\n B -->|back| A",
+    "graph TD\n A --> B\n B --> C\n C --> A\n C -->|a much longer label here| A\n B --> A",
+    "graph TD\n A -->|a very long label on a short edge| B",
+  ]) {
+    const svg = renderDiagram(src);
+    assert.notEqual(svg, null, src);
+    assert.deepEqual(outsideViewBox(svg), [], src + " -> " + /viewBox="[^"]+"/.exec(svg)[0]);
+    const [, , w, h] = /viewBox="([^"]+)"/.exec(svg)[1].split(" ").map(Number);
+    assert.match(svg, new RegExp('width="' + w + '" height="' + h + '"'), "the size attributes follow the viewBox");
+  }
+});
+
+test("a diagram without loops keeps its plain viewBox", () => {
+  assert.match(renderDiagram("graph TD\n A --> B"), /viewBox="0 0 \d+ \d+"/);
+});
+
+test("edges are merged, and a diagram with too many is refused quickly", () => {
+  assert.equal(parse("graph TD\n A --> B\n A --> B\n A --> B").edges.length, 1);
+  assert.equal(parse("graph TD\n A -->|x| B\n A -->|y| B").edges.length, 2, "different labels are different edges");
+
+  const rep = (prefix, n) => Array.from({ length: 20 }, () => Array.from({ length: n }, (_, i) => prefix + i).join("&")).join("&");
+  const bomb = "graph TD\n" + rep("L", 30) + " --> " + rep("R", 30);
+  const [svg, ms] = timed(() => renderDiagram(bomb));
+  assert.equal(svg, null);
+  assert.ok(ms < 500, "took " + ms.toFixed(0) + " ms");
+
+  // the same id repeated is one node, so this is one edge
+  const same = "graph TD\n" + Array(400).fill("A").join("&") + " --> " + Array(400).fill("B").join("&");
+  const [small, ms2] = timed(() => renderDiagram(same));
+  assert.notEqual(small, null);
+  assert.equal((small.match(/<path class="dg-edge/g) || []).length, 1);
+  assert.ok(small.length < 5000 && ms2 < 500);
+  assert.equal(renderDiagram("graph TD\n" + Array(800).fill("A").join("&") + " --> " + Array(800).fill("B").join("&")), null, "a line of 3 KB");
+
+  // distinct ids: 20 x 20 = 400 edges is over the limit, 3 x 3 is fine
+  const grid = (n) => "graph TD\n" + Array.from({ length: n }, (_, i) => "a" + i).join("&") + " --> " + Array.from({ length: n }, (_, i) => "b" + i).join("&");
+  assert.equal(renderDiagram(grid(20)), null);
+  assert.equal(parse(grid(3)).edges.length, 9);
+});
+
+test("a long run of white space after -- does not stall the parser", () => {
+  for (const ws of [" ", "\t"]) {
+    const src = "graph TD\nA -- " + ws.repeat(6400) + " x";
+    const [svg, ms] = timed(() => renderDiagram(src));
+    assert.equal(svg, null);
+    assert.ok(ms < 300, "took " + ms.toFixed(0) + " ms");
+    const [html, ms2] = timed(() => renderMarkdown("```mermaid\n" + src + "\n```"));
+    assert.ok(!/<svg/.test(html));
+    assert.ok(ms2 < 300, "markdown took " + ms2.toFixed(0) + " ms");
+  }
+  // a label with white space around it still parses
+  assert.equal(parse("graph TD\nA --   yes    --> B").edges[0].label, "yes");
+  // a line far longer than any real edge is refused rather than parsed
+  assert.equal(renderDiagram("graph TD\nA --> B" + "x".repeat(5000)), null);
+});
+
+test("ids that look like directives are nodes, and real directives are skipped", () => {
+  const g = parse("flowchart TD\n Start([Start]) --> Check{Valid?}\n Check -->|Yes| Done[Process]\n End([Finished])\n Done --> End");
+  const end = g.nodes.find((n) => n.id === "End");
+  assert.equal(end.text, "Finished");
+  assert.equal(end.shape, "pill");
+  assert.equal(g.edges.length, 3);
+
+  const click = parse("graph TD\n User --> Click\n Click[Click button] --> Handler[Run handler]");
+  assert.deepEqual(click.edges.map((e) => e.from + ">" + e.to), ["User>Click", "Click>Handler"]);
+  assert.equal(click.nodes.find((n) => n.id === "Click").text, "Click button");
+
+  const cls = parse("graph TD\n A --> B\n Class[Pick class] --> Style[Pick style]\n B --> C");
+  assert.deepEqual(cls.edges.map((e) => e.from + ">" + e.to), ["A>B", "Class>Style", "B>C"]);
+  assert.ok(parse("graph TD\n A --> B\n Direction[Dir] --> A").nodes.some((n) => n.id === "Direction"));
+  assert.ok(parse("graph TD\n A --> B\n Click[Go] --> A").nodes.some((n) => n.id === "Click"));
+
+  const real = parse("graph TD\n A --> B\n style A fill:#f9f\n classDef x fill:#fff\n class A x\n click A callback\n linkStyle 0 stroke:red\n direction LR");
+  assert.equal(real.edges.length, 1);
+  assert.equal(real.nodes.length, 2);
+});
+
+test("a chain is drawn whole or not at all", () => {
+  const chain = (n) => "graph TD\n" + Array.from({ length: n }, (_, i) => "N" + (i + 1)).join(" --> ");
+  const g = parse(chain(45));
+  assert.equal(g.nodes.length, 45);
+  assert.equal(g.edges.length, 44);
+  assert.match(renderDiagram(chain(45)), />N45</);
+  assert.equal(renderDiagram(chain(61)), null, "more than 60 nodes");
+  // far more hops than any real chain: refused, not cut short
+  assert.equal(renderDiagram("graph TD\n" + "A --> B --> ".repeat(150) + "A"), null);
+});

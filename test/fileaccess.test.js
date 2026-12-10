@@ -42,6 +42,34 @@ test("serializeMessage: OpenAI-compatible format", () => {
   assert.deepEqual(fa.serializeMessage(m, 4, m.length, true, "openai").content, "");
 });
 
+test("serializeMessage: a reply cut off in the middle of a tool call tells the model why that call did not run", () => {
+  const cut = [
+    { role: "user", content: "write the report" },
+    { role: "assistant", content: "", incomplete: "length", cutCalls: 1 },
+    { role: "user", content: "try again" },
+  ];
+  const WHY = "Your output was cut off by the length limit; make the call shorter (for example write a file in parts).";
+  for (const backend of ["openai", "ollama"]) {
+    const x = fa.serializeMessage(cut, 1, cut.length, true, backend);
+    assert.deepEqual(x, { role: "assistant", content: "[" + WHY + "]" }, backend);
+  }
+  // what the reply said before the cut stays, and the note follows it
+  cut[1].content = "I will write it now.";
+  assert.deepEqual(fa.serializeMessage(cut, 1, cut.length, true, "openai"), { role: "assistant", content: "I will write it now.\n\n[" + WHY + "]" });
+  // a request without tools has no calls to make shorter
+  assert.deepEqual(fa.serializeMessage(cut, 1, cut.length, false, "openai"), { role: "assistant", content: "I will write it now." });
+  cut[1].content = "";
+  assert.equal(fa.serializeMessage(cut, 1, cut.length, false, "openai"), null);
+  // a reply cut in its text, or one whose calls ran, says nothing of the kind
+  const plain = [{ role: "assistant", content: "half a sentence", incomplete: "length" }];
+  assert.deepEqual(fa.serializeMessage(plain, 0, 1, true, "openai"), { role: "assistant", content: "half a sentence" });
+  const ran = turn();
+  ran[1].cutCalls = 2;
+  const kept = fa.serializeMessage(ran, 1, ran.length, true, "openai");
+  assert.equal(kept.tool_calls.length, 2, "a reply whose calls were answered keeps them");
+  assert.ok(!/cut off/.test(kept.content));
+});
+
 test("serializeMessage: Ollama format", () => {
   const m = turn();
   assert.deepEqual(fa.serializeMessage(m, 1, m.length, true, "ollama"), {
@@ -398,4 +426,47 @@ test("interruptOrphans puts the result right after its reply, before later messa
     ["user", "assistant", "tool:a1", "user", "assistant", "tool:b1", "assistant"]);
   assert.equal(fa.interruptOrphans(undefined), 0);
   assert.equal(fa.interruptOrphans([null, { role: "assistant", toolCalls: [null] }]), 0);
+});
+
+// ---------- audit fixes: a fetch_url step says what the run read ----------
+
+test("describeCall for fetch_url names the address and the start that fetch_url really reads", () => {
+  const webtools = require("../webtools");
+  const cases = [
+    { url: "https://example.com/a" },
+    { link: "example.com", start: 16000 },
+    { url: 5, link: "https://b.example/x" },
+    { url: "   ", href: "https://c.example/y" },
+    { url: true, uri: "d.example" },
+    { url: ["https://e.example"], address: "e2.example" },
+    { url: null, website: "f.example" },
+    { url: "x.example", start: -5 },
+    { url: "x.example", start: "" , offset: 7 },
+    { url: "x.example", start: "1,000" },
+    { url: "x.example", start: "4_2" },
+    { url: "x.example", start: "  42  " },
+    { url: "x.example", start: 5.7 },
+    { url: "x.example", start: null, start_char: "12" },
+    { url: "x.example", start: 0, offset: 9 },
+    { url: "x.example", start: "abc" },
+    { url: "x.example", start: true },
+    { url: "x.example", start: {} },
+    { url: "x.example", start: "-3" },
+    {},
+    { start: 4 },
+    { url: "   " },
+  ];
+  for (const a of cases) {
+    const label = JSON.stringify(a);
+    const text = fa.describeCall("fetch_url", a);
+    let run = null;
+    try { run = webtools.fetchArgs(a); } catch (e) { run = { error: e.summary }; }
+    if (run.error === "No URL given") {
+      assert.match(text, /^Fetch \?/, label);
+    } else if (run.error === "Bad start") {
+      assert.match(text, /^Fetch x\.example \(start is not a number\)$/, label);
+    } else {
+      assert.equal(text, "Fetch " + run.url + (run.start > 0 ? " from character " + run.start : ""), label);
+    }
+  }
 });

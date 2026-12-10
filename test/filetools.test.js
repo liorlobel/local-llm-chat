@@ -12,6 +12,8 @@ const path = require("path");
 const { pathToFileURL } = require("url");
 
 const ft = require("../filetools");
+const wt = require("../writetools");
+const docx = require("../docx");
 
 const WIN = process.platform === "win32";
 const winOnly = { skip: WIN ? false : "Windows path rules" };
@@ -467,4 +469,526 @@ test("isPrivateName, isInside and isOnlineOnly", () => {
   assert.equal(ft.isOnlineOnly(st(0, 900)), false);
   assert.equal(ft.isOnlineOnly(st(8, 50000)), false);
   assert.equal(ft.isOnlineOnly(st(0, 50000, false)), false);
+});
+
+// ---------- the audit fixes ----------
+// Their folders are separate from root, whose contents the tests above count.
+
+const at = (name) => path.join(base, name);
+const runIn = (dir, name, args, extra) => ft.runTool(name, args, Object.assign({ roots: [at(dir)] }, extra));
+
+// What a stand-in replaces on fs.promises, put back by the returned function.
+function patchFsp(name, make) {
+  const real = fs.promises[name];
+  fs.promises[name] = make(real);
+  return () => { fs.promises[name] = real; };
+}
+
+test("read_docx shows a paragraph longer than a line in full, as several lines, and says so", async () => {
+  const words = Array.from({ length: 1000 }, (_, i) => "w" + String(i).padStart(3, "0")).join(" ") + " THE-END-MARKER.";
+  assert.ok(words.length > 5000);
+  put("docs/long.docx", docx.buildDocx("Intro\n\n" + words + "\n\nLast short."));
+  const r = await runIn("docs", "read_docx", { path: "long.docx" });
+  assert.equal(r.ok, true, r.text);
+  assert.match(r.text.split("\n")[0], /1 paragraph longer than 2,000 characters is shown as several lines\)$/);
+  const lines = r.text.split("\n").slice(1, -1);
+  assert.ok(lines.length >= 4, "the paragraph is several lines: " + lines.length);
+  for (const l of lines) assert.ok(l.replace(/^\d+: /, "").length <= ft.LIMITS.lineChars, l.slice(0, 40));
+  // nothing is lost: the pieces put back together are the paragraph (the breaks are at spaces)
+  const body = lines.slice(1, -1).map((l) => l.replace(/^\d+: /, "")).join(" ");
+  assert.equal(body, words);
+  assert.match(r.text, /THE-END-MARKER\.\n\d+: Last short\.\n\[The whole document, \d+ lines\.\]$/);
+  // and the lines can be paged like any others
+  const end = await runIn("docs", "read_docx", { path: "long.docx", start_line: lines.length });
+  assert.match(end.text, /Last short\./);
+  // a short document is as it was
+  put("docs/short.docx", docx.buildDocx("One\n\nTwo"));
+  const s = await runIn("docs", "read_docx", { path: "short.docx" });
+  assert.match(s.text, /\(\d+(\.\d)? KB, 2 paragraphs\)\n1: One\n2: Two\n\[The whole document, 2 lines\.\]$/);
+  // a paragraph with no spaces is cut by length, never in the middle of a surrogate pair
+  const smile = String.fromCodePoint(0x1f600);
+  put("docs/solid.docx", docx.buildDocx("a" + smile.repeat(1500)));
+  const solid = await runIn("docs", "read_docx", { path: "solid.docx" });
+  const got = solid.text.split("\n").slice(1, -1).map((l) => l.replace(/^\d+: /, "")).join("");
+  assert.equal(got, "a" + smile.repeat(1500));
+});
+
+test("read_docx says which lines it read, not 'the whole document', when it read a range", async () => {
+  const text = Array.from({ length: 300 }, (_, i) => "paragraph " + (i + 1)).join("\n");
+  put("docs/three-hundred.docx", docx.buildDocx(text));
+  let r = await runIn("docs", "read_docx", { path: "three-hundred.docx" });
+  assert.match(r.text, /\n\[The whole document, 300 lines\.\]$/);
+  assert.equal(r.summary, "Read three-hundred.docx (whole document)");
+  r = await runIn("docs", "read_docx", { path: "three-hundred.docx", start_line: 250 });
+  assert.match(r.text, /\n250: paragraph 250\n/);
+  assert.match(r.text, /\n\[Lines 250-300 of 300\.\]$/);
+  assert.equal(r.summary, "Read three-hundred.docx, lines 250-300 of 300");
+  r = await runIn("docs", "read_docx", { path: "three-hundred.docx", start_line: 1, end_line: 10 });
+  assert.match(r.text, /\n\[Lines 1-10 of 300\. More follows: call read_docx with start_line=11\.\]$/);
+  assert.doesNotMatch(r.text, /whole document/);
+  r = await runIn("docs", "read_docx", { path: "three-hundred.docx", start_line: 100, end_line: 110 });
+  assert.match(r.text, /\n\[Lines 100-110 of 300\. More follows: call read_docx with start_line=111\.\]$/);
+  // a read cut short by the page limit still says where to go on, as it did
+  r = await runIn("docs", "read_docx", { path: "three-hundred.docx", start_line: 1, end_line: 300 });
+  assert.match(r.text, /\n\[The whole document, 300 lines\.\]$/);
+});
+
+test("read_docx does not say it read 'the whole document' when the document was cut by the reader", async () => {
+  const note = "[... the document is longer than this tool reads ...]";
+  // a real document of more than 20,000 paragraphs: the reader keeps 20,000 and ends with its note
+  put("docs/huge.docx", docx.buildDocx(Array.from({ length: 20005 }, (_, i) => "p" + (i + 1)).join("\n")));
+  let r = await runIn("docs", "read_docx", { path: "huge.docx", start_line: 19995 });
+  assert.equal(r.ok, true, r.text);
+  assert.match(r.text, new RegExp("\n20001: " + note.replace(/[.[\]]/g, "\\$&") + "\n"));
+  const tail = r.text.split("\n").pop();
+  assert.match(tail, /^\[Lines 19995-20001 of 20,001, the last this tool reads\. The document goes on past what this tool reads/);
+  assert.doesNotMatch(r.text, /whole document/i);
+  assert.equal(r.summary, "Read huge.docx, lines 19995-20001 of 20,001");
+  // a page that does not reach the end of what is read still says where to go on, as for any document
+  r = await runIn("docs", "read_docx", { path: "huge.docx" });
+  assert.match(r.text, /\n\[Lines 1-\d+ of 20,001\. More follows: call read_docx with start_line=\d+\.\]$/);
+  assert.doesNotMatch(r.text, /whole document/i);
+
+  // all of the text the reader returned shown on one page, with the cut note as its last line
+  const real = docx.readDocx;
+  docx.readDocx = () => ({ text: "One\nTwo\n" + note, paragraphs: 2, tables: 0, cut: true });
+  try {
+    put("docs/cut.docx", docx.buildDocx("x"));
+    r = await runIn("docs", "read_docx", { path: "cut.docx" });
+    assert.equal(r.ok, true, r.text);
+    assert.match(r.text, new RegExp("\n3: " + note.replace(/[.[\]]/g, "\\$&") + "\n\\[All 3 lines this tool reads\\. The document goes on past what this tool reads"));
+    assert.doesNotMatch(r.text, /whole document/i);
+    assert.equal(r.summary, "Read cut.docx");
+    // and a document that was not cut is still the whole document
+    docx.readDocx = () => ({ text: "One\nTwo", paragraphs: 2, tables: 0, cut: false });
+    r = await runIn("docs", "read_docx", { path: "cut.docx" });
+    assert.match(r.text, /\n\[The whole document, 2 lines\.\]$/);
+    assert.equal(r.summary, "Read cut.docx (whole document)");
+  } finally {
+    docx.readDocx = real;
+  }
+});
+
+test("read_docx reads the macro-enabled and template forms of a Word package, as the Excel and PowerPoint tools do", async () => {
+  const bytes = docx.buildDocx("# Heading\n\nBody text.");
+  for (const ext of ["docx", "docm", "dotx", "dotm", "DOCM"]) {
+    put("docs/forms/doc." + ext, bytes);
+    const r = await runIn("docs", "read_docx", { path: "forms/doc." + ext });
+    assert.equal(r.ok, true, ext + ": " + r.text);
+    assert.match(r.text, /\n1: # Heading\n2: Body text\./, ext);
+    const c = await ft.checkTool("read_docx", { path: "forms/doc." + ext }, { roots: [at("docs")] });
+    assert.equal(c.ok, true, ext + ": " + c.text);
+  }
+  // an older .doc or .dot still has to be saved as .docx first
+  put("docs/forms/old.doc", "legacy");
+  put("docs/forms/old.dot", "legacy");
+  for (const name of ["old.doc", "old.dot"]) {
+    const r = await runIn("docs", "read_docx", { path: "forms/" + name });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /not a \.docx file/);
+    assert.match(r.text, /saved as \.docx/);
+  }
+  // read_file sends a Word file to read_docx, whatever its form
+  for (const ext of ["docx", "docm", "dotx", "dotm"]) {
+    const r = await runIn("docs", "read_file", { path: "forms/doc." + ext });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /Use read_docx to read it/, ext);
+  }
+  assert.equal(ft.kindOf("a.dotm"), "office");
+});
+
+test("checkTool turns away a read that cannot work before the user is asked about it", async () => {
+  put("checks/sub/inner.txt", "x");
+  put("checks/a.txt", "text\nmore\n");
+  put("checks/a.pdf", "%PDF-1.7");
+  put("checks/pic.png", "PNG");
+  put("checks/a.docx", docx.buildDocx("x"));
+  const o = { roots: [at("checks")] };
+  const refusal = async (name, args, re) => {
+    const c = await ft.checkTool(name, args, o);
+    assert.equal(c.ok, false, name + " " + JSON.stringify(args) + ": " + c.text);
+    assert.match(c.text, re, name + " " + JSON.stringify(args));
+    // the run says the same, so the user is told what the model would have been told
+    const r = await ft.runTool(name, args, o);
+    assert.equal(r.ok, false);
+    assert.equal(c.text, r.text, name + " " + JSON.stringify(args));
+  };
+  await refusal("read_docx", {}, /A path is needed/);
+  await refusal("read_docx", { path: "sub" }, /is a folder/);
+  await refusal("read_docx", { path: "a.txt" }, /not a \.docx file/);
+  await refusal("read_docx", { path: "a.docx", start_line: 9, end_line: 3 }, /end_line \(3\) is before start_line \(9\)/);
+  await refusal("read_file", { path: "a.pdf" }, /is a PDF/);
+  await refusal("read_file", { path: "pic.png" }, /is an image/);
+  await refusal("read_file", { path: "a.docx" }, /Use read_docx/);
+  await refusal("read_file", { path: "a.txt", start_line: 5, end_line: 2 }, /end_line \(2\) is before start_line \(5\)/);
+  // what can work is still asked about
+  for (const [name, args] of [["read_file", { path: "a.txt" }], ["read_file", { path: "a.txt", start_line: 2, end_line: 2 }],
+    ["read_docx", { path: "a.docx" }], ["read_docx", { path: "a.docx", start_line: 1, end_line: 1 }]]) {
+    const c = await ft.checkTool(name, args, o);
+    assert.equal(c.ok, true, name + " " + JSON.stringify(args) + ": " + c.text);
+  }
+});
+
+test("the credential files and folders of Windows, as well as of Unix, are private", async () => {
+  put("fakehome/AppData/Roaming/terraform.d/credentials.tfrc.json", "{\"token\":\"t\"}\n");
+  put("fakehome/AppData/Roaming/.terraform.d/credentials.tfrc.json", "{\"token\":\"t\"}\n");
+  put("fakehome/AppData/Roaming/gnupg/trustdb.gpg", "trust\n");
+  put("fakehome/AppData/Roaming/gcloud/credentials.db", "db\n");
+  put("fakehome/work/credentials.tfrc.json", "{\"token\":\"t\"}\n");
+  put("fakehome/work/terraform.rc", "credentials \"app.terraform.io\" {}\n");
+  put("fakehome/work/.terraformrc", "credentials \"app.terraform.io\" {}\n");
+  put("fakehome/work/credentials.md", "not a secret\n");
+  for (const p of ["AppData/Roaming/terraform.d/credentials.tfrc.json", "AppData/Roaming/.terraform.d/credentials.tfrc.json",
+    "AppData/Roaming/gnupg/trustdb.gpg", "AppData/Roaming/gcloud/credentials.db", "work/credentials.tfrc.json", "work/terraform.rc",
+    "work/.terraformrc"]) {
+    const r = await runIn("fakehome", "read_file", { path: p });
+    assert.equal(r.ok, false, p);
+    assert.match(r.text, PRIVATE, p);
+  }
+  const r = await runIn("fakehome", "read_file", { path: "work/credentials.md" });
+  assert.equal(r.ok, true, "a name that only starts like a private one is read: " + r.text);
+  assert.ok(ft.isPrivateName("terraform.d", true) && ft.isPrivateName("gnupg", true) && !ft.isPrivateName("gnupg", false));
+});
+
+test("a chosen folder that is, or is inside, a private folder is not used, whatever the order of the chosen folders", async () => {
+  put("fakehome/.kube/config", "token: abc\n");
+  put("fakehome/.aws/cli/cache/abc.json", "{\"SecretAccessKey\":\"x\"}\n");
+  put("fakehome/AppData/Roaming/gcloud/configurations/config_default", "[core] SecretAccessKey\n");
+  put("fakehome/src/gnupg/doc/readme.txt", "documentation of a program that is called gnupg\n");
+  put("fakehome/notes.txt", "n\n");
+  const home = at("fakehome");
+  const kube = path.join(home, ".kube");
+  const cli = path.join(home, ".aws", "cli");
+  const conf = path.join(home, "AppData", "Roaming", "gcloud", "configurations");
+
+  // the folder is a private one
+  let ctx = await ft.prepareContext({ roots: [kube] });
+  assert.deepEqual(ctx.roots, []);
+  assert.equal(ctx.skipped.length, 1);
+  assert.equal(ctx.skipped[0].path, kube);
+  assert.match(ctx.skipped[0].why, /private folder \(\.kube/);
+  assert.match(ft.skippedNote(ctx), /^Chosen folders not used in this call: .*\.kube \(is or is inside a private folder/);
+  for (const [name, args] of [["read_file", { path: "config" }], ["list_directory", {}], ["search_text", { query: "token" }], ["find_files", { pattern: "*" }]]) {
+    const r = await ft.runTool(name, args, { roots: [kube] });
+    assert.equal(r.ok, false, name);
+    assert.match(r.text, /none of the allowed folders can be opened/, name);
+    assert.match(r.text, /\.kube \(is or is inside a private folder/, name);
+  }
+  // the folder is inside one, however deep, and the verdict is the same in either order
+  ctx = await ft.prepareContext({ roots: [cli] });
+  assert.deepEqual(ctx.roots, []);
+  for (const roots of [[cli, home], [home, cli]]) {
+    ctx = await ft.prepareContext({ roots });
+    assert.deepEqual(ctx.roots.map((r) => r.path), [home], roots.join(" | "));
+    const file = path.join(cli, "cache", "abc.json");
+    let r = await ft.runTool("read_file", { path: file }, { roots });
+    assert.equal(r.ok, false, roots.join(" | "));
+    assert.match(r.text, PRIVATE);
+    r = await ft.runTool("search_text", { query: "SecretAccessKey" }, { roots });
+    assert.match(r.text, /^No matches/, roots.join(" | "));
+  }
+  // a folder with a plain-named private folder above it (gcloud) is not used next to the folder that holds it either
+  for (const roots of [[conf, home], [home, conf]]) {
+    ctx = await ft.prepareContext({ roots });
+    assert.deepEqual(ctx.roots.map((r) => r.path), [home], roots.join(" | "));
+    const r = await ft.runTool("search_text", { query: "SecretAccessKey" }, { roots });
+    assert.doesNotMatch(r.text, /config_default/, roots.join(" | "));
+    const f = await ft.runTool("read_file", { path: path.join(conf, "config_default") }, { roots });
+    assert.match(f.text, PRIVATE, roots.join(" | "));
+  }
+  // a plain-named private folder as the chosen folder itself is not used
+  ctx = await ft.prepareContext({ roots: [path.join(home, "AppData", "Roaming", "gcloud")] });
+  assert.deepEqual(ctx.roots, []);
+  // but a plain name above it is an ordinary word: a project in a folder called gnupg, or inside one
+  ctx = await ft.prepareContext({ roots: [path.join(home, "src", "gnupg", "doc")] });
+  assert.equal(ctx.roots.length, 1);
+  const doc = await ft.runTool("read_file", { path: "readme.txt" }, { roots: [path.join(home, "src", "gnupg", "doc")] });
+  assert.equal(doc.ok, true, doc.text);
+  // a folder that is gone, or an ordinary one, leaves nothing to say
+  ctx = await ft.prepareContext({ roots: [home, at("gone-for-good")] });
+  assert.deepEqual(ctx.skipped, []);
+
+  // the write tools have no folder to write in
+  const keep = fs.readFileSync(path.join(kube, "config"), "utf8");
+  const w = await wt.runWriteTool("write_file", { path: path.join(kube, "config"), content: "x", overwrite: true },
+    { roots: [kube], writable: [kube], mode: "check", denyDirs: [], backupDir: at("backups") });
+  assert.equal(w.ok, false);
+  assert.match(w.text, /no folder you may write to/i);
+  assert.equal(fs.readFileSync(path.join(kube, "config"), "utf8"), keep);
+});
+
+test("a single chosen folder inside gcloud, gnupg or terraform.d of AppData or .config is not used; a project with such a name is", async () => {
+  put("fakehome2/AppData/Roaming/gcloud/legacy_credentials/me@x.com/adc.json", "{\"refresh_token\":\"r\"}\n");
+  put("fakehome2/AppData/Roaming/gnupg/private-keys-v1.d/note.txt", "key material\n");
+  put("fakehome2/AppData/Roaming/terraform.d/plugins/note.txt", "token\n");
+  put("fakehome2/AppData/Local/gcloud/logs/note.txt", "log\n");
+  put("fakehome2/.config/gcloud/legacy_credentials/me@x.com/adc.json", "{\"refresh_token\":\"r\"}\n");
+  put("fakehome2/src/gnupg/doc/readme.txt", "documentation of a program that is called gnupg\n");
+  put("fakehome2/src/terraform.d/live/notes.txt", "a project folder\n");
+  put("fakehome2/AppData/Local/Temp/gnupg/doc/notes.txt", "a temporary folder called gnupg\n");
+  put("fakehome2/AppData/Local/Programs/tool/readme.txt", "an ordinary program folder\n");
+  const home = at("fakehome2");
+  const inside = [
+    ["AppData", "Roaming", "gcloud", "legacy_credentials"],
+    ["AppData", "Roaming", "gnupg", "private-keys-v1.d"],
+    ["AppData", "Roaming", "terraform.d", "plugins"],
+    ["AppData", "Local", "gcloud", "logs"],
+    [".config", "gcloud", "legacy_credentials", "me@x.com"],
+  ].map((names) => path.join(home, ...names));
+  for (const dir of inside) {
+    const ctx = await ft.prepareContext({ roots: [dir] });
+    assert.deepEqual(ctx.roots, [], dir);
+    assert.equal(ctx.skipped.length, 1, dir);
+    assert.match(ctx.skipped[0].why, /private folder \((gcloud|gnupg|terraform\.d)/, dir);
+    assert.match(ft.privateRootName(dir), /^(gcloud|gnupg|terraform\.d)$/, dir);
+    for (const [name, args] of [["list_directory", {}], ["search_text", { query: "refresh_token" }], ["find_files", { pattern: "*" }]]) {
+      const r = await ft.runTool(name, args, { roots: [dir] });
+      assert.equal(r.ok, false, name + " " + dir);
+      assert.match(r.text, /none of the allowed folders can be opened/, name + " " + dir);
+    }
+  }
+  // the secret itself is not read, whichever way the folder was chosen
+  const adc = path.join(home, "AppData", "Roaming", "gcloud", "legacy_credentials", "me@x.com", "adc.json");
+  for (const roots of [[inside[0]], [inside[0], home], [home, inside[0]]]) {
+    const r = await ft.runTool("read_file", { path: adc }, { roots });
+    assert.equal(r.ok, false, roots.join(" | "));
+    assert.doesNotMatch(r.text, /refresh_token/, roots.join(" | "));
+  }
+  // a plain name elsewhere is an ordinary word
+  for (const dir of [path.join(home, "src", "gnupg", "doc"), path.join(home, "src", "terraform.d", "live"), path.join(home, "AppData", "Local", "Programs", "tool"),
+    path.join(home, "AppData", "Local", "Temp", "gnupg", "doc")]) {
+    const ctx = await ft.prepareContext({ roots: [dir] });
+    assert.equal(ctx.roots.length, 1, dir);
+    assert.deepEqual(ctx.skipped, [], dir);
+    assert.equal(ft.privateRootName(dir), null, dir);
+  }
+  const doc = await ft.runTool("read_file", { path: "readme.txt" }, { roots: [path.join(home, "src", "gnupg", "doc")] });
+  assert.equal(doc.ok, true, doc.text);
+});
+
+test("a chosen folder that does not answer is left out of the call, which still runs and says so", { timeout: 20000 }, async () => {
+  const hung = at("offline-share");
+  const hung2 = at("offline-share-2");
+  const restore = patchFsp("realpath", (real) => function (p, ...rest) {
+    const s = String(p);
+    return s === hung || s === hung2 ? new Promise(() => {}) : real.call(fs.promises, p, ...rest);
+  });
+  try {
+    const t0 = Date.now();
+    const ctx = await ft.prepareContext({ roots: [hung, hung2, root], folderWaitMs: 200 });
+    const took = Date.now() - t0;
+    assert.deepEqual(ctx.roots.map((r) => r.path), [root]);
+    assert.deepEqual(ctx.skipped.map((s) => s.path), [hung, hung2]);
+    assert.match(ctx.skipped[0].why, /did not answer within 0\.2 seconds/);
+    assert.ok(took < 1500, "the folders were looked at together, not one after the other: " + took + " ms");
+
+    const r = await run("read_file", { path: "notes.txt" }, { roots: [hung, root], folderWaitMs: 200 });
+    assert.equal(r.ok, true, r.text);
+    assert.match(r.text, /\n1: alpha\n/);
+    assert.match(r.text, /\n\[Chosen folders not used in this call: .*offline-share \(did not answer within 0\.2 seconds/);
+
+    // the same note when the call fails, and when no folder is left
+    const miss = await run("read_file", { path: "missing.txt" }, { roots: [hung, root], folderWaitMs: 200 });
+    assert.match(miss.text, /^Error: Not found: missing\.txt\n\[Chosen folders not used in this call: /);
+    const none = await ft.runTool("list_directory", {}, { roots: [hung], folderWaitMs: 200 });
+    assert.equal(none.ok, false);
+    assert.match(none.text, /^Error: none of the allowed folders can be opened\. The user can check them in Settings\.\n\[Chosen folders not used/);
+    const check = await ft.checkTool("read_file", { path: "notes.txt" }, { roots: [hung], folderWaitMs: 200 });
+    assert.equal(check.ok, false);
+    assert.match(check.text, /did not answer/);
+    const fine = await ft.checkTool("read_file", { path: "notes.txt" }, { roots: [hung, root], denyDirs: [own], folderWaitMs: 200 });
+    assert.equal(fine.ok, true, fine.text);
+  } finally { restore(); }
+});
+
+test("find_files and search_text say when they could not open a folder, instead of reporting that nothing is there", async () => {
+  put("unopened/open/a.txt", "zebra-term here\n");
+  put("unopened/locked/b.txt", "zebra-term there\n");
+  put("unopened/locked/deeper/c.txt", "zebra-term too\n");
+  const locked = at("unopened/locked");
+  const restore = patchFsp("readdir", (real) => function (p, ...rest) {
+    return String(p) === locked ? Promise.reject(Object.assign(new Error("access denied"), { code: "EACCES" })) : real.call(fs.promises, p, ...rest);
+  });
+  try {
+    let r = await runIn("unopened", "find_files", { pattern: "b.txt" });
+    assert.match(r.text, /^Nothing matches "b\.txt" in .* \(2 folders searched\)\.\n1 folder could not be opened and was not searched \(.*locked\), so it may hold more\.$/);
+    assert.match(r.summary, /some folders not opened/);
+    r = await runIn("unopened", "find_files", { pattern: "*.txt" });
+    assert.match(r.text, /^Found 1 match /);
+    assert.match(r.text, /\n1 folder could not be opened and was not searched /);
+    r = await runIn("unopened", "search_text", { query: "zebra-term" });
+    assert.match(r.text, /^Found 1 match for "zebra-term" in .* \(1 file searched\):\n/);
+    assert.match(r.text, /\n1 folder could not be opened and was not searched \(.*locked\), so it may hold more\.$/);
+    r = await runIn("unopened", "search_text", { query: "zebra-term", path: "locked" });
+    assert.match(r.text, /^No matches for /);
+    assert.match(r.text, /\n1 folder could not be opened and was not searched /);
+  } finally { restore(); }
+  // with nothing wrong the notes are not there
+  const r = await runIn("unopened", "find_files", { pattern: "b.txt" });
+  assert.match(r.text, /^Found 1 match /);
+  assert.doesNotMatch(r.text, /could not be opened/);
+});
+
+// A directory of fake entries for the tools to read: names in an order no sort would keep.
+function fakeEntries(n) {
+  let seed = 12345;
+  const names = [];
+  for (let i = 0; i < n; i++) {
+    seed = (seed * 1103515245 + 12345) >>> 0;
+    names.push("f" + seed.toString(16).padStart(8, "0") + "-" + (i % 97) + ".dat");
+  }
+  const ent = (name) => ({ name, isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true });
+  return { names, ents: () => names.map(ent) };
+}
+
+test("a folder of a hundred thousand names is listed and walked without sorting all of them", { timeout: 60000 }, async () => {
+  const dir = at("bigdir");
+  fs.mkdirSync(dir, { recursive: true });
+  const big = fakeEntries(150000);
+  const restore = patchFsp("readdir", (real) => function (p, ...rest) {
+    return String(p) === dir ? Promise.resolve(big.ents()) : real.call(fs.promises, p, ...rest);
+  });
+  try {
+    const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+    const expected = big.names.slice().sort((a, b) => collator.compare(a, b)).slice(0, ft.LIMITS.listEntries);
+
+    let t0 = Date.now();
+    let r = await ft.runTool("list_directory", { path: dir }, { roots: [dir] });
+    const listed = Date.now() - t0;
+    assert.equal(r.ok, true, r.text.slice(0, 200));
+    const lines = r.text.split("\n");
+    assert.equal(lines[0], "Folder " + dir + ": 0 folders, 150,000 files. Showing the first 500.");
+    assert.deepEqual(lines.slice(1).map((l) => l.replace(/ {2}\(.*$/, "")), expected);
+    assert.equal(r.summary, "Listed bigdir: 150,000 items");
+    assert.ok(listed < 4000, "list_directory took " + listed + " ms");
+
+    t0 = Date.now();
+    r = await ft.runTool("find_files", { pattern: "*.nothing" }, { roots: [dir] });
+    const walked = Date.now() - t0;
+    assert.match(r.text, /^Nothing matches /);
+    assert.match(r.text, /\[Stopped after looking at 50,000 entries\. Give a narrower path\.\]$/);
+    assert.ok(walked < 4000, "find_files took " + walked + " ms");
+    // the 50,000 it looked at are the first 50,000 by name
+    const seen = [];
+    r = await ft.runTool("find_files", { pattern: "*.dat" }, { roots: [dir] });
+    assert.match(r.text, /^Found 200 matches /);
+    for (const l of r.text.split("\n").slice(1, 201)) seen.push(path.basename(l.replace(/ {2}\(.*$/, "")));
+    assert.deepEqual(seen, big.names.slice().sort((a, b) => collator.compare(a, b)).slice(0, 200));
+  } finally { restore(); }
+});
+
+test("firstSorted gives what sorting everything and taking the first n gives, equal names included", () => {
+  const cmp = (a, b) => a.k - b.k;
+  const items = Array.from({ length: 2000 }, (_, i) => ({ k: (i * 7919) % 50, i }));
+  for (const n of [1, 2, 5, 100, 999, 1000, 1500, 1999, 2000, 5000]) {
+    assert.deepEqual(ft.firstSorted(items, n, cmp), items.slice().sort(cmp).slice(0, n), "n = " + n);
+  }
+  assert.deepEqual(ft.firstSorted(items, 0, cmp), []);
+  assert.deepEqual(ft.firstSorted([], 5, cmp), []);
+  const before = items.slice();
+  ft.firstSorted(items, 10, cmp);
+  assert.deepEqual(items, before, "the list given is left as it was");
+});
+
+test("search_text looks along the whole of a very long line", async () => {
+  put("longlines/min.json", "{" + "\"a\":1,".repeat(3000) + "\"needle\":2}\n");
+  put("longlines/cr.txt", "x".repeat(15000) + " the needle is here\r" + "y".repeat(100) + "\r");
+  put("longlines/short.txt", "needle\n");
+  const r = await runIn("longlines", "search_text", { query: "needle" });
+  assert.match(r.text, /^Found 3 matches for "needle" .*\(3 files searched\):\n/);
+  assert.ok(r.text.includes("\"needle\":2}"), r.text.slice(-400));
+  assert.ok(r.text.includes("the needle is here"), r.text.slice(-400));
+  const one = await runIn("longlines", "search_text", { query: "needle", path: "min.json" });
+  assert.match(one.text, /^Found 1 match /);
+  // a match that is a little past the old limit of 10,000 characters is found too, with no tab left in what is shown
+  put("longlines/tabs.txt", "a\tb ".repeat(2600) + "needle\tend\n");
+  const t = await runIn("longlines", "search_text", { query: "needle", path: "tabs.txt" });
+  assert.match(t.text, /\n {2}1: \.\.\..*needle end/);
+  assert.ok(!t.text.includes("\t"));
+});
+
+test("a file over 8 MB is decoded the same whatever lines are asked for", { timeout: 60000 }, async () => {
+  const E = String.fromCharCode(233);
+  const MOJIBAKE = "caf" + String.fromCharCode(0xc3, 0xa9);
+  const lines = 90000;
+  const text = (e) => Array.from({ length: lines }, (_, i) => "caf" + e + " " + String(i + 1).padStart(6, "0") + " " + "z".repeat(80)).join("\n") + "\n";
+  // valid UTF-8 all through, then one line in Latin-1
+  put("enc/mixed.log", Buffer.concat([Buffer.from(text(E), "utf8"), Buffer.from("caf" + E + " last\n", "latin1")]));
+  put("enc/clean.log", Buffer.from(text(E), "utf8"));
+  assert.ok(fs.statSync(at("enc/mixed.log")).size > 8 << 20);
+  const first = await runIn("enc", "read_file", { path: "mixed.log", start_line: 5, end_line: 6 });
+  const late = await runIn("enc", "read_file", { path: "mixed.log", start_line: 89999, end_line: 90001 });
+  assert.equal(first.ok, true, first.text.slice(0, 200));
+  assert.match(first.text.split("\n")[0], /, Windows-1252\)$/);
+  assert.match(late.text.split("\n")[0], /, Windows-1252\)$/);
+  assert.ok(first.text.includes("5: " + MOJIBAKE + " 000005 "), "the same decoding for the early lines: " + first.text.slice(0, 120));
+  assert.ok(late.text.includes("89999: " + MOJIBAKE + " 089999 "), late.text.slice(0, 160));
+  assert.ok(late.text.includes("90001: caf" + E + " last"), "the last line is Latin-1, read as it");
+  // a file that is all valid UTF-8 is UTF-8 wherever it is read
+  for (const range of [{ start_line: 5, end_line: 6 }, { start_line: 89990, end_line: 89991 }, {}]) {
+    const r = await runIn("enc", "read_file", Object.assign({ path: "clean.log" }, range));
+    assert.match(r.text.split("\n")[0], /, UTF-8\)$/, JSON.stringify(range));
+    assert.ok(r.text.includes("caf" + E + " 0"), JSON.stringify(range));
+  }
+});
+
+test("codeBearing: the names that run code later, and only those", () => {
+  const kind = (p) => (ft.codeBearing(p) || {}).kind || null;
+  for (const p of [".git/hooks/pre-commit", "C:\\work\\proj\\.git\\hooks\\post-checkout", "proj/.git/config", ".gitconfig", "C:\\Users\\x\\.gitconfig",
+    ".vscode/tasks.json", "proj/.vscode/tasks.json", "Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1", "Microsoft.VSCode_profile.ps1",
+    "profile.ps1", ".bashrc", ".zshrc", ".profile", "autorun.inf", ".config/fish/config.fish",
+    "C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\notes.txt"]) {
+    assert.equal(kind(p), "autorun", p);
+  }
+  for (const p of ["run.bat", "build.CMD", "x.ps1", "evil.vbs", "evil.hta", "tweak.reg", "install.sh", "dir\\a.wsf", "link.lnk", "page.url"]) {
+    assert.equal(kind(p), "script", p);
+  }
+  for (const p of ["notes.txt", "README.md", "src/app.js", "tool.py", "package.json", "config.json", "hooks.txt", "proj/.git/HEAD", "proj/.git/info/exclude",
+    ".vscode/settings.json", "bat", ".bat", "myprofile.txt", "a/config", "tasks.json", "startup.txt", "ps1"]) {
+    assert.equal(ft.codeBearing(p), null, p);
+  }
+  assert.match(ft.codeBearing(".git/hooks/pre-commit").reason, /Git hook/);
+});
+
+test("codeBearing: the hooks and configuration of submodules, worktrees, bare repositories and XDG git", () => {
+  const kind = (p) => (ft.codeBearing(p) || {}).kind || null;
+  for (const p of [".git/modules/sub/hooks/pre-commit", "proj\\.git\\modules\\sub\\hooks\\post-merge", ".git/modules/a/b/hooks/pre-push",
+    ".git/modules/a/modules/b/hooks/pre-commit", ".git/modules/sub/config", ".git/modules/a/b/config", ".git/modules/a/modules/b/config",
+    ".git/worktrees/w/config.worktree", ".git/config.worktree", "bare.git/hooks/post-receive", "srv/repos/bare.git/config",
+    "C:\\Users\\x\\.config\\git\\config", "~/.config/git/config", ".config/git/hooks/pre-commit", "proj/.git/hooks/sub/dir/x"]) {
+    assert.equal(kind(p), "autorun", p);
+  }
+  for (const p of ["proj/.git/modules/sub/HEAD", "proj/.git/modules/sub/refs/heads/config", "proj/.git/refs/heads/config", ".git/logs/refs/heads/config",
+    ".git/modules/sub/info/exclude", ".git/worktrees/w/HEAD", ".config/git/ignore", ".config/git/attributes", ".config/other/config",
+    "git/config", "proj/hooks/pre-commit", "src/hooks/useThing.js", "proj/config", "bare/config", ".config/config", "foo.github/config"]) {
+    assert.equal(ft.codeBearing(p), null, p);
+  }
+  assert.match(ft.codeBearing(".git/modules/sub/hooks/pre-commit").reason, /Git hook/);
+  assert.match(ft.codeBearing("bare.git/hooks/post-receive").reason, /Git hook/);
+  assert.match(ft.codeBearing(".git/modules/sub/config").reason, /Git's own configuration/);
+  assert.match(ft.codeBearing("~/.config/git/config").reason, /Git configuration of the user/);
+});
+
+test("write_file refuses the hooks and configuration of submodules, bare repositories and XDG git, in both modes", async () => {
+  const dir = at("gitwrite");
+  fs.mkdirSync(dir, { recursive: true });
+  const opts = (mode) => ({ roots: [dir], writable: [dir], mode, denyDirs: [], backupDir: at("backups") });
+  for (const rel of [".git/modules/sub/hooks/pre-commit", ".git/modules/sub/config", ".git/worktrees/w/config.worktree",
+    "bare.git/hooks/post-receive", "bare.git/config", ".config/git/config", ".config/git/hooks/pre-commit"]) {
+    for (const mode of ["check", "run"]) {
+      const r = await wt.runWriteTool("write_file", { path: path.join(dir, ...rel.split("/")), content: "#!/bin/sh\necho hi\n" }, opts(mode));
+      assert.equal(r.ok, false, rel + " " + mode);
+      assert.match(r.text, /these tools do not write it/, rel + " " + mode);
+    }
+    assert.ok(!fs.existsSync(path.join(dir, ...rel.split("/"))), rel + " was not created");
+  }
+  const fine = await wt.runWriteTool("write_file", { path: path.join(dir, "docs", "hooks.md"), content: "notes\n" }, opts("check"));
+  assert.equal(fine.ok, true, fine.text);
+});
+
+test("the script extensions are listed for the callers that decide when to ask", () => {
+  assert.ok(Array.isArray(ft.SCRIPT_EXTS) || ft.SCRIPT_EXTS instanceof Set);
+  const has = (x) => (ft.SCRIPT_EXTS instanceof Set ? ft.SCRIPT_EXTS.has(x) : ft.SCRIPT_EXTS.includes(x));
+  for (const x of ["bat", "cmd", "ps1", "vbs", "hta", "reg", "sh"]) assert.ok(has(x), x);
+  for (const x of ["js", "py", "txt", "json", "md"]) assert.ok(!has(x), x);
 });

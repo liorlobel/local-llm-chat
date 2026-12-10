@@ -40,20 +40,44 @@
       " kept in files in the app's data folder. A copy is made each day (the last 14 are kept), and importing never replaces a chat.";
   }
 
-  // Adds what a file or a backup holds, saves, and shows the result.
-  function takeIn(textOfFile, label) {
-    const r = DataIO.parseImport(textOfFile);
+  // Adds what a file or a backup holds, saves, and shows the result. `trusted` is for the app's
+  // own backups (the approvals the user gave a chat come back with it); a file never has them.
+  function takeIn(textOfFile, label, trusted) {
+    const opts = { trusted: trusted === true };
+    const r = DataIO.parseImport(textOfFile, opts);
     if (!r.ok) { say(label + ": " + r.error); return; }
-    let id = Date.now();
-    const used = new Set(conversations.map((c) => String(c.id)));
-    const makeId = () => { while (used.has(String(id))) id++; used.add(String(id)); return id; };
-    // Projects: the file's projects join by name, and its chats follow to the ids they have here.
-    const known = Array.isArray(settings.projects) ? settings.projects : [];
-    const pj = DataIO.mergeProjects(known, r.projects, () => "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    let m, p, pj;
+    try {
+      let id = Date.now();
+      const used = new Set(conversations.map((c) => String(c.id)));
+      const makeId = () => { while (used.has(String(id))) id++; used.add(String(id)); return id; };
+      // Projects: the file's projects join by id, then by name, and its chats follow to the ids
+      // they have here.
+      const known = Array.isArray(settings.projects) ? settings.projects : [];
+      pj = DataIO.mergeProjects(known, r.projects, () => "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+      const incoming = DataIO.remapProjects(r.conversations, pj.map, pj.list.map((x) => x.id));
+      m = DataIO.mergeConversations(conversations, incoming, makeId, opts);
+      p = DataIO.mergePresets(presets, r.presets);
+    } catch (e) {
+      say(label + ": could not be added (" + ((e && e.message) || e) + "). Nothing was changed.");
+      return;
+    }
+    // All the chats are saved as one piece of text, and a string has a longest length: a list that
+    // grows past what can be written would fail every save from then on. So it is checked here,
+    // before anything is changed, and the toast does not say "added" for chats that cannot be kept.
+    const was = DataIO.estimateSize(conversations);
+    const grown = DataIO.estimateSize(m.list);
+    if (grown > DataIO.MAX_SIZE && grown > was) {
+      say(label + ": not added - your chats would take " + bytes(grown) + " (" + bytes(was) + " now), more than the " +
+        bytes(DataIO.MAX_SIZE) + " that can be saved safely. Nothing was changed.");
+      return;
+    }
+    try { JSON.stringify(m.list); } // what the save will do; it throws for a value it cannot write
+    catch (e) {
+      say(label + ": not added - the chats could not be written out with it (" + ((e && e.message) || e) + "). Nothing was changed.");
+      return;
+    }
     if (pj.added) { settings.projects = pj.list; saveSettings(); }
-    const incoming = DataIO.remapProjects(r.conversations, pj.map, pj.list.map((x) => x.id));
-    const m = DataIO.mergeConversations(conversations, incoming, makeId);
-    const p = DataIO.mergePresets(presets, r.presets);
     // Newest first, as the sidebar shows them; the order of chats with no date is kept.
     const when = (c) => Number(c.createdAt) || Number(c.id) || 0;
     const sorted = m.list.map((c, i) => ({ c, i })).sort((a, b) => when(b.c) - when(a.c) || a.i - b.i).map((x) => x.c);
@@ -68,8 +92,19 @@
     say(DataIO.summarize({ added: m.added, same: m.same, copies: m.copies, presets: p.added, projects: pj.added, skipped: r.skipped }));
   }
 
+  // The version of the app, for the file an export writes ("" when it cannot be had).
+  async function appVersion() {
+    try {
+      const u = typeof api.getUpdate === "function" ? await api.getUpdate() : null;
+      return u && typeof u.current === "string" ? u.current : "";
+    } catch (e) { return ""; }
+  }
+
   byId("dataExport").addEventListener("click", async () => {
-    const res = await api.storage.exportAll(DataIO.buildExport(conversations, presets, "", Date.now(), settings.projects));
+    let out;
+    try { out = DataIO.buildExport(conversations, presets, await appVersion(), Date.now(), settings.projects); }
+    catch (e) { say("Could not export: " + ((e && e.message) || e)); return; }
+    const res = await api.storage.exportAll(out);
     if (res && res.saved) say("Saved " + res.path);
     else if (res && res.error) say("Could not save: " + res.error);
   });
@@ -99,12 +134,13 @@
       what.textContent = b.when + " - " + (b.key === "presets" ? "presets" : "chats") + ", " + kind + ", " + bytes(b.size);
       const add = document.createElement("button");
       add.type = "button";
-      add.textContent = "Add to my chats";
-      add.title = "Adds the chats that are not here now. Nothing is replaced.";
+      const ofPresets = b.key === "presets";
+      add.textContent = ofPresets ? "Add to my presets" : "Add to my chats";
+      add.title = ofPresets ? "Adds the presets that are not here now. Nothing is replaced." : "Adds the chats that are not here now. Nothing is replaced.";
       add.addEventListener("click", async () => {
         const r = await api.storage.readBackup(b.name);
         if (!r.ok) { say("Could not read the backup: " + r.error); return; }
-        takeIn(r.text, b.name);
+        takeIn(r.text, b.name, true); // the app's own copy: what the user allowed in a chat stays allowed
       });
       row.append(what, add);
       list.appendChild(row);
@@ -126,9 +162,27 @@
 
   const fileList = byId("dataFileList");
   const when = (t) => new Date(t).toLocaleString();
+  // How many copies the main process lists at most (BACKUP_LIST_MAX in fileaccess-main.js).
+  const FILE_LIST_MAX = 1000;
 
   async function showFiles() {
-    const items = api.fileBackups ? await api.fileBackups.list() : [];
+    const answer = api.fileBackups ? await api.fileBackups.list() : [];
+    // The main process answers { items, truncated }: it asks for one row more than it returns,
+    // so "truncated" is true only when copies were really left out. A bare list (an older
+    // answer) cannot tell, so a list that is as long as the most it returns counts as cut.
+    const bare = Array.isArray(answer);
+    const items = bare ? answer : (answer && Array.isArray(answer.items) ? answer.items : []);
+    // The list cannot be paged: a cut one says that there are older copies, and where they are
+    // (the folder of the file copies, not the "backups folder" of the chats above). Asked before
+    // the rows are made, so that two calls close together cannot each add the note.
+    const full = bare ? items.length >= FILE_LIST_MAX : !!(answer && answer.truncated);
+    let where = "";
+    if (full) {
+      try {
+        const st = typeof api.getFileAccess === "function" ? await api.getFileAccess() : null;
+        where = st && typeof st.backupDir === "string" ? st.backupDir : "";
+      } catch (e) { /* the note then says where to look */ }
+    }
     fileList.innerHTML = "";
     if (!items.length) {
       const none = document.createElement("div");
@@ -161,6 +215,13 @@
       row.append(what, restore, show);
       fileList.appendChild(row);
     }
+    if (full) {
+      const more = document.createElement("div");
+      more.className = "upd-text";
+      more.textContent = "Showing the newest " + items.length.toLocaleString("en-US") + " copies; older ones are still on disk in " +
+        (where || "the backups folder named under Tools in Settings") + ".";
+      fileList.appendChild(more);
+    }
     fileList.classList.remove("hidden");
   }
 
@@ -174,7 +235,9 @@
   byId("dataAtt").addEventListener("click", async () => {
     const files = api.attachments ? await api.attachments.list() : [];
     if (!files.length) { say("No Office files have been attached."); return; }
-    const blob = JSON.stringify(conversations) + (typeof attachments !== "undefined" ? JSON.stringify(attachments) : "");
+    let blob;
+    try { blob = JSON.stringify(conversations) + (typeof attachments !== "undefined" ? JSON.stringify(attachments) : ""); }
+    catch (e) { say("Could not check which files the chats use (" + ((e && e.message) || e) + "), so none were deleted."); return; }
     const unused = files.filter((f) => !blob.includes(f.name));
     const all = files.reduce((s, f) => s + f.size, 0);
     if (!unused.length) { say(count(files.length, "attached file", "attached files") + " (" + bytes(all) + "), all used by a chat."); return; }

@@ -72,6 +72,7 @@
     [/"[^"\n]*"/y, "tk-str"],
     [/'[^'\n]*'/y, "tk-str"],
     [/[A-Za-z_][\w:.-]*(?=\s*=)/y, "tk-att"],
+    [/[A-Za-z_][\w:.-]*/y, null], // a word is consumed whole, so the rules above run once per word
   ];
 
   const cssRules = [
@@ -128,7 +129,7 @@
     WS,
     [/\/\/[^\n]*/y, "tk-com"],
     [/#[^\n]*/y, "tk-com"],
-    [/--[^\n]*/y, "tk-com"],
+    [/(?<!\S)--(?=\s|$)[^\n]*/y, "tk-com"], // Lua, SQL, Haskell: "-- text"; not the decrement in "i--" or "--i"
     [/\/\*[\s\S]*?(?:\*\/|$)/y, "tk-com"],
     [/<!--[\s\S]*?(?:-->|$)/y, "tk-com"],
     [/`(?:\\[\s\S]|[^`\\])*(?:`|$)/y, "tk-str"],
@@ -136,6 +137,7 @@
     [kw("if|else|elif|then|for|while|do|end|function|fn|def|class|struct|enum|interface|type|impl|trait|public|private|protected|static|final|void|int|float|double|char|bool|string|var|val|let|mut|const|return|yield|await|async|import|include|from|export|package|use|module|new|delete|this|null|none|nil|true|false|switch|case|default|break|continue|try|catch|except|finally|throw|raise|match|when|in|of|and|or|not|is|with|pass|lambda|global|extern|unsigned|signed|short|long|sizeof|typedef|define|ifdef|ifndef|endif|pragma","i"), "tk-kw"],
     [/[A-Za-z_]\w*(?=\s*\()/y, "tk-fn"],
     NUM,
+    [/[A-Za-z_]\w*/y, null], // a name is consumed whole: no digits of it colored as numbers, and one pass per word
   ];
 
   const RULES = {
@@ -155,9 +157,27 @@
     make: "make", makefile: "make", gnumake: "make", mk: "make",
   };
 
+  // Beyond these sizes a block is shown as plain text: one line of 20,000 characters is a minified
+  // blob or a sequence, not code to read, and some rules take time in proportion to a line's length.
+  const MAX_CHARS = 250000;
+  const MAX_LINE = 20000;
+
+  function longestLine(text) {
+    let longest = 0;
+    let from = 0;
+    for (;;) {
+      const nl = text.indexOf("\n", from);
+      const end = nl < 0 ? text.length : nl;
+      if (end - from > longest) longest = end - from;
+      if (nl < 0) return longest;
+      from = nl + 1;
+    }
+  }
+
   function highlight(code, lang) {
     const rules = RULES[ALIAS[String(lang == null ? "" : lang).toLowerCase().trim()] || "generic"];
     const text = String(code == null ? "" : code);
+    if (text.length > MAX_CHARS || longestLine(text) > MAX_LINE) return esc(text);
     let out = "";
     let i = 0;
     while (i < text.length) {

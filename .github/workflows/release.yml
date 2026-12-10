@@ -1,6 +1,15 @@
-# Release: on any v* tag, lint + test, build the Windows installer, and attach it
-# to (or create) the GitHub Release for that tag. Native windows-latest runner,
-# because the NSIS build is easiest there.
+# Release: on any v* tag, check the tag against package.json, lint + test, build the Windows
+# installer, and attach it to (or create) the GitHub Release for that tag. The build runs on
+# windows-latest, because the NSIS build is easiest there.
+#
+# Every installed copy updates itself from this release, so the pipeline is kept small:
+# - "build" has a read-only token. The npm install scripts, the tests and the build all run
+#   there, and the token is not kept in the checkout (persist-credentials: false). It hands
+#   dist/ over as an artifact.
+# - "publish" has the token that can write, and runs no npm and no project code: only the
+#   release action, on what "build" made.
+# - Every action is pinned to a commit (the version is in the comment), not to a tag that can
+#   be moved. Update them on purpose.
 name: Release
 
 on:
@@ -8,25 +17,57 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
+      # The installer and latest.yml are named after package.json's version, whatever the tag
+      # says: a tag on a commit whose version was not raised would publish the old version under
+      # the new tag, and no installed copy would see an update.
+      - name: Check that the tag is the version in package.json
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag $GITHUB_REF_NAME is not the version in package.json (v$version). Nothing was built." >&2
+            exit 1
+          fi
       - run: npm ci
       - run: npm run lint
       - run: npm test
       - run: npm run dist
-      - name: Attach installer to the release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          name: installer
+          if-no-files-found: error
           # latest.yml and the blockmap let the installed app update itself (updates.js).
+          path: |
+            dist/*.exe
+            dist/*.exe.blockmap
+            dist/latest.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: installer
+          path: dist
+      - name: Attach installer to the release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
           files: |
             dist/*.exe
             dist/*.exe.blockmap

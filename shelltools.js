@@ -131,6 +131,16 @@ const PS_BOOTSTRAP = [
   // which broke JSON parsers, git apply and answers piped to prompts.
   "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
     "$OutputEncoding=[System.Text.UTF8Encoding]::new($false); if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }",
+  // Windows PowerShell 5.1 only (PowerShell 7 already does all of this): its file cmdlets read
+  // and write the ANSI code page (Set-Content, Add-Content, Export-Csv), UTF-16 (Out-File and
+  // > and >>) or, reading, the ANSI code page too, so a UTF-8 file came out as mojibake and
+  // text with Hebrew or an em dash was written as ? or as UTF-16. UTF8 here is the BOM kind
+  // (5.1 has no other), which every reader of text takes. Invoke-WebRequest (curl, wget) needs
+  // -UseBasicParsing there, or it fails at once with a prompt that -NonInteractive refuses.
+  "if ($PSVersionTable.PSVersion.Major -lt 6) {",
+  "  foreach ($__llmchat_c in 'Get-Content', 'Set-Content', 'Add-Content', 'Out-File', 'Export-Csv') { $PSDefaultParameterValues[$__llmchat_c + ':Encoding'] = 'UTF8' }",
+  "  $PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing'] = $true",
+  "}",
   // The command, then out of the environment so that programs it starts do not inherit it.
   "$__llmchat_text = [Environment]::GetEnvironmentVariable('" + COMMAND_VAR + "'); " +
     "[Environment]::SetEnvironmentVariable('" + COMMAND_VAR + "', $null)",
@@ -169,17 +179,44 @@ const PS_BOOTSTRAP = [
   // This line runs from a script of its own,
   // where it is line 1: PowerShell 7 then reports a Write-Error at the top of the command as
   // plain "Write-Error: message", not as a quote of this line.
-  ". ([scriptblock]::Create('& { do { . $__llmchat_command } while ($false) } | Out-Default'))",
+  // Windows PowerShell 5.1 differs in two ways, both made right here. It names the script text
+  // itself as the source of a Write-Error (the whole command, again, in front of each error), so
+  // the command runs as a function, which it names instead. And with 2>&1 it turns each line a
+  // program writes to stderr into an error record that it prints as six lines (the program, the
+  // command line, a caret line, CategoryInfo, FullyQualifiedErrorId), so these records are
+  // turned back into their text before they are printed.
+  "$__llmchat_run = '. $__llmchat_command'; $__llmchat_show = 'Out-Default'",
+  "if ($PSVersionTable.PSVersion.Major -lt 6) {",
+  "  Set-Item -Path function:global:__llmchat_main -Value $__llmchat_command",
+  "  $__llmchat_run = '. __llmchat_main'",
+  "  $__llmchat_show = 'ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -like ''NativeCommandError*'') { $_.Exception.Message } else { $_ } } | Out-Default'",
+  "}",
+  ". ([scriptblock]::Create('& { do { ' + $__llmchat_run + ' } while ($false) } | ' + $__llmchat_show))",
   "$__llmchat_code = $global:LASTEXITCODE",
   // A program's non-zero exit code, else 1 when the last statement failed, else 0. Set with
   // SetShouldExit rather than exit, which would also cut off output still being formatted.
+  // Windows PowerShell 5.1 sets $? to false after a program whose stderr was merged by 2>&1
+  // wrote anything there, though the program succeeded (exit code 0): when the latest error is
+  // such a record, the statement did not fail. The record is named NativeCommandError for a
+  // program's first line on stderr and NativeCommandErrorMessage once there are two or more
+  // (git push, pip, npm and docker write several), hence the wildcard.
   "if ($__llmchat_code -is [int] -and $__llmchat_code -ne 0) { $host.SetShouldExit($__llmchat_code) }",
-  "elseif (-not $global:__llmchat_ok) { $host.SetShouldExit(1) }",
+  "elseif (-not $global:__llmchat_ok) {",
+  "  if ($PSVersionTable.PSVersion.Major -lt 6 -and $Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { $host.SetShouldExit(0) }",
+  "  else { $host.SetShouldExit(1) }",
+  "}",
   "else { $host.SetShouldExit(0) }",
 ].join("\n");
 
 function argsFor(shell, command) {
   if (typeof shell.args === "function") return shell.args(command).map(String);
+  if (shell.kind === "powershell") {
+    // Windows PowerShell 5.1 on a Windows client allows no script file by default (Restricted),
+    // which stops npm, npx and yarn (their .ps1 files come before the .cmd ones), a venv's
+    // Activate.ps1 and every script the model writes. RemoteSigned is what PowerShell 7 runs
+    // with; it is set for this process only, and a policy set by Group Policy still wins.
+    return ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", PS_BOOTSTRAP];
+  }
   if (isPowerShell(shell)) return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", PS_BOOTSTRAP];
   // "--" ends bash's and sh's options: without it a command that starts with - or + was read
   // as more options, and nothing ran. Only for them: other programs would take "--" for the command.
@@ -195,23 +232,30 @@ const fn = (name, description, properties, required) => ({
   function: { name, description, parameters: { type: "object", properties, required } },
 });
 
-function shellSentence() {
-  switch (shellInfo().kind) {
+// What the bootstrap does to Windows PowerShell 5.1's file commands (see PS_BOOTSTRAP), which the
+// model is not otherwise told: its text files now start with a byte order mark.
+const PS51_FILES = " Its file commands read and write UTF-8 with a byte order mark (-Encoding Default reads an ANSI file); " +
+  "for a script or JSON file that another program reads, use -Encoding ASCII or [IO.File]::WriteAllText with a full path.";
+
+function shellSentence(kind) {
+  switch (kind || shellInfo().kind) {
     case "pwsh": return "It runs in PowerShell 7 on Windows, so use PowerShell syntax.";
-    case "powershell": return "It runs in Windows PowerShell 5.1, so use PowerShell syntax; && and || do not work there, use ; instead.";
+    case "powershell": return "It runs in Windows PowerShell 5.1, so use PowerShell syntax; && and || do not work there, use ; instead." + PS51_FILES;
     case "bash": return "It runs in bash on " + (process.platform === "darwin" ? "macOS." : "Linux.");
     default: return "It runs in sh (a POSIX shell).";
   }
 }
 
 const NO_INPUT_FLAGS = IS_WIN ? "-Force, -Confirm:$false or a program's -y" : "-y or --yes";
+// Programs that write in the system's code page, whatever the console is set to (see ShellOutput).
+const OEM_NOTE = IS_WIN ? " Old console tools (tree, attrib, robocopy, findstr) garble non-ASCII names: use Get-ChildItem." : "";
 
 const SHELL_TOOL_DEFS = [
   fn("run_command",
     "Run a command on the user's computer and get its output (stdout and stderr together) and exit code. " +
       shellSentence() + " The user must approve each command before it runs. Nothing can be typed into a " +
       "running command, so it must not wait for input: use flags such as " + NO_INPUT_FLAGS + ". " +
-      "Long output is cut in the middle.",
+      "Long output is cut in the middle." + OEM_NOTE,
     {
       command: str("The command to run. Several lines are allowed."),
       cwd: str("Folder to run it in: a full path, or a path relative to the default folder."),
@@ -475,11 +519,25 @@ function tailPart(s, n) {
   return s.slice(isLow(s.charCodeAt(start)) ? start + 1 : start);
 }
 
+// The character a UTF-8 decoder puts for a byte it cannot read.
+const REPLACEMENT = String.fromCharCode(0xfffd);
+
+// Said after output that holds it. Programs that write in the system's code page whatever the
+// console is set to (tree, attrib, xcopy, robocopy, findstr, Python before 3.15 without its
+// UTF-8 mode) send bytes that are not UTF-8, which the decoder cannot keep.
+// A text file read in the system's code page (no byte order mark) comes out the same way.
+const REPLACED_NOTE = "[Some output was not valid UTF-8 and shows as U+FFFD: the program writes in the system's code page, not UTF-8" +
+  (IS_WIN
+    ? ", or a text file you read is in it (Get-Content -Encoding Default in Windows PowerShell 5.1, -Encoding ansi in PowerShell 7). " +
+      "For exact file names use Get-ChildItem."
+    : ".") + "]";
+
 // The output of one run: stdout and stderr in arrival order, each through its own UTF-8
 // decoder, then cleaned. Only the first and the last keepChars characters are kept.
 class ShellOutput {
   constructor(keepChars) {
     this.keep = keepChars > 0 ? keepChars : SHELL_LIMITS.keepChars;
+    this.replaced = false; // some of it was bytes the decoder could not read
     this.head = "";
     this.headDone = false;
     this.tail = "";
@@ -515,6 +573,7 @@ class ShellOutput {
 
   add(s) {
     if (!s) return;
+    if (!this.replaced && s.includes(REPLACEMENT)) this.replaced = true;
     if (!this.headDone) {
       const room = this.keep - this.head.length;
       if (s.length <= room) { this.head += s; return; }
@@ -539,6 +598,11 @@ class ShellOutput {
   // The output as the model gets it: no blank lines at the start or white space at the end,
   // and over resultChars, the head and the tail with a line saying how much was cut.
   render() {
+    const text = this.renderText();
+    return this.replaced ? text + "\n" + REPLACED_NOTE : text;
+  }
+
+  renderText() {
     this.trimTail();
     if (!this.dropped) {
       const all = (this.head + this.tail).replace(/^\n+/, "").trimEnd();
@@ -570,6 +634,11 @@ function cleanEnv(src) {
     if (name === "ELECTRON_RUN_AS_NODE" || name === "NODE_OPTIONS" || name === COMMAND_VAR) continue;
     env[k] = String(v);
   }
+  // Python before 3.15 writes to a pipe in the ANSI code page (cp1252: an accented letter
+  // arrives as a replacement character, and Hebrew is a UnicodeEncodeError), not in the
+  // console's UTF-8, which is all this app reads.
+  // Its UTF-8 mode fixes that; a user who set PYTHONUTF8 (to 0, say) keeps their own.
+  if (!Object.keys(env).some((k) => (IS_WIN ? k.toUpperCase() : k) === "PYTHONUTF8")) env.PYTHONUTF8 = "1";
   return env;
 }
 
@@ -801,5 +870,6 @@ function runCommand(args, opts) {
 module.exports = {
   SHELL_TOOL_DEFS, SHELL_TOOL_NAMES, SHELL_LIMITS,
   runCommand, shellInfo, checkCommand,
+  shellSentence, // for the tests: the sentence about the shell, for any kind of shell
   ShellOutput, // for the tests: the output buffer on its own
 };

@@ -50,11 +50,16 @@ function defaultLaunchers(home) {
   ];
 }
 
+// A file saved with a byte order mark (Windows PowerShell 5.1's -Encoding UTF8, older editors)
+// starts with this character, which JSON.parse refuses.
+const BOM = String.fromCharCode(0xfeff);
+
 // The file's text to the settings in use. Entries that cannot work are left out and named in warnings.
 function parseConfig(text, baseDir) {
   const cfg = { port: 8080, serverProcess: "llama-server", logDir: "", launchers: [], warnings: [], error: "" };
   let j;
-  try { j = JSON.parse(text); } catch (e) { cfg.error = "launchers.json is not valid JSON: " + e.message; return cfg; }
+  const body = String(text).charAt(0) === BOM ? String(text).slice(1) : text;
+  try { j = JSON.parse(body); } catch (e) { cfg.error = "launchers.json is not valid JSON: " + e.message; return cfg; }
   if (!j || typeof j !== "object" || Array.isArray(j)) { cfg.error = "launchers.json must hold an object with a \"launchers\" list."; return cfg; }
   if (j.port !== undefined) {
     if (Number.isInteger(j.port) && j.port >= 1 && j.port <= 65535) cfg.port = j.port;
@@ -86,6 +91,15 @@ function parseConfig(text, baseDir) {
       log: logName && logName !== "." && logName !== ".." ? logName : slug(name) + "-server.log",
     });
   });
+  // The loaded model is found by looking for each entry's match in the server's model list (the
+  // first word of the name unless it says otherwise), so entries that share one are hard to tell
+  // apart (status prefers the one whose whole name is in the file name, but not every file is
+  // named like its entry).
+  const byMatch = new Map();
+  for (const l of cfg.launchers) byMatch.set(l.match, (byMatch.get(l.match) || []).concat(l.name));
+  for (const [m, names] of byMatch) {
+    if (names.length > 1) cfg.warnings.push(names.join(", ") + " all look for \"" + m + "\" in the server's model list; give each a longer \"match\" (a part of its model file name) so that the loaded one is recognised");
+  }
   return cfg;
 }
 
@@ -98,20 +112,54 @@ function run(file, args, timeout) {
   });
 }
 
+// PowerShell 7 (pwsh.exe): in its usual folders, then in the first folder of PATH that has it
+// (a Store, scoop or portable install, the way the shell tool finds it; only absolute local
+// folders count, so that a relative entry cannot mean the current folder and an unreachable
+// share cannot stall this). Else Windows PowerShell 5.1, which ships with Windows.
 function findPwsh() {
   for (const p of [
     path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe"),
     path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "PowerShell", "7", "pwsh.exe"),
-  ]) if (fs.existsSync(p)) return p;
-  return "powershell.exe";            // Windows PowerShell 5.1 ships with Windows
+  ]) if (isThere(p)) return p;
+  for (const raw of String(process.env.PATH || "").split(path.delimiter)) {
+    const dir = raw.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir || !path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) continue;
+    const exe = path.join(dir, "pwsh.exe");
+    if (isThere(exe)) return exe;
+  }
+  return "powershell.exe";
+}
+
+// Whether the entry is there, without following it: the pwsh.exe of a Microsoft Store install is
+// an app-execution alias (a link in WindowsApps) that cannot be opened to be looked at, so
+// fs.existsSync says false for it, though it runs.
+function isThere(p) {
+  try { fs.lstatSync(p); return true; } catch (e) { return false; }
 }
 
 // The command that runs a launcher: PowerShell for .ps1, cmd for .cmd/.bat, anything else directly.
+// A .ps1 is the user's own script, listed in launchers.json: it runs with the execution policy
+// set to Bypass for this process only, because a stock Windows (policy Restricted) would refuse
+// it under Windows PowerShell 5.1 and the model would never load.
 function commandFor(script, args) {
   const ext = path.extname(script).toLowerCase();
-  if (ext === ".ps1") return { file: findPwsh(), args: ["-NoProfile", "-NonInteractive", "-File", script, ...args] };
+  if (ext === ".ps1") return { file: findPwsh(), args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, ...args] };
   if (ext === ".cmd" || ext === ".bat") return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/c", "call", script, ...args] };
   return { file: script, args };
+}
+
+// The process id that listens on `port`, from what `netstat -ano` printed: the pid; 0 when it ran
+// and nothing listens there; null when it did not run or did not finish (timeout, blocked,
+// killed), so that "could not tell" is never taken for "nobody there". A listening socket is the
+// one whose remote address ends in :0, whatever language Windows prints the state in (German
+// has ABHOEREN with an umlaut, Spanish ESCUCHANDO); BOUND, a socket that does not listen yet,
+// has the same remote address.
+function listenerFrom(r, port) {
+  for (const line of String(r.stdout).split(/\r?\n/)) {
+    const m = /^\s*TCP\s+\S*:(\d+)\s+\S*:0\s+(\S.*?)\s+(\d+)\s*$/.exec(line);
+    if (m && Number(m[1]) === port && !/^BOUND$/i.test(m[2])) return Number(m[3]);
+  }
+  return r.err ? null : 0;
 }
 
 const defaultSys = {
@@ -119,14 +167,9 @@ const defaultSys = {
   now: () => Date.now(),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 
-  // The process id that listens on a TCP port, or 0.
+  // The process id that listens on a TCP port, 0 for none, null when that could not be told.
   async listenerPid(port) {
-    const r = await run("netstat.exe", ["-ano"]);
-    for (const line of r.stdout.split(/\r?\n/)) {
-      const m = /^\s*TCP\s+\S*:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/.exec(line);
-      if (m && Number(m[1]) === port) return Number(m[2]);
-    }
-    return 0;
+    return listenerFrom(await run("netstat.exe", ["-ano"]), port);
   },
   async imageName(pid) {
     const r = await run("tasklist.exe", ["/FI", "PID eq " + pid, "/FO", "CSV", "/NH"]);
@@ -154,24 +197,35 @@ const defaultSys = {
   // Starts the launcher detached, so it goes on if the app closes. Returns { pid, exited, code }.
   spawnLauncher({ script, args, cwd, env, outPath, errPath }) {
     const cmd = commandFor(script, args);
-    const out = fs.openSync(outPath, "w");
-    const err = fs.openSync(errPath, "w");
     const handle = { pid: 0, exited: false, code: null };
+    let out = -1;
+    let err = -1;
     try {
+      // Both are opened inside the try: when the second cannot be (locked, no permission), the
+      // first is still closed.
+      out = fs.openSync(outPath, "w");
+      err = fs.openSync(errPath, "w");
       const child = spawn(cmd.file, cmd.args, { cwd, env, detached: true, windowsHide: true, stdio: ["ignore", out, err] });
       handle.pid = child.pid;
       child.on("exit", (code) => { handle.exited = true; handle.code = code; });
       child.on("error", (e) => { handle.exited = true; handle.error = e.message; });
       child.unref();
     } finally {
-      fs.closeSync(out);
-      fs.closeSync(err);
+      if (out >= 0) fs.closeSync(out);
+      if (err >= 0) fs.closeSync(err);
     }
     return handle;
   },
 };
 
 // ---------- the launcher manager ----------
+
+// A text file as the user's editor may have saved it: UTF-8 (with or without a byte order
+// mark, which parseConfig takes off) or UTF-16 with its mark (Windows PowerShell 5.1's default).
+function readText(file) {
+  const b = fs.readFileSync(file);
+  return b.length >= 2 && b[0] === 0xff && b[1] === 0xfe ? b.toString("utf16le") : b.toString("utf8");
+}
 
 function tailLines(file, n) {
   try {
@@ -189,20 +243,53 @@ function createLaunchers(deps) {
   const stopWaitMs = deps.stopWaitMs || STOP_WAIT_MS;
 
   let state = { phase: "idle", id: "", message: "" };
-  let child = null;                 // the launcher this app started, while it lives
+  let lastGood = null;              // the settings of the last launchers.json that was read and parsed
 
   // The file is read each time, so an edit takes effect without restarting. With no file, the usual
-  // scripts are used if they exist, and written down so that they can be edited.
+  // scripts are used if they exist, and written down so that they can be edited. A file that is
+  // there but cannot be read just now (locked by an editor or a scanner, no permission) is left
+  // alone: it is never replaced by the usual list.
   function getConfig() {
     let text;
-    try { text = fs.readFileSync(configFile, "utf8"); }
+    try { text = readText(configFile); }
     catch (e) {
+      if (!e || e.code !== "ENOENT") {
+        const why = "launchers.json could not be read (" + ((e && (e.code || e.message)) || "error") + ")";
+        if (lastGood) return Object.assign({}, lastGood, { warnings: lastGood.warnings.concat(why + "; the settings read before are used") });
+        const cfg = parseConfig('{"launchers":[]}', path.dirname(configFile));
+        cfg.error = why + ".";
+        return cfg;
+      }
       const found = defaultLaunchers(homeDir).filter((l) => fs.existsSync(l.script));
       if (!found.length) return parseConfig('{"launchers":[]}', path.dirname(configFile));
       text = JSON.stringify({ port: 8080, launchers: found }, null, 2) + "\n";
-      try { fs.mkdirSync(path.dirname(configFile), { recursive: true }); fs.writeFileSync(configFile, text); } catch (e2) { /* used from memory */ }
+      // "wx": only if there is still no file (an editor may have saved one a moment ago).
+      try { fs.mkdirSync(path.dirname(configFile), { recursive: true }); fs.writeFileSync(configFile, text, { flag: "wx" }); } catch (e2) { /* used from memory */ }
     }
-    return parseConfig(text, path.dirname(configFile));
+    const cfg = parseConfig(text, path.dirname(configFile));
+    if (!cfg.error) lastGood = cfg;
+    return cfg;
+  }
+
+  const unknownPort = (cfg) => "Could not tell what is using port " + cfg.port + " (the netstat program did not answer). Nothing was changed; try again in a moment.";
+
+  // The launcher whose model the server lists. An entry matches when its match text is in a model
+  // id. Where several do (they share a first word), the one whose whole name is in the id wins
+  // (Qwen4-14B in Qwen4-14B-Q4_K_M.gguf, not Qwen4-35B-A3B), then the longer match text; a tie
+  // goes to the one listed first.
+  function loadedLauncher(cfg, ids) {
+    const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+    const served = ids.map((m) => String(m).toLowerCase());
+    const servedFlat = ids.map(flat);
+    let best = null;
+    let bestScore = -1;
+    for (const x of cfg.launchers) {
+      if (!served.some((m) => m.includes(x.match))) continue;
+      const whole = flat(x.name);
+      const score = (whole && servedFlat.some((m) => m.includes(whole)) ? 1000 + whole.length : 0) + x.match.length;
+      if (score > bestScore) { best = x; bestScore = score; }
+    }
+    return best;
   }
 
   const isServerImage = (cfg, image) =>
@@ -225,11 +312,17 @@ function createLaunchers(deps) {
     };
     if (!sys.supported || !cfg.launchers.length) return out;
     const pid = await sys.listenerPid(cfg.port);
+    if (pid === null) {
+      // netstat did not answer: nothing is known about the port, which is not the same as nothing on it.
+      out.unknown = true;
+      out.error = out.error || unknownPort(cfg);
+      return out;
+    }
     if (!pid) return out;
     const image = await sys.imageName(pid);
     const health = await sys.health(cfg.port);
     const ids = health === "ready" ? (await sys.models(cfg.port)) || [] : [];
-    let l = cfg.launchers.find((x) => ids.some((m) => m.toLowerCase().includes(x.match)));
+    let l = loadedLauncher(cfg, ids);
     if (!l && health !== "ready" && state.id) l = cfg.launchers.find((x) => x.id === state.id);
     out.running = { pid, image, health, models: ids, id: l ? l.id : "", name: l ? l.name : "", ours: isServerImage(cfg, image) };
     return out;
@@ -243,17 +336,19 @@ function createLaunchers(deps) {
     return r.response === 0;
   }
 
-  // Ends the server on the port, and the launcher this app started around it.
+  // Ends the server on the port. A launcher that has not made a server is ended by launch().
   async function stopServer(cfg) {
     const pid = await sys.listenerPid(cfg.port);
+    if (pid === null) throw new Error(unknownPort(cfg));
     if (!pid) return;
     const image = await sys.imageName(pid);
     if (!isServerImage(cfg, image)) throw new Error("Port " + cfg.port + " is used by " + (image || "another program") + ", not " + cfg.serverProcess + ". It was not touched.");
-    if (child && !child.exited) await sys.kill(child.pid, true);
     await sys.kill(pid, false);
     const t0 = sys.now();
     while (sys.now() - t0 < stopWaitMs) {
-      if (!(await sys.listenerPid(cfg.port))) return;
+      // 0 is a free port; null is netstat failing, which says nothing, so the wait goes on.
+      const now = await sys.listenerPid(cfg.port);
+      if (now !== null && !now) return;
       await sys.sleep(Math.min(500, pollMs));
     }
     throw new Error("The server (pid " + pid + ") did not end within " + Math.round(stopWaitMs / 1000) + " seconds.");
@@ -267,6 +362,7 @@ function createLaunchers(deps) {
   }
 
   async function launch(cfg, l, replace) {
+    let mine = null;                                 // the launcher this app started
     try {
       if (replace) await stopServer(cfg);
       setPhase("starting", l, "Starting " + l.name + "...", cfg);
@@ -274,12 +370,11 @@ function createLaunchers(deps) {
       try {                                          // keep the previous server log beside the new one
         if (fs.existsSync(logs.server)) fs.renameSync(logs.server, logs.server.replace(/\.log$/, "") + ".previous.log");
       } catch (e) { /* the server overwrites it */ }
-      const mine = sys.spawnLauncher({
+      mine = sys.spawnLauncher({
         script: l.script, args: l.args, cwd: path.dirname(l.script),
         env: Object.assign({}, process.env, { LLAMA_ARG_LOG_FILE: logs.server }),
         outPath: logs.start, errPath: logs.startErr,
       });
-      child = mine;
       const t0 = sys.now();
       for (;;) {
         await sys.sleep(pollMs);
@@ -294,9 +389,14 @@ function createLaunchers(deps) {
       }
       finish("ready", l, l.name + " is ready.", cfg);
     } catch (e) {
-      finish("failed", l, String(e && e.message ? e.message : e), cfg);
-    } finally {
-      child = null;
+      let message = String(e && e.message ? e.message : e);
+      // A launcher that is still running but never made a server (hung, or too slow) would keep
+      // running with nothing to unload, and a new load would start a second one beside it: it is
+      // ended with what it started. One that has exited has nothing left to end.
+      if (mine && !mine.exited) {
+        try { await sys.kill(mine.pid, true); message += " The launcher was ended."; } catch (e2) { /* already gone */ }
+      }
+      finish("failed", l, message, cfg);
     }
   }
 
@@ -311,6 +411,7 @@ function createLaunchers(deps) {
     if (!fs.existsSync(l.script)) return fail("The launcher for " + l.name + " was not found: " + l.script);
     if (isBusy()) return fail("A reply is still being written. Wait for it, or press Stop, then load the model.");
     const st = await status();
+    if (st.unknown) return fail(st.error);           // a model may be loaded: not a second one on top of it
     let replace = false;
     if (st.running) {
       if (!st.running.ours) return fail("Port " + cfg.port + " is used by " + (st.running.image || "another program") + ", not " + cfg.serverProcess + ". It was not touched.");
@@ -334,13 +435,28 @@ function createLaunchers(deps) {
     const auto = !!(opts && opts.auto === true);
     if (!sys.supported) return fail("Loading models from the app works on Windows only.");
     if (BUSY.has(state.phase)) return fail("A model is already being loaded or unloaded.");
-    const cfg = getConfig();
-    const st = await status();
+    let cfg = getConfig();
+    let st = await status();
+    if (st.unknown) return fail(st.error);           // netstat did not answer: not the same as nothing loaded
     if (!st.running) return { ok: true, already: true };
     if (!st.running.ours) return fail("Port " + cfg.port + " is used by " + (st.running.image || "another program") + ", not " + cfg.serverProcess + ". It was not touched.");
     if (isBusy()) return fail("A reply is still being written. Wait for it, or press Stop, then unload the model.");
     const now = st.running.name || "the model";
-    if (!auto && !(await confirm("Unload " + now + "?", "It is removed from the graphics card. Load it again from the same menu.", "Unload"))) return { ok: false, cancelled: true };
+    if (!auto) {
+      if (!(await confirm("Unload " + now + "?", "It is removed from the graphics card. Load it again from the same menu.", "Unload"))) return { ok: false, cancelled: true };
+      // The question can stay open for as long as the user likes, and the idle timer, a load or
+      // another program may act meanwhile: what was true when it was asked is checked again, so
+      // that the answer ends this model and nothing else, once.
+      if (BUSY.has(state.phase)) return fail("A model is already being loaded or unloaded.");
+      if (isBusy()) return fail("A reply is still being written. Wait for it, or press Stop, then unload the model.");
+      const asked = st.running;
+      cfg = getConfig();
+      st = await status();
+      if (st.unknown) return fail(st.error);
+      if (!st.running) return { ok: true, already: true };
+      if (!st.running.ours) return fail("Port " + cfg.port + " is used by " + (st.running.image || "another program") + ", not " + cfg.serverProcess + ". It was not touched.");
+      if (st.running.pid !== asked.pid || st.running.id !== asked.id) return fail("The model on port " + cfg.port + " changed while the question was open. Nothing was unloaded; open the menu and try again.");
+    }
     const l = cfg.launchers.find((x) => x.id === st.running.id) || null;
     setPhase("stopping", l, "Unloading " + now + "...", cfg);
     stopServer(cfg).then(
@@ -364,4 +480,4 @@ function createLaunchers(deps) {
   return { status, start, stop, openFile, getConfig, configFile };
 }
 
-module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, defaultSys };
+module.exports = { createLaunchers, parseConfig, splitArgs, slug, defaultLaunchers, commandFor, findPwsh, listenerFrom, defaultSys };

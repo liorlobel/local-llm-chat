@@ -1,5 +1,5 @@
 "use strict";
-// ZIP containers for the Office-file tools (.xlsx and .pptx; a .docx is the same container).
+// ZIP containers for the Office-file tools (.docx, .xlsx and .pptx: the same container).
 // Plain Node, no dependencies, tested without Electron (test/zip.test.js).
 //  - readZip(buf, label): the entries of a ZIP, listed from its central directory. Nothing is
 //    inflated until it is asked for (get, text), so a deck with 200 MB of pictures costs
@@ -54,7 +54,9 @@ const normName = (n) => n.replace(/\\/g, "/").replace(/^\/+/, "");
 // The ZIP in buf: { names, has(name), get(name), text(name) }. Part names are matched ignoring
 // case, as a package does. get() gives the inflated bytes (undefined when there is no such
 // part); text() the part as UTF-8 text without a byte order mark. Throws a ZipError for a
-// package this tool cannot read.
+// package this tool cannot read. A part that fails its size or CRC check, or does not inflate,
+// fails the same way each time it is asked for, and its stated size counts once against the
+// limit on what one reader inflates.
 function readZip(buf, label = "ZIP") {
   if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
   if (buf.length < 22) throw damaged(label);
@@ -112,6 +114,7 @@ function readZip(buf, label = "ZIP") {
 
   let inflated = 0;
   const cache = new Map();
+  const failed = new Map(); // entry -> the ZipError its data ended in, so it is not inflated again
   const find = (name) => {
     const n = normName(String(name));
     return entries.get(n) || lower.get(n.toLowerCase());
@@ -120,23 +123,32 @@ function readZip(buf, label = "ZIP") {
     const e = find(name);
     if (!e) return undefined;
     if (cache.has(e)) return cache.get(e);
+    if (failed.has(e)) throw failed.get(e);
     if (e.size > LIMITS.entryBytes || inflated + e.size > LIMITS.totalBytes) throw tooBig(label);
     // The local header repeats the name and extra fields, and the data starts after them.
     if (e.local + 30 > buf.length || buf.readUInt32LE(e.local) !== 0x04034b50) throw damaged(label);
     const start = e.local + 30 + buf.readUInt16LE(e.local + 26) + buf.readUInt16LE(e.local + 28);
     const raw = buf.subarray(start, start + e.comp);
     if (raw.length !== e.comp) throw damaged(label);
-    let data;
+    let data = null;
     if (e.method === 0) {
       data = raw;
     } else {
       try {
         data = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, Math.min(LIMITS.entryBytes, e.size + 1)) });
       } catch (err) {
-        throw damaged(label); // not a deflate stream, or longer than the size it states
+        data = null; // not a deflate stream, or longer than the size it states
       }
     }
-    if (data.length !== e.size || crc32(data) !== e.crc) throw damaged(label);
+    if (!data || data.length !== e.size || crc32(data) !== e.crc) {
+      // The work was done and is paid for once: the entry's stated size counts against the
+      // budget, and asking again gets the same error without inflating again. A central
+      // directory can list many entries over the same bad data, so each of them is charged.
+      const err = damaged(label);
+      failed.set(e, err);
+      inflated += e.size;
+      throw err;
+    }
     inflated += data.length;
     cache.set(e, data);
     return data;

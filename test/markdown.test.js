@@ -172,7 +172,9 @@ test("HTML in the source is always shown as text", () => {
   for (const wrapper of ["# X", "- X", "1. X", "> X", "| X |\n|---|\n| X |", "**X**", "*X*", "`X`", "[X](https://e.com)", "```\nX\n```", "```X\n```"]) {
     const html = render(wrapper.replace(/X/g, "<b onclick=alert(1)>hi</b>"));
     assert.ok(!/<b[ >]/.test(html), wrapper + " -> " + html);
-    assert.ok(html.includes("&lt;b onclick=alert(1)&gt;"), wrapper + " -> " + html);
+    // an info string shows only its first word as the language label
+    const shown = wrapper === "```X\n```" ? "&lt;b" : "&lt;b onclick=alert(1)&gt;";
+    assert.ok(html.includes(shown), wrapper + " -> " + html);
   }
 });
 
@@ -257,4 +259,159 @@ test("pathological input does not stall rendering", () => {
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(ms < 2000, source.slice(0, 20) + "... took " + ms.toFixed(0) + " ms");
   }
+});
+
+/* ---------------- audit fixes ---------------- */
+
+const timed = (fn) => {
+  const started = process.hrtime.bigint();
+  const out = fn();
+  return [out, Number(process.hrtime.bigint() - started) / 1e6];
+};
+
+test("a backslash before punctuation escapes it, as in CommonMark", () => {
+  assert.equal(render("The plan costs \\$5 per month or \\$50 per year."), "<p>The plan costs $5 per month or $50 per year.</p>");
+  assert.equal(render("snake\\_case\\_name"), "<p>snake_case_name</p>");
+  assert.equal(render("\\*not italic\\*"), "<p>*not italic*</p>");
+  assert.equal(render("back\\\\slash"), "<p>back\\slash</p>");
+  assert.equal(render("\\# not heading"), "<p># not heading</p>");
+  assert.equal(render("a \\| b"), "<p>a | b</p>");
+  // a backslash before a letter is just a backslash
+  assert.equal(render("C:\\Users\\x\\n"), "<p>C:\\Users\\x\\n</p>");
+  // the escaped character is still HTML-escaped
+  assert.equal(render("\\<b\\>x\\&y \\\"q\\\""), "<p>&lt;b&gt;x&amp;y &quot;q&quot;</p>");
+  // code is left alone
+  assert.equal(render("`a\\_b`"), "<p><code>a\\_b</code></p>");
+  assert.equal(render("```\na\\_b\n```"), code("code", "a\\_b"));
+  // link text, and a formula next to an escaped dollar
+  assert.equal(render("[a\\_b](https://e.com/x)"), "<p>" + link("https://e.com/x", "a_b") + "</p>");
+  assert.match(render("\\$5 then $x^2$"), /^<p>\$5 then <math display="inline">/);
+  // a formula that does not parse stays exactly as typed, backslashes included
+  assert.equal(render("\\(\\unknown\\) and $\\unknown$"), "<p>\\(\\unknown\\) and $\\unknown$</p>");
+  assert.equal(render("| x\\_y | b |\n|---|---|\n| 1\\*2 | 3 |"),
+    '<div class="tablewrap"><table><thead><tr><th>x_y</th><th>b</th></tr></thead><tbody><tr><td>1*2</td><td>3</td></tr></tbody></table></div>');
+});
+
+test("a code span inside a formula keeps its text and no placeholder leaks", () => {
+  assert.equal(render("Inline `code` in $x `y` z$ formula"), "<p>Inline <code>code</code> in $x <code>y</code> z$ formula</p>");
+  assert.equal(render("$x `y` z$"), "<p>$x <code>y</code> z$</p>");
+  assert.equal(render("\\(`a`\\)"), "<p>\\(<code>a</code>\\)</p>");
+  assert.equal(render("$$`a`$$ and `b`"), "<p>$$<code>a</code>$$ and <code>b</code></p>");
+
+  const pieces = ["$", "$$", "\\(", "\\)", "\\[", "\\]", "`", "``", "```", "x", "^2", "\\frac{a}{b}", " ", "\n", "\\$", "\\text{a}", "$5", "*",
+    "_", "\\", "[a](http://e.com)", "[", "](http://e.com)", "|", "\\\\", "\\_", "# "];
+  let state = 0x1badf00d;
+  const random = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let n = 0; n < 20000; n++) {
+    const length = 1 + Math.floor(random() * 14);
+    let source = "";
+    for (let k = 0; k < length; k++) source += pieces[Math.floor(random() * pieces.length)];
+    let html;
+    assert.doesNotThrow(() => { html = render(source); }, JSON.stringify(source));
+    assert.ok(!html.includes("\u0000"), "NUL in output for " + JSON.stringify(source));
+  }
+});
+
+test("a very wide table, or one of many short rows, is not expanded into millions of cells", () => {
+  const wide = 3000;
+  const bomb = "|" + "a|".repeat(wide) + "\n|" + "-|".repeat(wide) + "\n" + "|\n".repeat(3000);
+  const [html, ms] = timed(() => render(bomb));
+  assert.ok(!html.includes("<table"), "a header that wide is not a table");
+  assert.ok(html.length < 100000, "got " + html.length + " characters");
+  assert.ok(ms < 500, "took " + ms.toFixed(0) + " ms");
+
+  const narrow = "|a|b|c|d|e|f|g|h|i|j|\n|-|-|-|-|-|-|-|-|-|-|\n" + "|\n".repeat(20000);
+  const [t, ms2] = timed(() => render(narrow));
+  assert.match(t, /<table>/);
+  const cells = (t.match(/<t[hd][ >]/g) || []).length;
+  assert.ok(cells >= 10 && cells <= 20000, cells + " cells");
+  assert.ok(t.length < 2000000 && ms2 < 1000, t.length + " characters, " + ms2.toFixed(0) + " ms");
+
+  // the limit is for the whole message, not for each table
+  const many = ("|a|b|c|d|e|f|g|h|i|j|\n|-|-|-|-|-|-|-|-|-|-|\n" + "|\n".repeat(300) + "\n").repeat(40);
+  assert.ok(((render(many).match(/<t[hd][ >]/g) || []).length) <= 20000);
+
+  // a table that fits is untouched
+  const fits = "|a|b|\n|-|-|\n" + "|1|2|\n".repeat(50);
+  assert.equal((render(fits).match(/<td>/g) || []).length, 100);
+});
+
+test("a long run of white space inside a heading is rendered in linear time", () => {
+  for (const ws of [" ", "\t"]) {
+    const run = ws.repeat(80000);
+    const [html, ms] = timed(() => render("# a" + run + "b"));
+    assert.equal(html, "<h1>a" + run + "b</h1>");
+    assert.ok(ms < 300, "took " + ms.toFixed(0) + " ms");
+    const [html2, ms2] = timed(() => render("## a" + run + "b #"));
+    assert.equal(html2, "<h2>a" + run + "b</h2>");
+    assert.ok(ms2 < 300, "took " + ms2.toFixed(0) + " ms");
+  }
+  // what counts as a heading is unchanged
+  assert.equal(render("# Title #"), "<h1>Title</h1>");
+  assert.equal(render("##   Title   ##   "), "<h2>Title</h2>");
+  assert.equal(render("# a #b"), "<h1>a #b</h1>");
+  assert.equal(render("# C#"), "<h1>C#</h1>");
+  assert.equal(render("# foo ## bar ##"), "<h1>foo ## bar</h1>");
+  assert.equal(render("   # indented"), "<h1>indented</h1>");
+  assert.equal(render("# "), "<h1></h1>");
+  assert.equal(render("#"), "<p>#</p>");
+});
+
+test("only the first word of the fence info string is the language", () => {
+  assert.equal(render("```python title=\"main.py\"\nx = 1\n```"), code("python", "x = 1"));
+  assert.equal(render("```js {1,3}\nx\n```"), code("js", "x"));
+  assert.equal(render("```html title=a.html\n<b>\n```"), code("html", "&lt;b&gt;"));
+  assert.equal(render("~~~ r  \nx\n~~~"), code("r", "x"));
+  assert.match(render("```mermaid title=x\ngraph TD\n A --> B\n```"), /<div class="codeblock diagram">/);
+});
+
+test("two display formulas on one line are two formulas, not one garbled one", () => {
+  for (const src of ["$$a$$ and $$b$$", "$$a = 1$$, $$b = 2$$", "$$a$$ $$b$$", "\\[a\\] and \\[b\\]"]) {
+    const html = render(src);
+    assert.ok(!html.includes("<mi>$</mi>"), html);
+    assert.equal((html.match(/<math /g) || []).length, 2, html);
+  }
+  assert.equal(render("$$a$$"), '<div class="math-block"><math display="block"><mi>a</mi></math></div>');
+  assert.match(render("$$ a $$   "), /^<div class="math-block">/);
+  assert.match(render("$$\na\n$$"), /^<div class="math-block">/);
+});
+
+test("a display formula that spans lines and is not understood stays exactly as typed", () => {
+  // the backslashes of \\ and \{ and the opener's own are not read as escapes
+  assert.equal(render("$$\n\\unknown{x} \\\\ y\n$$"), "<p>$$<br>\\unknown{x} \\\\ y<br>$$</p>");
+  assert.equal(render("\\[\n\\foo \\{x\\}\n\\]"), "<p>\\[<br>\\foo \\{x\\}<br>\\]</p>");
+  // nor is the markup in it
+  assert.equal(render("$$\n\\unknown *a* _b_\n$$"), "<p>$$<br>\\unknown *a* _b_<br>$$</p>");
+  // the text around it is its own paragraph, and html in it is escaped
+  assert.equal(render("Before\n$$\n\\foo <b> &\n$$\nAfter"),
+    "<p>Before</p>\n<p>$$<br>\\foo &lt;b&gt; &amp;<br>$$</p>\n<p>After</p>");
+  // in a compact list item there is no paragraph
+  assert.equal(render("- $$\n  \\foo \\{x\\}\n  $$"), "<ul><li>$$<br>\\foo \\{x\\}<br>$$</li></ul>");
+  // on one line it stays as typed too, and one that is understood is still drawn
+  assert.equal(render("$$\\unknown{x} \\\\ y$$"), "<p>$$\\unknown{x} \\\\ y$$</p>");
+  assert.equal(render("\\[\\foo \\{x\\}\\]"), "<p>\\[\\foo \\{x\\}\\]</p>");
+  assert.match(render("$$\n\\frac{a}{b}\n$$"), /^<div class="math-block">/);
+});
+
+test("an escaped backtick is a plain backtick, also when two of them pair up", () => {
+  assert.equal(render("\\`a\\`"), "<p>`a`</p>");
+  assert.equal(render("Wrap code in \\`code\\`"), "<p>Wrap code in `code`</p>");
+  assert.equal(render("a \\` b"), "<p>a ` b</p>");
+  // an escaped backslash does not escape the backtick after it; three backslashes do
+  assert.equal(render("a\\\\`b`"), "<p>a\\<code>b</code></p>");
+  assert.equal(render("a\\\\\\`b`"), "<p>a\\`b`</p>");
+  // a real code span is untouched, a backslash at its end included
+  assert.equal(render("`a\\`"), "<p><code>a\\</code></p>");
+  assert.equal(render("x `a` y `b`"), "<p>x <code>a</code> y <code>b</code></p>");
+  // a long run of backslashes is no slower
+  const [html, ms] = timed(() => render("\\".repeat(100000) + "`a`"));
+  assert.equal(html, "<p>" + "\\".repeat(50000) + "<code>a</code></p>");
+  assert.ok(ms < 500, "took " + ms.toFixed(0) + " ms");
+  const [, ms2] = timed(() => render("\\`".repeat(50000)));
+  assert.ok(ms2 < 500, "took " + ms2.toFixed(0) + " ms");
 });

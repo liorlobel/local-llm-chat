@@ -191,6 +191,8 @@ class Element {
   removeEventListener(type, fn) { const l = this.listeners[type] || []; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }
   dispatchEvent(ev) {
     ev.target = ev.target || this;
+    // The document's capture listeners (addEventListener(type, fn, true)) see it first.
+    for (const fn of (((this.ownerDocument || {}).captureListeners || {})[ev.type] || []).slice()) fn.call(this.ownerDocument, ev);
     let n = this;
     while (n && !ev._stopped) {
       for (const fn of (n.listeners[ev.type] || []).slice()) fn.call(n, ev);
@@ -229,10 +231,19 @@ class Document {
   getElementById(id) { return this.documentElement.querySelector("#" + id); }
   querySelector(s) { return this.documentElement.querySelector(s); }
   querySelectorAll(s) { return this.documentElement.querySelectorAll(s); }
-  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  // A listener added with capture (true, or { capture: true }) runs before the ones that are
+  // not, as in a browser, where it sees the event on its way down to the target.
+  addEventListener(type, fn, capture) {
+    const own = capture === true || !!(capture && capture.capture);
+    const map = own ? (this.captureListeners = this.captureListeners || {}) : this.listeners;
+    (map[type] = map[type] || []).push(fn);
+  }
   removeEventListener() {}
   hasFocus() { return this._focus; }
-  dispatchEvent(ev) { for (const fn of (this.listeners[ev.type] || []).slice()) fn(ev); }
+  dispatchEvent(ev) {
+    for (const fn of ((this.captureListeners || {})[ev.type] || []).slice()) fn(ev);
+    for (const fn of (this.listeners[ev.type] || []).slice()) fn(ev);
+  }
 }
 
 // The static markup of index.html, as elements with ids.

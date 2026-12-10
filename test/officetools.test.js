@@ -222,6 +222,63 @@ test("read_pptx reads the presentation that PowerPoint wrote, or one slide of it
   assert.match(r.text, /before start_line/);
 });
 
+test("read_pptx slide=N is slide N even when an earlier slide could not be read, and says why a slide is missing", T, async () => {
+  const zip = require("../zip");
+  const deck = pptx.buildPptx("## One\n- ONE\n\n## Two\n- TWO\n\n## Three\n- THREE\n\n## Four\n- FOUR");
+  const z = zip.readZip(deck);
+  assert.ok(z.has("ppt/slides/slide2.xml"));
+  const damaged = zip.writeZip(z.names.filter((n) => n !== "ppt/slides/slide2.xml").map((n) => ({ name: n, data: z.get(n) })));
+  const p = put("gap.pptx", damaged);
+  let r = await rd("read_pptx", { path: p, slide: 3 });
+  assert.equal(r.ok, true, r.text);
+  assert.match(r.text, /## Slide 3: Three/);
+  assert.doesNotMatch(r.text, /FOUR/, "slide 3 is slide 3, not the slide after the one that is missing");
+  r = await rd("read_pptx", { path: p, slide: 4 });
+  assert.equal(r.ok, true, r.text);
+  assert.match(r.text, /## Slide 4: Four/);
+  r = await rd("read_pptx", { path: p, slide: 2 });
+  assert.equal(r.ok, false);
+  assert.match(r.text, /Slide 2 could not be read/);
+  assert.doesNotMatch(r.text, /no slide 2/);
+  r = await rd("read_pptx", { path: p, slide: 5 });
+  assert.match(r.text, /4 slides; there is no slide 5/);
+  r = await rd("read_pptx", { path: p, slide: 0 });
+  assert.match(r.text, /there is no slide 0/);
+
+  // A deck that was cut at the size limit: the slides after the cut exist, and the reply says why they are not there.
+  const real = pptx.readPptx;
+  try {
+    pptx.readPptx = () => ({ text: "## Slide 1: A\nx\n\n## Slide 2: B\ny", slideCount: 40, tables: 0, notes: [],
+      slides: [{ index: 1, firstLine: 1, lastLine: 2 }, { index: 2, firstLine: 4, lastLine: 5 }],
+      truncated: { message: "The text of this presentation is longer than the 400,000 characters this tool shows: slides 3 to 40 are not shown." } });
+    r = await rd("read_pptx", { path: p, slide: 40 });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /Slide 40 was not read/);
+    assert.match(r.text, /400,000 characters/);
+    assert.doesNotMatch(r.text, /there is no slide/);
+    r = await rd("read_pptx", { path: p, slide: 2 });
+    assert.equal(r.ok, true, r.text);
+  } finally { pptx.readPptx = real; }
+});
+
+test("read_pptx marks a line it had to cut, as read_file and read_xlsx do", T, async () => {
+  const long = Array.from({ length: 400 }, (_, i) => "word" + i).join(" ") + " END-OF-LINE";
+  assert.ok(long.length > ft.LIMITS.lineChars);
+  // The writer will not make a slide with a line this long, so the reader is given one (PowerPoint can).
+  const p = put("longline.pptx", pptx.buildPptx("## One\n- short"));
+  const real = pptx.readPptx;
+  try {
+    pptx.readPptx = () => ({ text: "## Slide 1: One\n" + long + "\n- short", slideCount: 1, tables: 0, notes: [],
+      slides: [{ index: 1, firstLine: 1, lastLine: 3 }], truncated: null });
+    const r = await rd("read_pptx", { path: p });
+    assert.equal(r.ok, true, r.text);
+    assert.match(r.text, /\n2: word0 word1 .* \.\.\. \[line cut\]\n3: - short\n/);
+    assert.ok(!r.text.includes("END-OF-LINE"));
+  } finally { pptx.readPptx = real; }
+  const short = await rd("read_pptx", { path: fixtureCopy("office-sample.pptx", "sample-short.pptx") });
+  assert.doesNotMatch(short.text, /line cut/);
+});
+
 test("read_pptx pages a long deck, and the pages together are the whole text", T, async () => {
   const deck = [];
   for (let i = 1; i <= 150; i++) deck.push("## Slide " + i + ": Topic " + i + "\n- first point of " + i + "\n- second point of " + i + "\n- third point of " + i);
@@ -360,6 +417,21 @@ test("write_xlsx passes on the module's refusals, and takes rows sent as a list"
   assert.equal(r.ok, true, "another name for the content works: " + r.text);
 });
 
+test("write_xlsx takes a list of sheets ({ name, rows }) under sheets, content or { sheets }", T, async () => {
+  const sheets = [{ name: "A", rows: [["h"], [1]] }, { name: "B", rows: [["q"]] }];
+  for (const [label, args] of [["sheets", { sheets }], ["content as a list", { content: sheets }], ["content.sheets", { content: { sheets } }]]) {
+    const p = path.join(root, "sheets-" + label.replace(/\W+/g, "-") + ".xlsx");
+    const r = await wr("write_xlsx", Object.assign({ path: p }, args));
+    assert.equal(r.ok, true, label + ": " + r.text);
+    assert.match(r.text, /2 sheets: "A" \(2 rows, 1 column\), "B" \(1 row, 1 column\)/, label);
+  }
+  // rows are still rows, and a list of something that is neither is still refused
+  let r = await wr("write_xlsx", { path: path.join(root, "sheets-rows.xlsx"), rows: [["h"], [1]] });
+  assert.match(r.text, /1 sheet: "Sheet1" \(2 rows, 1 column\)/);
+  r = await wr("write_xlsx", { path: path.join(root, "sheets-bad.xlsx"), content: [{ name: "A" }] });
+  assert.equal(r.ok, false);
+});
+
 // ---------- write_pptx ----------
 
 test("write_pptx creates a presentation that read_pptx reads back", T, async () => {
@@ -397,6 +469,21 @@ test("write_pptx: the card, replacement and the refusal of too much text", T, as
   assert.equal(fs.existsSync(path.join(root, "toomuch.pptx")), false);
   r = await wr("write_pptx", { path: path.join(root, "x.xlsx"), content: "## a" });
   assert.match(r.text, /does not end in \.pptx/);
+});
+
+test("write_pptx says when bullets nested deeper than 5 levels were moved up, in the card and in the reply", T, async () => {
+  const p = path.join(root, "deep.pptx");
+  const text = "## Deep\n- l1\n  - l2\n    - l3\n      - l4\n        - l5\n          - l6\n            - l7";
+  const c = await wr("write_pptx", { path: p, content: text }, { mode: "check" });
+  assert.equal(c.ok, true, c.text);
+  assert.match((c.card.warnings || []).join(" "), /deeper than 5 levels were moved up to level 5/);
+  const r = await wr("write_pptx", { path: p, content: text }, { expect: c.expect });
+  assert.equal(r.ok, true, r.text);
+  assert.match(r.text, /\nNote: Slide 1: bullets nested deeper than 5 levels were moved up to level 5\./);
+  const plain = await wr("write_pptx", { path: path.join(root, "shallow.pptx"), content: "## S\n- a\n  - b" });
+  assert.doesNotMatch(plain.text, /Note:/);
+  const shallow = await wr("write_pptx", { path: path.join(root, "shallow2.pptx"), content: "## S\n- a" }, { mode: "check" });
+  assert.equal(shallow.card.warnings, undefined);
 });
 
 test("a refused write leaves nothing behind", T, async () => {

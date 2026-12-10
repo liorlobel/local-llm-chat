@@ -24,6 +24,11 @@
   const startedAt = Date.now();        // idle time counts from here until the first chat
   let checking = false;                // an idle check is under way
 
+  // Loading a model counts as activity, like a chat: idle time runs from the moment it is there
+  // (chatActivityAt, which renderer.js sets for a message and a reply). Without this, "Load X
+  // again" after a long rest would find the model idle at the next tick and unload it again.
+  const touch = () => { window.chatActivityAt = Date.now(); };
+
   // The model that was unloaded last (by hand or for being idle): the menu offers it first,
   // when nothing is loaded, so that it comes back with one click after a game.
   const remember = (was) => {
@@ -55,6 +60,10 @@
 
   const busyPhase = (p) => p === "stopping" || p === "starting" || p === "loading";
   const portOf = (url) => { try { return Number(new URL(url).port) || 80; } catch (e) { return 0; } };
+  // Whether the address is this computer: the launchers load models here, not on another machine.
+  const isLocal = (url) => {
+    try { const h = new URL(url).hostname; return h === "localhost" || h === "[::1]" || h === "::1" || /^127\./.test(h); } catch (e) { return false; }
+  };
 
   function setNote(text, kind) {
     const first = String(text || "").split(/\r?\n/).filter(Boolean);
@@ -82,8 +91,12 @@
   async function resync(port) {
     const found = port ? await window.api.probe("http://127.0.0.1:" + port) : null;
     if (found) setServer(found);
-    else if (server && (!port || portOf(server.baseUrl) === port)) clearServer();
+    // Only a server on this computer is gone with the one the launcher ran: a remote server
+    // that happens to use the same port number is untouched.
+    else if (server && isLocal(server.baseUrl) && (!port || portOf(server.baseUrl) === port)) clearServer();
     else setStatus(server ? "ok" : "bad", server ? new URL(server.baseUrl).host : "No server");   // drop "Starting..."
+    // The model may have changed: the boxes of Settings > Model settings follow it.
+    if (window.refreshSampling) window.refreshSampling();
   }
 
   function row(label, right, onClick, disabled, mark) {
@@ -143,6 +156,7 @@
     closeMenu();
     setNote("");
     const r = await api.start(id);
+    if (r.ok) touch();
     if (r.ok && r.already) { toast("That model is already loaded"); resync(st && st.port); return; }
     if (!r.ok && !r.cancelled) setNote(r.error, "bad");
     refresh();
@@ -166,7 +180,14 @@
     menu.classList.remove("hidden");
   });
   document.addEventListener("click", (e) => { if (!menu.contains(e.target) && e.target !== btn) closeMenu(); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+  // Esc closes the menu and nothing else. renderer.js's own Esc handler (which stops the reply
+  // when no dialog is open) runs after this one, as this listens on the way down, and leaves the
+  // key alone when it is marked as handled.
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || menu.classList.contains("hidden")) return;
+    closeMenu();
+    e.preventDefault();
+  }, true);
 
   // Switching to a launcher for another part of the page (Compare): resolves true once that model
   // is loaded and connected, false when the user said Cancel, or the load failed.
@@ -175,6 +196,7 @@
   async function switchTo(id) {
     if (waiter) return false;
     const r = await api.start(id);
+    if (r.ok || r.already) touch();
     if (r.already) return true;
     if (!r.ok) { if (!r.cancelled) setNote(r.error, "bad"); refresh(); return false; }
     return new Promise((resolve) => { waiter = resolve; });
@@ -192,7 +214,7 @@
       paintButton();
       return;
     }
-    if (e.phase === "ready") { setNote(""); await resync(e.port); toast(e.message); settle(true); }
+    if (e.phase === "ready") { setNote(""); touch(); await resync(e.port); toast(e.message); settle(true); }
     else if (e.phase === "unloaded") { setNote(""); await resync(e.port); toast(e.message); }
     else if (e.phase === "failed") { setNote(e.message, "bad"); await resync(e.port); settle(false); }
     await refresh();

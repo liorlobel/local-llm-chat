@@ -4,11 +4,16 @@
 // and edges A --> B, A --- B, A -.-> B, A ==> B, with labels (A -->|yes| B and A -- yes --> B),
 // chains (A --> B --> C), and "&"-lists. Layers run top-down or left-right from the edges.
 // renderDiagram(text) returns an <svg> string, or null for anything else (other diagram types,
-// syntax it does not know, too many nodes); the caller then shows the source as code.
+// syntax it does not know, too many nodes or edges, lines or chains past the limits below); the
+// caller then shows the source as code. The picture is never cut short: it is whole or null.
 // Everything that goes into the SVG is escaped here.
 (function (root) {
   const MAX_NODES = 60;
   const MAX_LINES = 200;
+  const MAX_LINE = 2000; // characters in one line; real edge lines are far shorter
+  const MAX_EDGES = 300; // distinct edges; each one is drawn as its own path
+  const MAX_PAIRS = 3000; // from-to pairs a "&" list may expand to, repeated ones included
+  const MAX_HOPS = 120; // arrows in one chain
   const CHAR_W = 7.2;
   const LINE_H = 16;
   const PAD_X = 14;
@@ -59,13 +64,17 @@
   }
 
   function parse(src) {
-    const lines = String(src).replace(/\r\n?/g, "\n").split("\n").map((l) => l.replace(/%%.*$/, "").trim()).filter(Boolean);
-    if (!lines.length || lines.length > MAX_LINES) return null;
+    // Runs of white space become one space: ARROW backtracks badly over a long run, and a label
+    // is drawn with its white space collapsed anyway.
+    const lines = String(src).replace(/\r\n?/g, "\n").split("\n").map((l) => l.replace(/%%.*$/, "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    if (!lines.length || lines.length > MAX_LINES || lines.some((l) => l.length > MAX_LINE)) return null;
     const head = /^(?:graph|flowchart)(?:\s+(TD|TB|BT|LR|RL))?\s*;?$/i.exec(lines[0]);
     if (!head) return null;
     const dir = (head[1] || "TD").toUpperCase();
     const nodes = new Map();
     const edges = [];
+    const seen = new Set();
+    let pairs = 0;
     const touch = (n) => {
       const have = nodes.get(n.id);
       if (!have) {
@@ -78,8 +87,10 @@
     for (const raw of lines.slice(1)) {
       const line = raw.replace(/;$/, "").trim();
       if (!line) continue;
-      if (/^(subgraph|end|classDef|class|style|linkStyle|click|direction)\b/i.test(line)) {
-        if (/^subgraph\b/i.test(line)) return null; // not drawn: show the source instead
+      // Directives are lower case and followed by white space ("class A x", "style A fill:#f9f").
+      // A node called End, Click or Style, or a statement like "click[...]", is a node.
+      if (/^(subgraph|end|classDef|class|style|linkStyle|click|direction)(?:\s|$)/.test(line)) {
+        if (/^subgraph(?:\s|$)/.test(line)) return null; // not drawn: show the source instead
         continue;
       }
       // a line is node (arrow node)*, where a node may be "A & B"
@@ -87,17 +98,31 @@
       let prev = null;
       let label = "";
       let style = null;
-      for (let guard = 0; guard < 40 && rest; guard++) {
+      for (let guard = 0; guard < MAX_HOPS && rest; guard++) {
         const group = [];
         for (;;) {
           const got = readNode(rest);
           if (!got) return null;
-          group.push(touch(got[0]));
+          const id = touch(got[0]);
+          if (!group.includes(id)) group.push(id); // "A & A" is one node
           rest = got[1];
           if (rest.startsWith("&")) { rest = rest.slice(1).trim(); continue; }
           break;
         }
-        if (prev) for (const a of prev) for (const b of group) edges.push({ from: a, to: b, label, style });
+        if (prev) {
+          pairs += prev.length * group.length;
+          if (pairs > MAX_PAIRS) return null;
+          for (const a of prev) {
+            for (const b of group) {
+              // the same edge written twice is drawn once
+              const key = a + "\n" + b + "\n" + (style.dashed ? 1 : 0) + (style.thick ? 1 : 0) + (style.arrow ? 1 : 0) + "\n" + label;
+              if (seen.has(key)) continue;
+              if (edges.length >= MAX_EDGES) return null;
+              seen.add(key);
+              edges.push({ from: a, to: b, label, style });
+            }
+          }
+        }
         prev = group;
         if (!rest) break;
         const arrow = ARROW.exec(rest);
@@ -108,6 +133,7 @@
         rest = rest.slice(arrow[0].length).trim();
         if (!rest) return null;
       }
+      if (rest) return null; // a chain past the hop limit is not drawn cut short
     }
     if (!nodes.size) return null;
     return { dir, nodes: [...nodes.values()], edges };
@@ -240,6 +266,17 @@
     const byId = new Map(g.nodes.map((n) => [n.id, n]));
     const paths = [];
     const labels = [];
+    // Loops and labels can reach past the nodes' area: the picture grows to hold them.
+    let bx0 = 0;
+    let by0 = 0;
+    let bx1 = W;
+    let by1 = H;
+    const grow = (x, y) => {
+      if (x < bx0) bx0 = x;
+      if (x > bx1) bx1 = x;
+      if (y < by0) by0 = y;
+      if (y > by1) by1 = y;
+    };
     g.edges.forEach((e, k) => {
       const a = byId.get(e.from);
       const b = byId.get(e.to);
@@ -251,6 +288,8 @@
       if (a === b) {
         const x = a.x + a.w / 2;
         d = "M" + x + "," + (a.y - 6) + " c30,-22 30,28 0,12";
+        grow(x + 30, a.y - 28); // the control points of that curve
+        grow(x + 30, a.y + 22);
         mx = x + 24;
         my = a.y;
       } else {
@@ -263,6 +302,8 @@
           const c1 = horizontal ? [x1, y1 + side] : [x1 + side, y1];
           const c2 = horizontal ? [x2, y2 + side] : [x2 + side, y2];
           d = "M" + x1 + "," + y1 + " C" + c1.join(",") + " " + c2.join(",") + " " + x2 + "," + y2;
+          grow(c1[0], c1[1]);
+          grow(c2[0], c2[1]);
           mx = (c1[0] + c2[0]) / 2;
           my = (c1[1] + c2[1]) / 2;
         } else {
@@ -276,6 +317,8 @@
       paths.push('<path class="' + cls + '" d="' + d + '" fill="none"' + marker + "/>");
       if (e.label) {
         const w = e.label.length * 6.4 + 10;
+        grow(mx - w / 2, my - 9);
+        grow(mx + w / 2, my + 9);
         labels.push('<rect class="dg-labelbg" x="' + (mx - w / 2).toFixed(1) + '" y="' + (my - 9).toFixed(1) + '" width="' + w.toFixed(1) + '" height="18" rx="3"/>' +
           '<text class="dg-label" x="' + mx.toFixed(1) + '" y="' + (my + 4).toFixed(1) + '" text-anchor="middle">' + esc(e.label) + "</text>");
       }
@@ -287,7 +330,14 @@
       return shapeSvg(n) + '<text class="dg-text" text-anchor="middle">' + texts + "</text>";
     });
 
-    return '<svg class="diagram-svg-el" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + " " + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Diagram">' +
+    // A few pixels of margin on each side that grew.
+    const vx = bx0 < 0 ? Math.floor(bx0 - 8) : 0;
+    const vy = by0 < 0 ? Math.floor(by0 - 8) : 0;
+    const vw = (bx1 > W ? Math.ceil(bx1 + 8) : W) - vx;
+    const vh = (by1 > H ? Math.ceil(by1 + 8) : H) - vy;
+    if (vw > 4000 || vh > 4000) return null;
+
+    return '<svg class="diagram-svg-el" xmlns="http://www.w3.org/2000/svg" viewBox="' + vx + " " + vy + " " + vw + " " + vh + '" width="' + vw + '" height="' + vh + '" role="img" aria-label="Diagram">' +
       '<defs><marker id="dg-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dg-head"/></marker></defs>' +
       paths.join("") + nodesSvg.join("") + labels.join("") + "</svg>";
   }

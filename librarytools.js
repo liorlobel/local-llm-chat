@@ -5,15 +5,17 @@
 //
 // Zotero keeps its metadata in zotero.sqlite, an FTS5 index of the PDF text in fulltext.sqlite
 // and the extracted text of each PDF in storage/<key>/.zotero-ft-cache. Zotero locks its
-// databases while it runs, so both are copied to a temporary file first (again only when the
-// original changes) and the copy is read. Items in the trash are skipped.
+// databases while it runs, so each call copies what it needs to a private folder under the
+// temp folder (the write-ahead log too: Zotero keeps new work there until a checkpoint), reads
+// the copy, and removes the folder when the call ends. Items, attachments and collections in
+// the trash are skipped.
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { threadId } = require("worker_threads");
 
 const LIBRARY_LIMITS = { maxPassageChars: 1100, maxText: 2000000, maxResults: 20 };
-
 const fn = (name, description, properties, required) => ({
   type: "function",
   function: { name, description, parameters: { type: "object", properties, required } },
@@ -48,7 +50,30 @@ const LIBRARY_TOOL_DEFS = [
 ];
 const LIBRARY_TOOL_NAMES = LIBRARY_TOOL_DEFS.map((t) => t.function.name);
 
-class LibraryError extends Error {}
+// A problem the model should hear about in words. summary is the short line for the chat step.
+class LibraryError extends Error {
+  constructor(message, summary) {
+    super(message);
+    this.summary = summary || "Not found";
+  }
+}
+
+// Other names small models use for the arguments (the page's step line accepts the same).
+const KEYS = {
+  query: ["query", "text", "search", "keyword", "pattern", "search_text", "q"],
+  item: ["item", "key", "doi", "title"],
+  question: ["question"],
+  collection: ["collection"],
+  limit: ["limit"],
+};
+
+function pick(args, keys) {
+  for (const k of keys) {
+    const v = args[k];
+    if (v !== undefined && v !== null && v !== "") return v;
+  }
+  return undefined;
+}
 
 // ---------- where the library is ----------
 
@@ -65,28 +90,132 @@ function sqlite() {
   }
 }
 
-// A private copy of one database, refreshed when the original changes, opened read-only.
-function openCopy(dir, name, tmpDir) {
-  const src = path.join(dir, name);
-  let st;
-  try { st = fs.statSync(src); } catch (e) { throw new LibraryError("no " + name + " in " + dir + "."); }
-  // One copy per library (the name carries a hash of its folder).
-  const dst = path.join(tmpDir || os.tmpdir(), "llmchat_zotero_" + require("crypto").createHash("md5").update(dir).digest("hex").slice(0, 8) + "_" + name);
-  let have = null;
-  try { have = fs.statSync(dst); } catch (e) { /* no copy yet */ }
-  if (!have || have.size !== st.size || Math.abs(have.mtimeMs - st.mtimeMs) > 2) {
-    const part = dst + ".part";
-    fs.copyFileSync(src, part);
-    fs.utimesSync(part, st.atime, st.mtime);
-    fs.renameSync(part, dst);
-  }
-  return new (sqlite().DatabaseSync)(dst, { readOnly: true });
+// The copies one call makes. Each call has a folder of its own under the temp folder, removed
+// when the call ends (dispose), so that nothing of the library is left in %TEMP% and two calls
+// at once never share a file. A call that is ended half way (the user's Stop, the time limit:
+// the thread is stopped where it is) cannot clean up after itself, so the folder says whose it
+// is (llmchat_zotero_<process>_<thread>_<random>) and sweepCopies removes what is left:
+//  - by the next call, and by the app when it starts, a folder whose process is gone, or that
+//    is older than any call can be (the limit for a library call is 120 s);
+//  - by the app, after it has ended a library worker, the folders of that thread
+//    ({ thread: worker.threadId }, noted before it ends: the number is -1 afterwards);
+//  - by the app when it quits, those of every thread of this process ({ all: true }).
+const COPY_PREFIX = "llmchat_zotero_";
+const COPY_STALE_MS = 4 * 60 * 1000;
+const COPY_OWNER = /^llmchat_zotero_(\d+)_(\d+)_[A-Za-z0-9]{6}$/;
+
+function processAlive(pid) {
+  if (!(pid > 0)) return true; // not a real process number: left to the age test
+  try { process.kill(pid, 0); return true; } catch (e) { return !(e && e.code === "ESRCH"); }
 }
+
+// opts: { tmpDir } where to look (tests), { thread } also the folders this process made for that
+// thread, { all: true } also all of this process's.
+function sweepCopies(opts) {
+  const o = opts || {};
+  const root = o.tmpDir || os.tmpdir();
+  let names;
+  try { names = fs.readdirSync(root); } catch (e) { return; }
+  const cutoff = Date.now() - COPY_STALE_MS;
+  for (const n of names) {
+    if (!n.startsWith(COPY_PREFIX)) continue;
+    const full = path.join(root, n);
+    try {
+      const m = COPY_OWNER.exec(n);
+      let gone = false;
+      if (m) {
+        const pid = Number(m[1]);
+        gone = pid === process.pid ? !!o.all || (o.thread !== undefined && Number(m[2]) === o.thread) : !processAlive(pid);
+      }
+      if (gone || fs.statSync(full).mtimeMs < cutoff) fs.rmSync(full, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    } catch (e) { /* in use, or gone already: left for a later sweep */ }
+  }
+}
+
+function makeScratch(tmpDir) {
+  const root = tmpDir || os.tmpdir();
+  sweepCopies({ tmpDir: root });
+  const folder = fs.mkdtempSync(path.join(root, COPY_PREFIX + process.pid + "_" + threadId + "_"));
+  return {
+    folder,
+    dispose() {
+      try { fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch (e) { /* swept by a later call */ }
+    },
+  };
+}
+
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// What shows that nothing was written to a database while it was copied: the main file's size
+// and time, and the first 32 bytes of the write-ahead log (its salts change when Zotero
+// restarts the log after a checkpoint, which is the one change that makes a copy of the main
+// file and a later copy of the log disagree). Growth of the log is harmless: a copy of it ends
+// at the last complete commit.
+function stamp(src) {
+  let main = "-";
+  try { const s = fs.statSync(src); main = s.size + ":" + s.mtimeMs; } catch (e) { /* gone */ }
+  let wal = "-";
+  try {
+    const fd = fs.openSync(src + "-wal", "r");
+    try {
+      const b = Buffer.alloc(32);
+      const n = fs.readSync(fd, b, 0, 32, 0);
+      wal = b.subarray(0, n).toString("hex");
+    } finally { fs.closeSync(fd); }
+  } catch (e) { /* no log */ }
+  return main + "|" + wal;
+}
+
+// The database file and its write-ahead log, copied to dst as they are at one moment. In WAL
+// mode (Zotero's) what was committed since the last checkpoint is only in the log.
+function snapshot(src, dst) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const before = stamp(src);
+    fs.copyFileSync(src, dst);
+    try {
+      fs.copyFileSync(src + "-wal", dst + "-wal");
+    } catch (e) {
+      if (!e || e.code !== "ENOENT") throw e;
+      try { fs.rmSync(dst + "-wal", { force: true }); } catch (e2) { /* none */ }
+    }
+    if (stamp(src) === before) return;
+    sleepMs(50 + 100 * attempt);
+  }
+  throw new LibraryError("Zotero was writing to its library all the time just now, so a consistent copy could not be made. Try again in a moment.", "Could not read");
+}
+
+// A private copy of one database (and its log) in the call's folder, opened read-only.
+function openCopy(dir, name, scratch) {
+  const src = path.join(dir, name);
+  try { fs.statSync(src); } catch (e) {
+    const err = new LibraryError("no " + name + " in " + dir + ".");
+    err.missing = !e || e.code === "ENOENT";
+    throw err;
+  }
+  snapshot(src, path.join(scratch.folder, name));
+  return new (sqlite().DatabaseSync)(path.join(scratch.folder, name), { readOnly: true });
+}
+
+// Why a database could not be copied or opened, in a few words for the model.
+const reasonOf = (e) => (e && (e.code || e.message) ? String(e.code || e.message).slice(0, 120) : "error");
 
 // ---------- the library's tables ----------
 
 const FIELDS = ["title", "date", "DOI", "publicationTitle", "abstractNote", "url", "journalAbbreviation"];
 const marks = (n) => Array(n).fill("?").join(",");
+
+const hasTable = (db, name) => !!db.prepare("select 1 from sqlite_master where type = 'table' and name = ?").get(name);
+
+// Collections in the trash (a library from before Zotero kept them has no such table).
+const deadCollections = (db) => (hasTable(db, "deletedCollections")
+  ? new Set(db.prepare("select collectionID from deletedCollections").all().map((r) => r.collectionID))
+  : new Set());
+
+// The collections that are not in the trash.
+const liveCollections = (db) => {
+  const dead = deadCollections(db);
+  return db.prepare("select collectionID, collectionName from collections").all().filter((r) => !dead.has(r.collectionID));
+};
 
 function metaOf(db, ids) {
   const out = {};
@@ -101,22 +230,26 @@ function metaOf(db, ids) {
     "where ic.itemID in (" + marks(ids.length) + ") order by ic.itemID, ic.orderIndex").all(...ids)) {
     (out[r.itemID].authors = out[r.itemID].authors || []).push(r.lastName);
   }
+  const dead = deadCollections(db);
   for (const r of db.prepare(
-    "select ci.itemID, c.collectionName from collectionItems ci join collections c on c.collectionID = ci.collectionID " +
+    "select ci.itemID, ci.collectionID, c.collectionName from collectionItems ci join collections c on c.collectionID = ci.collectionID " +
     "where ci.itemID in (" + marks(ids.length) + ")").all(...ids)) {
+    if (dead.has(r.collectionID)) continue;
     (out[r.itemID].collections = out[r.itemID].collections || []).push(r.collectionName);
   }
   for (const r of db.prepare("select itemID, key from items where itemID in (" + marks(ids.length) + ")").all(...ids)) out[r.itemID].key = r.key;
   return out;
 }
 
-// {parentItemID: {id, key}} for stored PDFs.
+// {parentItemID: {id, key}} for stored PDFs that are not in the trash. A paper with several
+// keeps the first one added, so the same one is read every time.
 function attachmentsOf(db, parents) {
   const out = {};
   if (!parents.length) return out;
   for (const r of db.prepare(
     "select a.itemID, a.parentItemID, i.key from itemAttachments a join items i on i.itemID = a.itemID " +
-    "where a.parentItemID in (" + marks(parents.length) + ") and a.contentType = 'application/pdf' and a.path like 'storage:%'").all(...parents)) {
+    "where a.parentItemID in (" + marks(parents.length) + ") and a.contentType = 'application/pdf' and a.path like 'storage:%' " +
+    "and a.itemID not in (select itemID from deletedItems) order by a.itemID").all(...parents)) {
     if (!out[r.parentItemID]) out[r.parentItemID] = { id: r.itemID, key: r.key };
   }
   return out;
@@ -131,10 +264,25 @@ const biblio = (db) => new Set(db.prepare(
 const STOP = new Set(("the a an of in on and or for to with is are was were be by from that this it as at what which do does did " +
   "how why when paper papers study studies have has about any all my i we").split(" "));
 
+// A word: letters of any script (Muller with an umlaut, Hebrew, ...), digits, and marks that
+// belong to a letter, with ' and - inside.
+const WORD = /[\p{L}\p{N}][\p{L}\p{N}\p{M}'-]+/gu;
+
+// Lower case without accents, for comparing names and titles the way Zotero's search does.
+const fold = (s) => String(s).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+
+// SQL for comparing a column with fold(): { col(c), val(s) }; plain comparison when this
+// SQLite binding cannot define functions.
+function folding(db) {
+  if (typeof db.function !== "function") return { col: (c) => c, val: (s) => s };
+  db.function("fold", { deterministic: true }, (s) => (s === null || s === undefined ? null : fold(s)));
+  return { col: (c) => "fold(" + c + ")", val: fold };
+}
+
 function words(text, limit = 12) {
   const out = [];
   const seen = new Set();
-  for (const w of String(text).match(/[A-Za-z0-9][A-Za-z0-9'-]+/g) || []) {
+  for (const w of String(text).normalize("NFC").match(WORD) || []) {
     const k = w.toLowerCase();
     if (STOP.has(k) || seen.has(k) || k.length < 3) continue;
     seen.add(k);
@@ -143,23 +291,40 @@ function words(text, limit = 12) {
   return out.slice(0, limit);
 }
 
-// Attachment ids whose PDF text matches, best first, and the expression that matched.
-function fulltextMatches(dir, tmpDir, query, limit) {
+// Attachment ids whose PDF text matches, best first, and the expression that matched: the best
+// limit * 4 of those that accept(id) allows (not in the trash, in the collection asked for).
+// The index ranks all its matches; they are taken in that order until enough are allowed, so a
+// paper in a small collection is not lost behind better matches elsewhere. (A condition on
+// rowid in the same statement is no use here: FTS5 does not apply a single one reliably.)
+// `unavailable` says why the index could not be read, when it could not.
+function fulltextMatches(o, query, limit, accept) {
   const ws = words(query);
   if (!ws.length) return { ids: [], expr: "" };
   let db;
-  try { db = openCopy(dir, "fulltext.sqlite", tmpDir); } catch (e) { return { ids: [], expr: "" }; }
+  try { db = openCopy(o.dir, "fulltext.sqlite", o.scratch); } catch (e) {
+    return e && e.missing ? { ids: [], expr: "" } : { ids: [], expr: "", unavailable: reasonOf(e) };
+  }
   try {
+    const tried = new Set();
+    let failed = null;
+    let errors = 0;
     for (const n of [ws.length, Math.max(1, Math.floor(ws.length / 2)), 2, 1]) {
-      if (n > ws.length) continue;
+      if (n > ws.length || tried.has(n)) continue;
+      tried.add(n);
       const expr = ws.slice(0, n).map((w) => '"' + w.replace(/"/g, "") + '"').join(" AND ");
-      let rows;
+      const ids = [];
       try {
-        rows = db.prepare("select rowid from fulltextContent where fulltextContent match ? order by bm25(fulltextContent) limit ?").all(expr, limit * 4);
-      } catch (e) { continue; }
-      if (rows.length) return { ids: rows.map((r) => Number(r.rowid)), expr };
+        for (const r of db.prepare("select rowid from fulltextContent where fulltextContent match ? order by bm25(fulltextContent)").iterate(expr)) {
+          const id = Number(r.rowid);
+          if (accept(id)) ids.push(id);
+          if (ids.length >= limit * 4) break;
+        }
+      } catch (e) { failed = e; errors++; continue; }
+      if (ids.length) return { ids, expr };
     }
-    return { ids: [], expr: ws.join(" AND ") };
+    const out = { ids: [], expr: ws.join(" AND ") };
+    if (errors && errors === tried.size) out.unavailable = reasonOf(failed);
+    return out;
   } finally { db.close(); }
 }
 
@@ -181,39 +346,51 @@ function brief(m, hasText) {
 // ---------- the tools ----------
 
 function searchLibrary(args, o) {
-  const q = String(args.query == null ? "" : args.query).split(/\s+/).filter(Boolean).join(" ");
+  const rawQuery = pick(args, KEYS.query);
+  const q = String(rawQuery === undefined ? "" : rawQuery).split(/\s+/).filter(Boolean).join(" ");
   if (q.length < 3) throw new LibraryError("give at least a word or two to search for.");
-  let limit = parseInt(args.limit, 10);
+  let limit = parseInt(pick(args, KEYS.limit), 10);
   limit = Number.isFinite(limit) ? Math.max(1, Math.min(limit, LIBRARY_LIMITS.maxResults)) : 8;
-  const db = openCopy(o.dir, "zotero.sqlite", o.tmpDir);
+  const collectionArg = pick(args, KEYS.collection);
+  const db = openCopy(o.dir, "zotero.sqlite", o.scratch);
   try {
     const trash = trashed(db);
     let wanted = null;
-    if (args.collection) {
-      const c = String(args.collection).trim().toLowerCase();
-      const all = db.prepare("select collectionID, collectionName from collections").all();
+    let hit = null; // the collection, for the title and author searches
+    if (collectionArg) {
+      const c = String(collectionArg).trim().toLowerCase();
+      const all = liveCollections(db);
       const found = all.find((r) => r.collectionName.toLowerCase() === c) || all.find((r) => r.collectionName.toLowerCase().includes(c));
-      if (!found) throw new LibraryError("no collection matching " + JSON.stringify(String(args.collection)) + "; the collections are " + JSON.stringify(all.map((r) => r.collectionName).sort()) + ".");
-      const hit = found.collectionID;
+      if (!found) throw new LibraryError("no collection matching " + JSON.stringify(String(collectionArg)) + "; the collections are " + JSON.stringify(all.map((r) => r.collectionName).sort()) + ".");
+      hit = found.collectionID;
       wanted = new Set(db.prepare("select itemID from collectionItems where collectionID = ?").all(hit).map((r) => r.itemID));
     }
-    const { ids: ranked, expr } = fulltextMatches(o.dir, o.tmpDir, q, limit);
+    // The attachments whose text may match: not in the trash, of a paper that is not in the
+    // trash and, when a collection was asked for, is in it.
+    const parentOf = new Map(db.prepare("select itemID, parentItemID from itemAttachments").all().map((r) => [r.itemID, r.parentItemID]));
+    const allowed = (aid) => {
+      const pid = parentOf.get(aid);
+      return !!pid && !trash.has(aid) && !trash.has(pid) && (!wanted || wanted.has(pid));
+    };
+    const { ids: ranked, expr, unavailable } = fulltextMatches(o, q, limit, allowed);
     const order = [];
     const seen = new Set();
-    if (ranked.length) {
-      const link = {};
-      for (const r of db.prepare("select itemID, parentItemID from itemAttachments where itemID in (" + marks(ranked.length) + ")").all(...ranked)) link[r.itemID] = r.parentItemID;
-      for (const aid of ranked) {
-        const pid = link[aid];
-        if (pid && !seen.has(pid) && !trash.has(pid)) { seen.add(pid); order.push(pid); }
-      }
+    for (const aid of ranked) {
+      const pid = parentOf.get(aid);
+      if (!seen.has(pid)) { seen.add(pid); order.push(pid); }
     }
     // metadata too, so a paper with no stored PDF can still be found
+    const fo = folding(db);
+    // Inside a collection the limit is applied after the collection, not before it.
+    const inColl = (alias) => (hit === null ? "" : " and " + alias + ".itemID in (select itemID from collectionItems where collectionID = ?)");
+    const collArg = hit === null ? [] : [hit];
     const metaIds = db.prepare(
       "select distinct d.itemID from itemData d join fields f on f.fieldID = d.fieldID join itemDataValues v on v.valueID = d.valueID " +
-      "where f.fieldName in ('title', 'abstractNote') and v.value like ? limit 200").all("%" + q + "%").map((r) => r.itemID);
+      "where f.fieldName in ('title', 'abstractNote') and " + fo.col("v.value") + " like ?" + inColl("d") + " limit 200")
+      .all("%" + fo.val(q) + "%", ...collArg).map((r) => r.itemID);
     for (const w of words(q, 4)) {
-      metaIds.push(...db.prepare("select distinct ic.itemID from itemCreators ic join creators c on c.creatorID = ic.creatorID where c.lastName like ? limit 50").all(w + "%").map((r) => r.itemID));
+      metaIds.push(...db.prepare("select distinct ic.itemID from itemCreators ic join creators c on c.creatorID = ic.creatorID where " +
+        fo.col("c.lastName") + " like ?" + inColl("ic") + " limit 50").all(fo.val(w) + "%", ...collArg).map((r) => r.itemID));
     }
     const real = biblio(db);
     for (const pid of metaIds) if (!seen.has(pid) && !trash.has(pid) && real.has(pid)) { seen.add(pid); order.push(pid); }
@@ -227,18 +404,35 @@ function searchLibrary(args, o) {
       papers.push(brief(m, atts[pid]));
       if (papers.length >= limit) break;
     }
+    // The full-text index could not be read (not: there is none): only the titles, abstracts
+    // and authors were searched, and the reply must not read as a complete answer.
+    const warning = unavailable
+      ? "the full-text index could not be read just now (" + unavailable + "), so only titles, abstracts and authors were searched; try again in a moment"
+      : "";
     if (!papers.length) {
-      return { ok: true, summary: "No papers", text: "Nothing in the library matches " + JSON.stringify(q) + (args.collection ? " in collection " + args.collection : "") +
-        ". The full-text index covers only PDFs Zotero has processed; try fewer or more distinctive words." };
+      return { ok: true, summary: "No papers", text: "Nothing in the library matches " + JSON.stringify(q) + (collectionArg ? " in collection " + collectionArg : "") +
+        (warning ? ": " + warning + "."
+          : ". The full-text index covers only PDFs Zotero has processed; try fewer or more distinctive words.") };
     }
+    const out = { found: papers.length, matched_on: expr || "titles, abstracts and authors only", papers,
+      next: "read_library_paper with a key and a question returns the passages that answer it" };
+    if (warning) out.warning = warning;
     return {
       ok: true, summary: papers.length + (papers.length === 1 ? " paper" : " papers"),
-      text: JSON.stringify({ found: papers.length, matched_on: expr || "titles, abstracts and authors only", papers,
-        next: "read_library_paper with a key and a question returns the passages that answer it" }, null, 1),
+      text: JSON.stringify(out, null, 1),
     };
   } finally { db.close(); }
 }
 
+// A DOI as Zotero stores it (bare, lower case): "doi:10.1000/x", "https://doi.org/10.1000/x"
+// and the like lose their prefix. null when the text does not look like a DOI.
+function doiOf(s) {
+  const d = String(s).trim().replace(/^(?:doi:\s*|https?:\/\/(?:dx\.)?doi\.org\/)/i, "").replace(/[\s.,;]+$/, "").toLowerCase();
+  return /^10\.\d{4,9}\/\S+$/.test(d) ? d : null;
+}
+
+// The paper meant by a key, a DOI or words from its title: { id, meta, others }, where others
+// are other papers the words fit just as well (so the model can say that it chose).
 function findItem(db, item) {
   const s = String(item == null ? "" : item).trim();
   if (!s) throw new LibraryError("say which paper: a Zotero key, a DOI, or words from its title.");
@@ -250,19 +444,28 @@ function findItem(db, item) {
       let iid = r.itemID;
       if (!real.has(iid)) {
         const p = db.prepare("select parentItemID from itemAttachments where itemID = ?").get(iid);
-        if (p && p.parentItemID) iid = p.parentItemID;
+        if (p && p.parentItemID && !trash.has(p.parentItemID)) iid = p.parentItemID;
       }
-      return { id: iid, meta: metaOf(db, [iid])[iid] };
+      return { id: iid, meta: metaOf(db, [iid])[iid], others: [] };
     }
   }
-  const ids = db.prepare(
-    "select d.itemID from itemData d join fields f on f.fieldID = d.fieldID join itemDataValues v on v.valueID = d.valueID " +
-    "where f.fieldName in ('DOI', 'title') and lower(v.value) like ? limit 60").all("%" + s.toLowerCase() + "%")
-    .map((r) => r.itemID).filter((i) => !trash.has(i) && real.has(i));
-  if (!ids.length) throw new LibraryError("no paper in the library matches " + JSON.stringify(s) + "; search_library first and use the key it gives.");
+  const doi = doiOf(s);
+  const needle = (doi || s).toLowerCase();
+  const rows = db.prepare(
+    "select d.itemID, f.fieldName, v.value from itemData d join fields f on f.fieldID = d.fieldID join itemDataValues v on v.valueID = d.valueID " +
+    "where f.fieldName in ('DOI', 'title') and lower(v.value) like ? order by d.itemID limit 60").all("%" + needle + "%")
+    .filter((r) => !trash.has(r.itemID) && real.has(r.itemID));
+  if (!rows.length) throw new LibraryError("no paper in the library matches " + JSON.stringify(s) + "; search_library first and use the key it gives.");
+  const ids = [...new Set(rows.map((r) => r.itemID))];
   const meta = metaOf(db, ids);
-  const best = ids.slice().sort((a, b) => (meta[a].title || "").length - (meta[b].title || "").length)[0];
-  return { id: best, meta: meta[best] };
+  // The exact DOI, or the exact title, comes before a name that merely contains the words
+  // (10.1000/x.1 is inside 10.1000/x.12).
+  const exact = [...new Set(rows.filter((r) => (r.fieldName === "DOI" ? (doiOf(r.value) || String(r.value).trim().toLowerCase()) === needle
+    : String(r.value).trim().toLowerCase() === needle)).map((r) => r.itemID))];
+  const pool = exact.length ? exact : ids;
+  const best = pool.slice().sort((a, b) => (meta[a].title || "").length - (meta[b].title || "").length)[0];
+  const others = pool.filter((i) => i !== best).slice(0, 4).map((i) => ({ key: meta[i].key, title: String(meta[i].title || "").slice(0, 120) }));
+  return { id: best, meta: meta[best], others };
 }
 
 // PDF text reflowed into passages: single newlines are line wrap, blank lines are breaks.
@@ -270,23 +473,30 @@ function passagesOf(text) {
   const blocks = text.replace(/\r\n/g, "\n").replace(/ /g, " ").replace(/-\n(?=[a-z])/g, "").split(/\n\s*\n+/);
   const out = [];
   for (const b0 of blocks) {
-    const b = b0.replace(/\s*\n\s*/g, " ").trim();
+    // One pass, trimming each line: a regular expression for "spaces around a newline" starts
+    // over at every space of a long run of them (a crafted PDF can have 100,000).
+    const b = b0.split("\n").map((l) => l.trim()).filter(Boolean).join(" ");
     if (b.length < 40) continue;
     for (let i = 0; i < b.length; i += LIBRARY_LIMITS.maxPassageChars) out.push(b.slice(i, i + LIBRARY_LIMITS.maxPassageChars));
   }
   return out;
 }
 
-// The k passages that best match the question, in the paper's order (BM25 over the passages).
-function rankPassages(passages, question, k) {
+// The k passages that best match the question, in the paper's order (BM25 over the passages),
+// and whether any passage matched at all: { idx, matched, words }. When none does (the question
+// has no usable words, or the paper has none of them) idx is the first k passages, which are
+// not matches, and `matched` says so.
+function rankInfo(passages, question, k) {
   const q = words(question, 20).map((w) => w.toLowerCase());
-  if (!q.length) return passages.map((_, i) => i).slice(0, k);
-  const toks = passages.map((p) => (p.toLowerCase().match(/[a-z0-9][a-z0-9'-]+/g) || []));
+  const first = () => passages.map((_, i) => i).slice(0, k);
+  if (!q.length) return { idx: first(), matched: false, words: q };
+  const toks = passages.map((p) => (p.normalize("NFC").toLowerCase().match(WORD) || []));
   const avg = toks.reduce((n, t) => n + t.length, 0) / (toks.length || 1) || 1;
-  const df = {};
+  // Maps with no prototype: a question word such as "constructor" is not a key that is there already.
+  const df = Object.create(null);
   for (const w of q) df[w] = toks.filter((t) => t.includes(w)).length;
   const scores = toks.map((t) => {
-    const tf = {};
+    const tf = Object.create(null);
     for (const x of t) if (df[x] !== undefined) tf[x] = (tf[x] || 0) + 1;
     let s = 0;
     for (const w of q) {
@@ -297,74 +507,108 @@ function rankPassages(passages, question, k) {
     return s;
   });
   const best = scores.map((s, i) => [s, i]).filter((x) => x[0] > 0).sort((a, b) => b[0] - a[0]).slice(0, k).map((x) => x[1]);
-  return (best.length ? best : passages.map((_, i) => i).slice(0, k)).sort((a, b) => a - b);
+  return { idx: (best.length ? best : first()).sort((a, b) => a - b), matched: best.length > 0, words: q };
 }
 
+const rankPassages = (passages, question, k) => rankInfo(passages, question, k).idx;
+
 function readLibraryPaper(args, o) {
-  const db = openCopy(o.dir, "zotero.sqlite", o.tmpDir);
+  const db = openCopy(o.dir, "zotero.sqlite", o.scratch);
   try {
-    const { id, meta } = findItem(db, args.item);
+    const { id, meta, others } = findItem(db, pick(args, KEYS.item));
     const atts = attachmentsOf(db, [id]);
     const head = [meta.title, [meta.publicationTitle, yearOf(meta)].filter(Boolean).join(" "), meta.DOI ? "doi:" + meta.DOI : "", "key " + meta.key].filter(Boolean).join(" -- ");
     const att = atts[id];
+    // Every reply says when other papers fit the words just as well: this is the one that was read.
+    const reply = (summary, out) => {
+      if (others && others.length) {
+        out.also_matched = others;
+        out.also_matched_note = "other papers fit " + JSON.stringify(String(pick(args, KEYS.item)).slice(0, 80)) + " too; this is the one read. Use its key to choose another.";
+      }
+      return { ok: true, summary, text: JSON.stringify(out, null, 1) };
+    };
     if (!att) {
       if (meta.abstractNote) {
-        return { ok: true, summary: "Abstract only", text: JSON.stringify({ paper: head, full_text: false, abstract: String(meta.abstractNote).slice(0, 2000),
-          note: "this item has no stored PDF in the library, so only the abstract Zotero holds is available" }, null, 1) };
+        return reply("Abstract only", { paper: head, full_text: false, abstract: String(meta.abstractNote).slice(0, 2000),
+          note: "this item has no stored PDF in the library, so only the abstract Zotero holds is available" });
       }
       throw new LibraryError(head + ": no stored PDF and no abstract in the library.");
     }
     let text = "";
     if (/^[A-Z0-9]{8}$/.test(att.key)) {
-      try { text = fs.readFileSync(path.join(o.dir, "storage", att.key, ".zotero-ft-cache"), "utf8").slice(0, LIBRARY_LIMITS.maxText); } catch (e) { text = ""; }
+      try {
+        text = fs.readFileSync(path.join(o.dir, "storage", att.key, ".zotero-ft-cache"), "utf8").slice(0, LIBRARY_LIMITS.maxText);
+      } catch (e) {
+        // No such file is the one case that means "not indexed"; a file that is locked or
+        // unreadable for the moment must not be reported as a scan.
+        if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) {
+          throw new LibraryError("the text of " + head + " could not be read just now (" + reasonOf(e) + "); try again in a moment.", "Could not read");
+        }
+      }
     }
     if (text.trim().length < 200) {
-      return { ok: true, summary: "No text", text: JSON.stringify({ paper: head, full_text: false,
-        note: "the PDF is in the library but Zotero has not indexed its text (it may be a scan without OCR)" }, null, 1) };
+      return reply("No text", { paper: head, full_text: false,
+        note: "the PDF is in the library but Zotero has not indexed its text (it may be a scan without OCR)" });
     }
     const passages = passagesOf(text);
-    if (!passages.length) return { ok: true, summary: "No text", text: JSON.stringify({ paper: head, full_text: false, note: "no readable text in the PDF" }, null, 1) };
-    const question = String(args.question == null ? "" : args.question).split(/\s+/).filter(Boolean).join(" ");
-    const idx = rankPassages(passages, question, 6);
-    return {
-      ok: true, summary: idx.length + " of " + passages.length + " passages",
-      text: JSON.stringify({ paper: head, full_text: true, collections: (meta.collections || []).slice(0, 4), passages_in_paper: passages.length,
-        showing: question ? "the " + idx.length + " that best match " + JSON.stringify(question.slice(0, 140)) : "the first " + idx.length + " (no question given)",
-        passages: idx.map((i) => passages[i]), note: "ask again with a different question to see other parts of the paper" }, null, 1),
-    };
+    if (!passages.length) return reply("No text", { paper: head, full_text: false, note: "no readable text in the PDF" });
+    const rawQuestion = pick(args, KEYS.question);
+    const question = String(rawQuestion === undefined ? "" : rawQuestion).split(/\s+/).filter(Boolean).join(" ");
+    const r = rankInfo(passages, question, 6);
+    const idx = r.idx;
+    let showing;
+    let note = "ask again with a different question to see other parts of the paper";
+    if (!question) showing = "the first " + idx.length + " (no question given)";
+    else if (r.matched) showing = "the " + idx.length + " that best match " + JSON.stringify(question.slice(0, 140));
+    else {
+      // Nothing matched: these are the opening passages, not answers.
+      showing = "the first " + idx.length + " of the paper; no passage matched " + JSON.stringify(question.slice(0, 140)) +
+        (r.words.length ? "" : " (it has no usable words: only common words or very short ones)");
+      note = "none of these passages was chosen because it fits the question. Ask again with specific words the paper itself would use (terms, names, numbers), not a paraphrase.";
+    }
+    const out = { paper: head, full_text: true, collections: (meta.collections || []).slice(0, 4), passages_in_paper: passages.length,
+      showing, passages: idx.map((i) => passages[i]), note };
+    return reply(idx.length + " of " + passages.length + " passages" + (r.matched || !question ? "" : ", none matched"), out);
   } finally { db.close(); }
 }
 
 function listCollections(_args, o) {
-  const db = openCopy(o.dir, "zotero.sqlite", o.tmpDir);
+  const db = openCopy(o.dir, "zotero.sqlite", o.scratch);
   try {
     const trash = trashed(db);
-    const rows = db.prepare("select collectionID, collectionName from collections order by collectionName").all().map((r) => ({
+    const rows = liveCollections(db).sort((a, b) => (a.collectionName < b.collectionName ? -1 : a.collectionName > b.collectionName ? 1 : 0)).map((r) => ({
       collection: r.collectionName,
       papers: db.prepare("select itemID from collectionItems where collectionID = ?").all(r.collectionID).filter((x) => !trash.has(x.itemID)).length,
     }));
     const total = db.prepare("select count(*) as n from items i join itemTypes t on t.itemTypeID = i.itemTypeID where t.typeName in " +
       "('journalArticle', 'preprint', 'bookSection', 'book', 'conferencePaper', 'thesis', 'report')").get().n;
-    const pdfs = db.prepare("select count(*) as n from itemAttachments where contentType = 'application/pdf' and path like 'storage:%'").get().n;
+    const pdfs = db.prepare("select count(*) as n from itemAttachments where contentType = 'application/pdf' and path like 'storage:%' " +
+      "and itemID not in (select itemID from deletedItems)").get().n;
     return { ok: true, summary: rows.length + " collections", text: JSON.stringify({ collections: rows, papers_in_library: total, stored_pdfs: pdfs,
       note: "pass a collection name to search_library to look only inside it" }, null, 1) };
   } finally { db.close(); }
 }
 
-// One call. opts: { dir } the Zotero folder (findLibrary), tmpDir for the copies (tests).
+// One call. opts: { dir } the Zotero folder (findLibrary), tmpDir for the copies (tests). The
+// copies the call made are removed when it ends, whatever the outcome.
 async function runLibraryTool(name, args, opts) {
   const o = Object.assign({}, opts);
   const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  let scratch = null;
   try {
     if (!o.dir) throw new LibraryError("no Zotero library was found on this computer.");
+    if (!LIBRARY_TOOL_NAMES.includes(name)) throw new LibraryError("there is no such library tool.");
+    scratch = makeScratch(o.tmpDir);
+    o.scratch = scratch;
     if (name === "search_library") return searchLibrary(a, o);
     if (name === "read_library_paper") return readLibraryPaper(a, o);
-    if (name === "list_library_collections") return listCollections(a, o);
-    throw new LibraryError("there is no such library tool.");
+    return listCollections(a, o);
   } catch (e) {
     const known = e instanceof LibraryError;
-    return { ok: false, summary: known ? "Not found" : "Failed", text: "Error: " + (known ? e.message : "the library could not be read (" + String((e && e.message) || e).slice(0, 200) + ").") };
+    return { ok: false, summary: known ? e.summary : "Failed", text: "Error: " + (known ? e.message : "the library could not be read (" + String((e && e.message) || e).slice(0, 200) + ").") };
+  } finally {
+    if (scratch) scratch.dispose();
   }
 }
 
-module.exports = { LIBRARY_TOOL_DEFS, LIBRARY_TOOL_NAMES, LIBRARY_LIMITS, findLibrary, runLibraryTool, passagesOf, rankPassages, words };
+module.exports = { LIBRARY_TOOL_DEFS, LIBRARY_TOOL_NAMES, LIBRARY_LIMITS, findLibrary, runLibraryTool, sweepCopies, passagesOf, rankPassages, rankInfo, words, doiOf };

@@ -44,6 +44,8 @@
 
   class TexError extends Error {}
 
+  const TEXT_ESCAPES = ["_", "%", "$", "&", "#", "{", "}"];
+
   // Only a table's own entries: "constructor" and the like are not symbols.
   const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
 
@@ -98,13 +100,13 @@
         p++;
         return mrow(parts);
       }
-      // Unbraced, TeX takes one character: rac12 is 1 over 2, x^23 is x^2 then 3.
+      // Unbraced, TeX takes one character: \frac12 is 1 over 2, x^23 is x^2 then 3.
       const t = peek();
       if (t && t.t === "num" && t.v.length > 1) {
         tokens.splice(p, 1, { t: "num", v: t.v[0], sp: t.sp }, { t: "num", v: t.v.slice(1), sp: false });
       }
       const a = atom(depth + 1);
-      if (a === null) throw new TexError("missing argument");
+      if (a === null || a === "") throw new TexError("missing argument");
       return a;
     }
 
@@ -119,7 +121,8 @@
         if (t.t === "ch" && t.v === "{") depthB++;
         else if (t.t === "ch" && t.v === "}") { depthB--; if (!depthB) return s; }
         if (t.sp && s) s += " ";
-        if (t.t === "cmd") s += (own(SPACES, t.v) !== undefined ? " " : own(OPS, t.v) || own(GREEK, t.v) || "");
+        // an escaped _ % $ & # { } is that character; other commands without a text form are dropped
+        if (t.t === "cmd") s += (own(SPACES, t.v) !== undefined ? " " : own(OPS, t.v) || own(GREEK, t.v) || (TEXT_ESCAPES.includes(t.v) ? t.v : ""));
         else s += t.v;
       }
       throw new TexError("missing }");
@@ -144,6 +147,7 @@
         if (t.v === "{") return group(depth);
         if (t.v === "}" || t.v === "&") return null;
         if (t.v === "^" || t.v === "_") throw new TexError("script with no base");
+        if (t.v === "$") throw new TexError("stray $"); // in TeX a bare $ in math mode is an error
         p++;
         if (t.v === "'") return "<mo>′</mo>";
         if ("+-=<>/*|:!?,;.()[]~".includes(t.v)) {
@@ -211,7 +215,7 @@
         }
         case "big": case "Big": case "bigg": case "Bigg": case "bigl": case "bigr": case "Bigl": case "Bigr": { const d = delimiter(); return d ? mo(d, ' stretchy="true"') : ""; }
         case "begin": return environment(depth);
-        case "displaystyle": case "textstyle": case "scriptstyle": case "limits": case "nolimits": case "rm": return "";
+        case "displaystyle": case "textstyle": case "scriptstyle": case "limits": case "nolimits": case "rm": case "hline": return "";
         case "not": { const a = atom(depth + 1); return "<mrow>" + (a || "") + mo("̸") + "</mrow>"; }
         case "stackrel": case "overset": { const top = group(depth); const base = group(depth); return "<mover>" + base + top + "</mover>"; }
         case "underset": { const under = group(depth); const base = group(depth); return "<munder>" + base + under + "</munder>"; }
@@ -231,6 +235,9 @@
       const baseTok = tokens[start];
       const named = baseTok && baseTok.t === "cmd" && (own(BIG, baseTok.v) !== undefined || LIMITS.has(baseTok.v));
       const isInt = baseTok && baseTok.t === "cmd" && own(INTEGRALS, baseTok.v) !== undefined;
+      // \limits and \nolimits belong to the operator just read: they only choose where the scripts go
+      let limits = null;
+      while (isCmd("limits") || isCmd("nolimits")) { limits = tokens[p].v; p++; }
       let sub = null;
       let sup = null;
       let primes = "";
@@ -242,7 +249,8 @@
       }
       if (primes) sup = sup === null ? mo(primes) : "<mrow>" + mo(primes) + sup + "</mrow>";
       if (sub === null && sup === null) return base;
-      if (named && !isInt) {
+      if (base === "") throw new TexError("script with no base"); // after \displaystyle and the like
+      if (limits === null ? named && !isInt : limits === "limits") {
         if (sub !== null && sup !== null) return "<munderover>" + base + sub + sup + "</munderover>";
         return sub !== null ? "<munder>" + base + sub + "</munder>" : "<mover>" + base + sup + "</mover>";
       }
@@ -267,8 +275,10 @@
     }
 
     function environment(depth) {
-      const name = rawText();
-      if (own(MATRICES, name) === undefined && !["cases", "aligned", "align", "array", "gathered", "split", "equation"].includes(name)) throw new TexError("unknown environment " + name);
+      const full = rawText();
+      // align*, equation* and gather* are the same tables without numbering
+      const name = /^(?:align|equation|gather)\*$/.test(full) ? full.slice(0, -1) : full;
+      if (own(MATRICES, name) === undefined && !["cases", "aligned", "align", "array", "gathered", "gather", "split", "equation"].includes(name)) throw new TexError("unknown environment " + full);
       if (name === "array" && isCh("{")) rawText(); // the column spec
       const rows = [];
       let row = [];
@@ -283,7 +293,7 @@
         throw new TexError("missing \\end");
       }
       const closing = rawText();
-      if (closing !== name) throw new TexError("\\end mismatch");
+      if (closing !== full) throw new TexError("\\end mismatch");
       endCell();
       if (row.length > 1 || row[0].length) rows.push(row);
       else if (!rows.length) rows.push(row);

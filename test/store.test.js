@@ -163,3 +163,233 @@ test("a backup can be imported into the chats that are there without losing any"
   assert.equal(merged.added, 1);
   assert.equal(merged.same, 1);
 });
+
+// ---------- files that cannot be read, copied or written ----------
+
+const BOM = String.fromCharCode(0xfeff);
+const fault = (code, msg) => Object.assign(new Error(code + ": " + msg), { code });
+// The real fs with some calls replaced, to make a file busy, a copy fail, or to watch the order of calls.
+const withFs = (over) => Object.assign({}, fs, over);
+const noSleep = () => {};
+const chatsDir = (dir) => path.join(dir, "chats");
+const backupsDir = (dir) => path.join(dir, "chat-backups");
+
+test("a file that exists but cannot be read is not 'missing': nothing is written over it until it can be read", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T10:00:00");
+  const good = createStore({ dir, now: c.now });
+  good.save("conversations", list(chat(1), chat(2)));
+  good.save("presets", JSON.stringify([{ name: "p", text: "t" }]));
+  let locked = true;
+  const flaky = withFs({
+    readFileSync(p, enc) {
+      if (locked && /(conversations|presets)\.json$/.test(String(p))) throw fault("EBUSY", "resource busy or locked");
+      return fs.readFileSync(p, enc);
+    },
+  });
+  const s = createStore({ dir, now: c.now, fs: flaky, sleep: noSleep });
+  const r = s.load();
+  assert.equal(r.conversations, null);
+  assert.equal(r.presets, null);
+  assert.deepEqual(r.unreadable, ["conversations", "presets"], "the page can tell this from a file that is not there");
+  assert.match(r.notice, /Could not read.*EBUSY/);
+  const refused = s.save("conversations", list(chat(9)));
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /conversations\.json.*restart/i);
+  assert.equal(s.save("presets", "[]").ok, false);
+  assert.equal(fs.readFileSync(path.join(chatsDir(dir), "conversations.json"), "utf8"), list(chat(1), chat(2)), "the file is as it was");
+  locked = false;
+  const again = s.load();
+  assert.equal(again.conversations, list(chat(1), chat(2)));
+  assert.deepEqual(again.unreadable, []);
+  assert.equal(s.save("conversations", list(chat(1), chat(2), chat(3))).ok, true, "a load that could read lifts the block");
+});
+
+test("a file that is busy for a moment is read on a later try", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T10:00:00");
+  createStore({ dir, now: c.now }).save("conversations", list(chat(1)));
+  let busy = 2;
+  const sleeps = [];
+  const flaky = withFs({
+    readFileSync(p, enc) {
+      if (busy > 0 && /conversations\.json$/.test(String(p))) { busy--; throw fault("EPERM", "operation not permitted"); }
+      return fs.readFileSync(p, enc);
+    },
+  });
+  const r = createStore({ dir, now: c.now, fs: flaky, sleep: (ms) => sleeps.push(ms) }).load();
+  assert.equal(r.conversations, list(chat(1)));
+  assert.deepEqual(r.unreadable, []);
+  assert.equal(r.notice, "");
+  assert.equal(sleeps.length, 2, "it waited between the tries");
+});
+
+test("a file that is simply not there is still 'missing' and is not blocked", () => {
+  const s = createStore({ dir: tmp(), now: clockAt("2026-12-10T10:00:00").now, sleep: noSleep });
+  const r = s.load();
+  assert.deepEqual(r.unreadable, []);
+  assert.equal(s.save("conversations", list(chat(1))).ok, true);
+});
+
+test("a damaged file whose set-aside rename fails is copied instead, and the notice says only what is true", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T10:00:00");
+  createStore({ dir, now: c.now }).load();
+  const file = path.join(chatsDir(dir), "conversations.json");
+  const damaged = "[{\"id\":1,\"title\":\"recent\"},{\"id\":2,";
+  fs.writeFileSync(file, damaged, "utf8");
+  const stuck = withFs({
+    renameSync(a, b) {
+      if (/damaged/.test(String(b))) throw fault("EPERM", "operation not permitted");
+      return fs.renameSync(a, b);
+    },
+  });
+  const s = createStore({ dir, now: c.now, fs: stuck, sleep: noSleep });
+  const r = s.load();
+  const aside = path.join(chatsDir(dir), "conversations.damaged-2026-12-10T100000.json");
+  assert.equal(fs.readFileSync(aside, "utf8"), damaged, "the damaged bytes were copied");
+  assert.match(r.notice, /kept as conversations\.damaged-2026-12-10T100000\.json/);
+  assert.equal(r.conversations, null);
+  assert.deepEqual(r.unreadable, []);
+  assert.equal(s.save("conversations", list(chat(5))).ok, true);
+  assert.equal(fs.readFileSync(aside, "utf8"), damaged, "and the copy is still there after the file is written over");
+});
+
+test("a damaged file that can be neither renamed nor copied is not written over", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T10:00:00");
+  createStore({ dir, now: c.now }).load();
+  const file = path.join(chatsDir(dir), "conversations.json");
+  const damaged = "[{\"id\":1,\"title\":\"recent\"},{\"id\":2,";
+  fs.writeFileSync(file, damaged, "utf8");
+  const stuck = withFs({
+    renameSync(a, b) { if (/damaged/.test(String(b))) throw fault("EPERM", "operation not permitted"); return fs.renameSync(a, b); },
+    copyFileSync(a, b) { if (/damaged/.test(String(b))) throw fault("EPERM", "operation not permitted"); return fs.copyFileSync(a, b); },
+  });
+  const s = createStore({ dir, now: c.now, fs: stuck, sleep: noSleep });
+  const r = s.load();
+  assert.doesNotMatch(r.notice, /kept as/, "it must not claim a copy that does not exist");
+  assert.match(r.notice, /could not be set aside/);
+  assert.deepEqual(r.unreadable, ["conversations"]);
+  const refused = s.save("conversations", list(chat(5)));
+  assert.equal(refused.ok, false);
+  assert.equal(fs.readFileSync(file, "utf8"), damaged, "the damaged file is left alone");
+  // Next start, with the file free: it is set aside as usual.
+  const r2 = createStore({ dir, now: c.now }).load();
+  assert.match(r2.notice, /kept as conversations\.damaged-/);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("a file that starts with a byte order mark is read, and handed over without it", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T10:00:00");
+  createStore({ dir, now: c.now }).load();
+  fs.writeFileSync(path.join(chatsDir(dir), "conversations.json"), BOM + list(chat(1)), "utf8");
+  fs.writeFileSync(path.join(chatsDir(dir), "presets.json"), BOM + "[]", "utf8");
+  const s = createStore({ dir, now: c.now });
+  const r = s.load();
+  assert.equal(r.notice, "");
+  assert.equal(r.conversations, list(chat(1)));
+  assert.equal(r.presets, "[]");
+  assert.deepEqual(fs.readdirSync(chatsDir(dir)).filter((n) => n.includes("damaged")), []);
+  assert.equal(s.save("conversations", list(chat(1), chat(2))).ok, true);
+  assert.equal(fs.readFileSync(path.join(chatsDir(dir), "conversations.json"), "utf8").charCodeAt(0), "[".charCodeAt(0), "written back without it");
+  // A backup that was saved with one reads without it too.
+  fs.writeFileSync(path.join(backupsDir(dir), "daily-conversations-2026-12-01.json"), BOM + list(chat(7)), "utf8");
+  assert.deepEqual(s.readBackup("daily-conversations-2026-12-01.json"), { ok: true, text: list(chat(7)) });
+});
+
+test("a daily copy that cannot be made does not stop the save", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T09:00:00");
+  createStore({ dir, now: c.now }).save("conversations", list(chat(1)));
+  c.t = new Date("2026-12-11T09:00:00");
+  const broken = withFs({
+    copyFileSync(a, b) { if (/chat-backups/.test(String(b))) throw fault("EPERM", "operation not permitted"); return fs.copyFileSync(a, b); },
+  });
+  const s = createStore({ dir, now: c.now, fs: broken });
+  const r = s.save("conversations", list(chat(1), chat(2)));
+  assert.equal(r.ok, true);
+  assert.equal(fs.readFileSync(path.join(chatsDir(dir), "conversations.json"), "utf8"), list(chat(1), chat(2)));
+});
+
+test("a daily copy that is cut short is not left behind as the day's copy", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T09:00:00");
+  createStore({ dir, now: c.now }).save("conversations", list(chat(1)));
+  c.t = new Date("2026-12-11T09:00:00");
+  const cut = withFs({
+    copyFileSync(a, b) {
+      if (/chat-backups/.test(String(b))) { fs.writeFileSync(b, fs.readFileSync(a, "utf8").slice(0, 10)); throw fault("ENOSPC", "no space left on device"); }
+      return fs.copyFileSync(a, b);
+    },
+  });
+  assert.equal(createStore({ dir, now: c.now, fs: cut }).save("conversations", list(chat(1), chat(2))).ok, true);
+  assert.deepEqual(fs.readdirSync(backupsDir(dir)).filter((n) => n.includes("2026-12-11")), [], "no half copy, no temporary file");
+  // With room again, the next save makes the day's copy, whole.
+  assert.equal(createStore({ dir, now: c.now }).save("conversations", list(chat(1), chat(2), chat(3))).ok, true);
+  const text = fs.readFileSync(path.join(backupsDir(dir), "daily-conversations-2026-12-11.json"), "utf8");
+  assert.equal(text, list(chat(1), chat(2)));
+  assert.equal(Array.isArray(JSON.parse(text)), true);
+});
+
+test("a copy before a big cut that cannot be made stops that save, and leaves no half copy", () => {
+  const dir = tmp();
+  const c = clockAt("2026-12-10T09:00:00");
+  const big = list(chat(1, 200), chat(2, 200));
+  createStore({ dir, now: c.now }).save("conversations", big);
+  const cut = withFs({
+    copyFileSync(a, b) {
+      if (/shrink-/.test(String(b))) { fs.writeFileSync(b, "[{"); throw fault("ENOSPC", "no space left on device"); }
+      return fs.copyFileSync(a, b);
+    },
+  });
+  const r = createStore({ dir, now: c.now, fs: cut }).save("conversations", list(chat(3, 1)));
+  assert.equal(r.ok, false);
+  assert.equal(fs.readFileSync(path.join(chatsDir(dir), "conversations.json"), "utf8"), big, "the big file is still the file");
+  assert.deepEqual(fs.readdirSync(backupsDir(dir)).filter((n) => n.startsWith("shrink-")), []);
+});
+
+test("the new file is flushed to disk before it is renamed into place", () => {
+  const dir = tmp();
+  const calls = [];
+  const spy = withFs({
+    openSync(p, flags) { const fd = fs.openSync(p, flags); calls.push("open " + path.basename(String(p))); return fd; },
+    fsyncSync(fd) { calls.push("fsync"); return fs.fsyncSync(fd); },
+    closeSync(fd) { calls.push("close"); return fs.closeSync(fd); },
+    renameSync(a, b) { calls.push("rename " + path.basename(String(a)) + " " + path.basename(String(b))); return fs.renameSync(a, b); },
+  });
+  const s = createStore({ dir, now: clockAt("2026-12-10T10:00:00").now, fs: spy });
+  assert.equal(s.save("conversations", list(chat(1))).ok, true);
+  const at = (what) => calls.indexOf(what);
+  assert.ok(at("open conversations.json.tmp") >= 0, "the temporary file is opened by the store");
+  assert.ok(at("fsync") > at("open conversations.json.tmp"), "flushed after it was written");
+  assert.ok(at("close") > at("fsync"));
+  assert.ok(at("rename conversations.json.tmp conversations.json") > at("close"), "and only then renamed");
+  assert.equal(fs.readFileSync(path.join(chatsDir(dir), "conversations.json"), "utf8"), list(chat(1)));
+});
+
+test("the backups are listed newest first by their date, not by their name", () => {
+  const dir = tmp();
+  const s = createStore({ dir, now: clockAt("2026-12-10T09:00:00").now });
+  s.load();
+  const b = backupsDir(dir);
+  for (const name of [
+    "shrink-conversations-2026-12-01T100000.json",
+    "daily-presets-2026-12-09.json",
+    "daily-presets-2026-12-01.json",
+    "daily-conversations-2026-12-09.json",
+    "daily-conversations-2026-12-01.json",
+    "shrink-presets-2026-12-09T080000.json",
+    "shrink-conversations-2026-12-09T181500.json",
+  ]) fs.writeFileSync(path.join(b, name), "[]");
+  assert.deepEqual(s.listBackups().map((x) => x.name), [
+    "shrink-conversations-2026-12-09T181500.json",
+    "shrink-presets-2026-12-09T080000.json",
+    "daily-conversations-2026-12-09.json",
+    "daily-presets-2026-12-09.json",
+    "shrink-conversations-2026-12-01T100000.json",
+    "daily-conversations-2026-12-01.json",
+    "daily-presets-2026-12-01.json",
+  ]);
+});

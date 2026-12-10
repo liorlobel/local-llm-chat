@@ -64,4 +64,105 @@ test("each release carries what the app needs to update itself", () => {
   assert.ok(pkg.build.nsis.artifactName && !/\s|\$\{productName\}/.test(pkg.build.nsis.artifactName));
   const workflow = fs.readFileSync(path.join(ROOT, ".github", "workflows", "release.yml"), "utf8");
   for (const f of ["dist/*.exe", "dist/*.exe.blockmap", "dist/latest.yml"]) assert.ok(workflow.includes(f), f);
+  // The build hands these over and the publish job attaches them: both name all three.
+  for (const job of ["build", "publish"]) {
+    for (const f of ["dist/*.exe", "dist/*.exe.blockmap", "dist/latest.yml"]) assert.ok(jobOf(workflow, job).includes(f), job + ": " + f);
+  }
+});
+
+// ---------- the workflows ----------
+
+const workflowText = (name) => fs.readFileSync(path.join(ROOT, ".github", "workflows", name), "utf8");
+
+// The text of one job: from its "  name:" line to the next job, or the end.
+function jobOf(text, name) {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((l) => l === "  " + name + ":");
+  assert.ok(start >= 0, "no job " + name);
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^  \S/.test(lines[i])) { end = i; break; }
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+test("every action the workflows use is pinned to a commit, not to a tag that can be moved", () => {
+  for (const file of ["ci.yml", "release.yml"]) {
+    const uses = [...workflowText(file).matchAll(/^\s*(?:- )?uses:\s*(\S+)/gm)].map((m) => m[1]);
+    assert.ok(uses.length > 0, file + " uses no action?");
+    for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, file + ": " + u);
+  }
+});
+
+test("CI runs on Windows too, where the Windows-only tests are not skipped", () => {
+  const ci = workflowText("ci.yml");
+  assert.match(ci, /os:\s*\[[^\]]*ubuntu-latest[^\]]*\]/);
+  assert.match(ci, /os:\s*\[[^\]]*windows-latest[^\]]*\]/);
+  assert.match(ci, /runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}/);
+  assert.match(ci, /fail-fast:\s*false/, "a failure on one system does not hide the other");
+  assert.match(ci, /persist-credentials:\s*false/);
+});
+
+test("the release build has a read-only token that is not kept, and only the publish job, which runs no npm, can write", () => {
+  const release = workflowText("release.yml");
+  assert.match(release, /^permissions:\r?\n  contents: read\r?\n/m, "read-only by default");
+  assert.equal((release.match(/contents:\s*write/g) || []).length, 1, "one place has write access");
+  const build = jobOf(release, "build");
+  const publish = jobOf(release, "publish");
+  assert.ok(!/contents:\s*write/.test(build));
+  assert.match(publish, /permissions:\r?\n\s+contents: write/);
+  assert.match(build, /persist-credentials:\s*false/);
+  assert.match(publish, /needs:\s*build/);
+  assert.ok(!/\bnpm\b|\bnode\b|^\s+run:/m.test(publish), "the job that can write runs no project or npm code");
+});
+
+test("a release is built only when its tag is the version in package.json", () => {
+  const build = jobOf(workflowText("release.yml"), "build");
+  const guard = build.indexOf("GITHUB_REF_NAME");
+  assert.ok(guard > 0, "the tag is compared");
+  assert.ok(guard < build.indexOf("npm ci"), "before anything is installed");
+  assert.ok(guard < build.indexOf("npm run dist"), "and before the installer is built");
+  assert.match(build.slice(guard - 300, guard + 300), /package\.json/);
+  assert.match(build.slice(guard, guard + 300), /exit 1/);
+  assert.match(build.slice(guard - 400, guard), /shell:\s*bash/, "the same shell on every runner");
+});
+
+// ---------- the README ----------
+
+// The README states limits and behaviours as numbers and names; they are checked here against the
+// code that has them, so that a limit changed in the code cannot go on being documented as the old one.
+test("the README states the limits the code has, and none of the claims that stopped being true", () => {
+  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8").replace(/\s+/g, " ");
+  const source = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
+  const limit = (file, name) => {
+    const m = new RegExp("\\b" + name + "\\s*[:=]\\s*(\\d+)").exec(source(file));
+    assert.ok(m, file + " has no " + name);
+    return Number(m[1]);
+  };
+  const fmt = (n) => n.toLocaleString("en-US");
+  const says = (text) => assert.ok(readme.includes(text), "the README does not say: " + text);
+
+  says("up to " + limit("markdown.js", "MAX_TABLE_COLS") + " columns, and " + fmt(limit("markdown.js", "MAX_TABLE_CELLS")) + " cells");
+  says("more than " + limit("diagram.js", "MAX_NODES") + " nodes or " + limit("diagram.js", "MAX_EDGES") + " edges");
+  says("lists up to " + fmt(limit("fileaccess-main.js", "BACKUP_LIST_MAX")) + " of them");
+  says("over " + fmt(limit("filetools.js", "lineChars")) + " characters is shown as several lines");
+  says("more than " + fmt(limit("docx.js", "MAX_PARAGRAPHS")) + " lines");
+  says("does not answer within " + limit("filetools.js", "folderWaitMs") / 1000 + " seconds");
+  // Behaviours that are documented by name.
+  assert.match(source("shelltools.js"), /"-ExecutionPolicy", "RemoteSigned"/);
+  says("RemoteSigned");
+  assert.match(source("shelltools.js"), /env\.PYTHONUTF8 = "1"/);
+  says("`PYTHONUTF8=1`");
+  assert.match(source("filetools.js"), /DOCX_RE = \/\\\.\(docx\|docm\|dotx\|dotm\)\$\/i/);
+  says("`.docm`, `.dotx` and `.dotm`");
+  assert.equal(pkg.engines.node, ">=22.13.0");
+  says("22.13 or newer");
+
+  // Said once, and no longer true.
+  for (const stale of [
+    "so the folder does not have to be added in Settings",
+    "It checks again after every redirect",
+    "no runtime dependencies",
+    "Node.js](https://nodejs.org) 22.12",
+  ]) assert.ok(!readme.includes(stale), "the README still says: " + stale);
 });
