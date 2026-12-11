@@ -276,7 +276,8 @@ function buildPage(doc) {
   const card = el("div", null, empty, "empty-card");
   el("p", "emptyHint", card);
   el("button", "emptySettingsBtn", card);
-  const composer = el("div", "composer", main);
+  const wrap = el("div", "composerWrap", main);
+  const composer = el("div", "composer", wrap);
   el("textarea", "input", composer);
   el("button", "sendBtn", composer);
   el("button", "stopBtn", composer, "hidden");

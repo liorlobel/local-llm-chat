@@ -1072,7 +1072,7 @@ async function send(textOverride, keep) {
   conv.messages.push(msg);
   window.chatActivityAt = Date.now(); // for the idle unload (launchers-ui.js)
   saveConvs();
-  if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); }
+  if (!isOverride) { inputEl.value = ""; autoGrow(); renderAttachChips(); resetPromptHistory(); hideNextPrompts(); }
   renderConvList();
   startGeneration(conv);
 }
@@ -1115,6 +1115,8 @@ function finishStream() {
   saveConvs();
   renderConvList();
   renderConversation();
+  // NEXT-PROMPT: a reply finished; suggest what to ask next a moment later.
+  if (conv && conv.messages.length && !generating) scheduleNextPrompts();
 }
 
 // CONTEXT: the events of a summary being written belong to contextmeter.js.
@@ -1213,10 +1215,72 @@ function stopReply() {
   } else finishStream();
 }
 $("stopBtn").addEventListener("click", stopReply);
+// PROMPT HISTORY: the Up and Down arrows walk back and forth through the messages you have
+// sent, newest first (what the shells do): the first press shows your last message, and the
+// press before it walks further back; Down goes the other way, and past the newest the box
+// goes empty again. The box remembers where it was, so what you were typing comes back when
+// you get there. Only a box that is empty (or holds what a press put there) and not mid-composition
+// walks the history; typing over it starts a fresh prompt.
+const promptHistory = { list: [], index: -1, draft: "" };
+function promptHistoryList() {
+  const out = [];
+  for (const c of conversations) {
+    for (const m of c.messages || []) {
+      if (m && m.role === "user" && typeof m.content === "string" && m.content.trim()) out.push(m.content);
+    }
+  }
+  out.reverse(); // newest first, as the shells list them
+  return out;
+}
+function historyAt(box, i) {
+  const text = promptHistory.list[i];
+  if (text === undefined) return;
+  promptHistory.index = i;
+  box.value = text;
+  const end = text.length;
+  box.setSelectionRange(end, end); // the caret at the end, where editing usually starts
+  autoGrow();
+}
+function promptHistoryPrev(box) {
+  promptHistory.list = promptHistoryList();
+  if (!promptHistory.list.length) return false;
+  if (promptHistory.index === -1) {
+    // Starting to walk: what is in the box (a half-typed prompt) is kept for the way back.
+    promptHistory.draft = box.value;
+    historyAt(box, 0);
+    return true;
+  }
+  if (promptHistory.index + 1 < promptHistory.list.length) { historyAt(box, promptHistory.index + 1); return true; }
+  toast("That is the oldest message.");
+  return true;
+}
+function promptHistoryNext(box) {
+  if (promptHistory.index === -1) return false;
+  if (promptHistory.index - 1 >= 0) { historyAt(box, promptHistory.index - 1); return true; }
+  // Past the newest: back to what was being typed, or to an empty box.
+  promptHistory.index = -1;
+  box.value = promptHistory.draft || "";
+  promptHistory.draft = "";
+  const end = box.value.length;
+  box.setSelectionRange(end, end);
+  autoGrow();
+  return true;
+}
+function resetPromptHistory() { promptHistory.index = -1; promptHistory.draft = ""; }
 inputEl.addEventListener("keydown", (e) => {
   // Enter that picks a word with an input method (Japanese, Chinese, Korean) is not "send".
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
+  // PROMPT HISTORY: the arrows walk the sent prompts, but never while typing text, and never
+  // when the box holds something you typed yourself (only what a press put there).
+  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+  if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const box = inputEl;
+  const walked = promptHistory.index !== -1;
+  if (!walked && box.value.trim()) return;
+  const handled = e.key === "ArrowUp" ? promptHistoryPrev(box) : promptHistoryNext(box);
+  if (handled) e.preventDefault();
 });
+inputEl.addEventListener("input", () => { if (promptHistory.index !== -1) resetPromptHistory(); });
 // Esc closes the dialog or overlay that is open (the image viewer, the Prompt dialog,
 // Settings) and does nothing else; only with none open does it stop the reply. Fields that
 // use Esc themselves (editing a message, renaming a chat, the search box) keep the key, and
@@ -1248,6 +1312,8 @@ function newChat() {
   if (promptModal && !promptModal.classList.contains("hidden")) closePromptModal();
   currentId = null;
   renamingId = null;
+  resetPromptHistory(); // PROMPT HISTORY: the walk belongs to the chat it started in
+  hideNextPrompts(); // NEXT-PROMPT: the suggestions belong to the chat they were made for
   renderConvList();
   renderConversation();
   inputEl.focus();
@@ -1459,6 +1525,105 @@ function buildSuggestions() {
   }
   emptyStateEl.appendChild(wrap);
 }
+
+// NEXT-PROMPT: a few suggested prompts appear over the message box a moment after a reply
+// finishes, made from the chat itself (no model call): the topics, questions and open
+// threads of what was just said. Clicking one puts it in the box; Tab takes the first.
+const SUGGEST_DELAY_MS = 3000;
+const suggestBar = { el: null, timer: null, items: [], shown: false };
+function suggestTopics(conv) {
+  // The words that say what a chat is about: the nouns and adjectives of the user's messages
+  // and the reply, minus the words that only carry grammar.
+  const stop = /^(the|a|an|and|or|but|if|then|than|that|this|these|those|of|to|in|on|at|for|with|from|by|as|is|are|was|were|be|been|being|do|does|did|can|could|will|would|should|may|might|must|shall|not|no|yes|it|its|they|them|their|we|our|you|your|he|she|his|her|i|me|my|we|us|what|which|who|how|why|when|where|about|into|over|under|out|up|down|so|just|very|really|also|more|most|some|any|all|each|every|there|here|have|has|had|get|got|make|made|like|want|need|use|used|using|one|two|three|first|next|last|best|better|good|great|please|thanks|ok|okay)$/i;
+  const counts = new Map();
+  const add = (text) => {
+    for (const w of String(text || "").toLowerCase().match(/[a-z][a-z'-]{2,}/g) || []) {
+      if (stop.test(w)) continue;
+      counts.set(w, (counts.get(w) || 0) + 1);
+    }
+  };
+  for (const m of conv.messages || []) if (m && (m.role === "user" || m.role === "assistant")) add(m.content);
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((e) => e[0]);
+}
+function buildNextPrompts(conv) {
+  const msgs = (conv && conv.messages) || [];
+  const lastUser = [...msgs].reverse().find((m) => m && m.role === "user" && typeof m.content === "string" && m.content.trim());
+  const lastReply = [...msgs].reverse().find((m) => m && m.role === "assistant" && typeof m.content === "string" && m.content.trim());
+  const topics = suggestTopics(conv).slice(0, 3);
+  const topic = topics[0] || "this";
+  const out = [];
+  if (lastReply) {
+    const text = lastReply.content;
+    // A reply that ends with a question invites an answer.
+    const q = text.match(/([^.!?\n]{15,120}[.?])\s*$/);
+    if (q) out.push("Answer: " + q[1].trim());
+    // A reply with a list or steps: ask to go deeper on one of them.
+    if (/^\s*([-*\d.]+|#{1,3}\s)/m.test(text) && out.length < 3) out.push("Explain the second point in more detail");
+    // Code in the reply: ask for tests, a fix, or an explanation.
+    if (/(function|def |class |const |let |var |import |=>|\bcode\b)/i.test(text) && out.length < 3) out.push("Write tests for this code");
+    if (out.length < 3) out.push("Give me a concrete example of " + topic);
+    if (out.length < 3) out.push("What are the risks or downsides of " + topic + "?");
+  } else if (lastUser) {
+    const text = lastUser.content.trim();
+    if (/\?$/.test(text)) out.push("Rephrase my question more precisely");
+    out.push("Summarize what you just said about " + topic);
+    if (out.length < 3) out.push("Give me an example related to " + topic);
+    if (out.length < 3) out.push("What should I read or look up next about " + topic + "?");
+  }
+  if (!out.length) out.push("Tell me more about " + topic);
+  // Deduplicate, cap at three, and never suggest something that is already in the box.
+  const seen = new Set();
+  return out.filter((s) => { const k = s.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 3);
+}
+function hideNextPrompts() {
+  if (suggestBar.timer) { clearTimeout(suggestBar.timer); suggestBar.timer = null; }
+  suggestBar.shown = false;
+  if (suggestBar.el) { suggestBar.el.remove(); suggestBar.el = null; }
+}
+function showNextPrompts() {
+  hideNextPrompts();
+  const conv = currentConv();
+  if (!conv || generating || !conv.messages.length) return;
+  const items = buildNextPrompts(conv);
+  if (!items.length) return;
+  const bar = document.createElement("div");
+  bar.className = "next-prompts";
+  for (const s of items) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "next-prompt";
+    chip.textContent = s;
+    chip.title = "Click to put it in the box (Tab takes the first)";
+    chip.addEventListener("click", () => {
+      inputEl.value = s;
+      inputEl.focus();
+      autoGrow();
+      resetPromptHistory();
+      hideNextPrompts();
+    });
+    bar.appendChild(chip);
+  }
+  const box = inputEl.parentElement || inputEl;
+  box.insertBefore(bar, inputEl);
+  suggestBar.el = bar;
+  suggestBar.items = items;
+  suggestBar.shown = true;
+}
+// A reply finished a moment ago: the suggestions wait SUGGEST_DELAY_MS, so that they do not
+// pop up while the reply is still being written or the chat is still being looked at.
+function scheduleNextPrompts() {
+  if (suggestBar.timer) clearTimeout(suggestBar.timer);
+  suggestBar.timer = setTimeout(() => { suggestBar.timer = null; showNextPrompts(); }, SUGGEST_DELAY_MS);
+}
+inputEl.addEventListener("keydown", (e) => {
+  // Tab takes the first suggestion when the bar is up and the box is empty.
+  if (e.key !== "Tab" || !suggestBar.shown || inputEl.value.trim()) return;
+  e.preventDefault();
+  inputEl.value = suggestBar.items[0] || "";
+  autoGrow();
+  hideNextPrompts();
+});
+inputEl.addEventListener("focus", hideNextPrompts);
 
 let scrollBtn = null;
 function updateScrollBtn() {

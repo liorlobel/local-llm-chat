@@ -575,6 +575,8 @@ until you tick it.
 |:--------------|:----------------------------------------------------|
 | Enter         | Send                                                |
 | Shift + Enter | New line                                            |
+| Up / Down     | Walk back and forth through the messages you have sent, newest first (like a shell). Only when the box is empty or holds a recalled message; typing over it starts a fresh prompt |
+| Tab           | Take the first suggested prompt when the box is empty (the suggestions appear over the box a moment after a reply finishes) |
 | Esc           | Close an open panel or dialog (the context panel, an image, Prompt, Settings, the code panel at the side); with none open, stop the reply and any tool action waiting or running; cancel an edit or rename. A keyboard that is composing text (Japanese, Chinese, Korean) keeps the key, Enter included |
 | Ctrl + N      | New chat                                            |
 | Ctrl + K      | Search chats (titles and message text)              |
@@ -729,6 +731,9 @@ that it says the window keeps stopping and leaves it).
   tool calling; small models may call them clumsily or not at all.
 - Attached Office files are copied into the app's attachments folder; **Clean up attachments...**
   in Settings removes the ones no chat refers to.
+- The suggested prompts over the message box are made from the chat itself (its topics, the
+  questions and lists and code of the last reply), not by the model; they are a starting point,
+  not an answer.
 
 ## License
 
