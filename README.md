@@ -8,7 +8,13 @@ dependency is `electron-updater`, for the in-app updates.
 - Streaming replies, with Stop
 - Chats kept locally: search them, rename with a double-click, delete
 - Edit and resend one of your messages, regenerate the last reply, copy any message
-- Export a chat to a Markdown file
+- Export a chat to a Markdown file, or as one web page (`.html`) that opens in any browser, with its code
+  and tables, and nothing in it that runs
+- Deleting a chat can be undone for a few seconds (**Undo**); a reply that stopped at the model's length limit
+  has a **Continue** button
+- Find in the open chat (**Ctrl+F**): the matches are painted, with "3 of 12" and Enter / Shift+Enter to walk through them
+- Text size (**Ctrl+plus**, **Ctrl+minus**, **Ctrl+0**, also in the View menu), kept between runs
+- An optional key combination that brings the window up from any program (**Settings > Shortcut**; two of Ctrl, Alt and Shift, or the Windows key, plus one key, so that Ctrl+C and the like keep working elsewhere)
 - Model picker (each chat remembers its model), system prompt and temperature
 - Per-chat system prompt with saved presets (the **Prompt** button); a chat with its own prompt highlights the button
 - Context length setting (`num_ctx`, Ollama only) for when the server default is too small
@@ -26,15 +32,16 @@ dependency is `electron-updater`, for the in-app updates.
 - Dark and light theme
 - Artifacts: open any code block in a side panel; HTML gets a live static preview
 - Image attachments: Attach button, Ctrl+V or drag-drop (needs a vision model such as llava or qwen2-vl)
-- Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) can be attached the same way: the file
+- Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) and PDFs can be attached the same way: the file
   is copied into the app's own attachments folder and the model reads it by its path with its
-  tools (read_docx, read_xlsx, read_pptx). For the model to read it, **Files** must be on in
+  tools (read_docx, read_xlsx, read_pptx, read_pdf). For the model to read it, **Files** must be on in
   Settings with at least one folder added (the attachments folder is then allowed
   automatically); without that the model has no tool to open the file
 - Load, switch and unload a local model from the top bar (the **Models** button), by running the
   launcher scripts you list in `launchers.json` (Windows)
 - Projects: group chats under a name and a shared system prompt; the list shows one project at a time
-- Compare: ask the same prompt to another model (loading it first if needed) and keep the better answer
+- Compare: ask the same prompt to another model (loading it first if needed) and keep the better answer;
+  **Another answer** asks the same model again and keeps both
 - Reasoning ("thinking") shown in a fold of its own; top-p, top-k, min-p, presence penalty and a thinking switch per model
 - Tokens per second under each reply, and a warning when a model has become much slower than usual (the GPU memory spilled over)
 - Your chats are saved as files with daily backups; **Export all**, **Import** and **Backups** are in Settings
@@ -255,6 +262,12 @@ Compare of the same prompt replaces the earlier answer only once it has an answe
 it fails or is stopped, the earlier one stays, with a note. If the chat changed while the model
 was loading (another chat opened, a message sent), Compare is skipped, with a note.
 
+**Another answer** (between Regenerate and Compare) asks the same model that wrote the reply once
+more, without tools, and shows the second answer beside the first in the same way: marked, not sent
+with later messages, with **Keep this one** and **Discard**. Regenerate throws the first answer
+away; this keeps both until you choose. It is offered on the last reply when that turn used no
+tools, and shows one extra answer at a time (a new one replaces the earlier extra answer).
+
 ## Math and diagrams
 
 Formulas between `$...$` (no space inside, no digit right after the closing dollar, so prices are
@@ -387,6 +400,7 @@ list order, for reading and for writing alike; a new file goes into the first fo
 | `edit_file`      | Replaces an exact piece of text in a file, once or everywhere                     |
 | `read_xlsx`      | Gives an Excel workbook (`.xlsx`) as text: its sheets, one tab-separated row per line, with row numbers; a sheet or a range of cells can be asked for |
 | `read_pptx`      | Gives a PowerPoint presentation (`.pptx`) as text: every slide's title, bullets, tables and speaker notes, with line numbers |
+| `read_pdf`       | Gives a PDF as text, page by page (`## Page 3` starts a page), with line numbers; `pages` such as `3`, `3-5` or `2,4-6` asks for some pages, and a long document comes in parts |
 | `write_xlsx`     | Makes an Excel workbook from text (rows as CSV or tab-separated, sheets under `## Name` lines), or replaces one when the model says so |
 | `write_pptx`     | Makes a PowerPoint presentation from text (`## Title` per slide, bullets, tables, notes), or replaces one when the model says so |
 | `write_docx`     | Creates a `.docx` document from text: lines become paragraphs, `#`, `##` and `###` become Heading 1–3, `- ` makes a bullet and `1. ` a numbered item (each separate numbered list starts again at its own number). A paragraph that starts in Hebrew, Arabic or a similar script is right-to-left. Characters XML cannot hold are dropped (a vertical tab or form feed starts a new line). Formatting, images and tables cannot be written; the document is read back before it is saved, and an old version is backed up when one is replaced |
@@ -412,11 +426,31 @@ Writing is careful with your files:
 - Text files only. A file with a NUL byte anywhere in it counts as binary and is refused
   whatever its name (unless it starts with a BOM, as UTF-16 files do), and so are PDFs, images
   and programs, files whose bytes do not fit their own encoding, and names Windows reserves for
-  devices (`CON`, `PRN.txt`, `COM1.log`, ...). Office files are the exception, through their own
-  tools: `read_docx` and `write_docx` for Word `.docx` files, and `read_xlsx`, `read_pptx`,
+  devices (`CON`, `PRN.txt`, `COM1.log`, ...). Office files and PDFs are the exception, through their own
+  tools: `read_docx` and `write_docx` for Word `.docx` files, `read_xlsx`, `read_pptx`,
   `write_xlsx` and `write_pptx` for Excel and PowerPoint (older formats such as `.doc`, `.xls` and
-  `.ppt` have to be saved in the newer format first). A file that is text at the start, such as a
+  `.ppt` have to be saved in the newer format first), and `read_pdf` for PDFs (read only). A file that is text at the start, such as a
   log with NUL bytes further on, can still be read, but not changed.
+
+#### PDF files
+
+`read_pdf` reads the text of a PDF with a reader written for this app (`pdf.js`, no PDF library
+and no program started). It follows the same rules as the other read tools: only the folders you
+chose, an approval card for each call (showing the pages and lines asked for), the same 200 MB
+limit. It handles the usual file layouts (also damaged ones: a wrong table at the end of the file,
+a cut-off file, junk before the header), compressed streams, the fonts that papers use (simple
+and CID fonts, with their own text maps), and PDFs that are encrypted but open without a password;
+a PDF that wants one is refused with that said.
+
+What it does not do, and says so: it reads the text in the order the file draws it, so columns,
+tables and figure captions come out as lines of text, not as a layout; it does not read pictures,
+so a scanned PDF has no text (every page says so, and so does the end of the reply); a page whose
+fonts carry no text map (some old files) says that its text cannot be decoded; a line that ends
+with a hyphen stays as the file has it. To judge it, it was compared with poppler's `pdftotext` on
+249 whole papers of a Zotero library: no file failed, the slowest took 3 s, and on the median paper
+98 % of poppler's words are found, and 97 % of this reader's words are poppler's (the difference
+is mostly hyphenation, which poppler joins). That is a check against another reader, not a
+guarantee for every file.
 
 #### Excel and PowerPoint files
 
@@ -524,10 +558,10 @@ until you tick it.
   `--jinja`. When the model or server cannot take tools, the model answers without them and
   the app says so on each such turn. After restarting the server with tools (for llama.cpp,
   with `--jinja`), press **Connect** or **Auto-detect** in Settings to try them again.
-- Only text is read: plain text, Markdown, CSV, code, logs and the like, in UTF-8, UTF-16 or
-  Windows-1252. PDF, Word and Excel files, images and other binary files are not opened. (For
-  a paper in Zotero, the text Zotero extracted is in the `.zotero-ft-cache` file next to the
-  PDF.)
+- `read_file` reads text only: plain text, Markdown, CSV, code, logs and the like, in UTF-8, UTF-16 or
+  Windows-1252. Word, Excel, PowerPoint and PDF files have tools of their own (see the table above),
+  and a PDF that cannot be read (a scan, or one with a password) can be read through the text Zotero
+  extracted, in the `.zotero-ft-cache` file next to it. Images and other binary files are not opened.
 - Some files are never opened or written, even inside a chosen folder: SSH and GPG keys,
   `.env` files, key and certificate files (`.pem`, `.key`, `.pfx`, ...), password databases
   (`.kdbx`), cloud credential folders (`.aws`, `.azure`, ...), browser login and cookie
@@ -582,10 +616,12 @@ until you tick it.
 | Ctrl + N      | New chat                                            |
 | Ctrl + K      | Search chats (titles and message text)              |
 | Ctrl + E      | Export the current chat                             |
+| Ctrl + F      | Find in the open chat (Enter next, Shift + Enter before, Esc closes) |
+| Ctrl + plus, Ctrl + minus, Ctrl + 0 | Bigger text, smaller text, normal size (50 % to 200 %) |
 | Ctrl + Enter  | Save an edited message and resend it                |
 | F5            | Reload the window                                   |
 
-New chat, export, search and reload are also in the **File** and **View** menus. Editing a
+New chat, export, search, find in chat, text size and reload are also in the **File** and **View** menus. Editing a
 message replaces everything after it in that chat.
 
 ## Updating
@@ -620,7 +656,9 @@ nothing, and an earlier copy of the file is in **Settings > Your chats > Backups
 title is shown cut at about 200 characters in the list and its tooltip; the stored title and the
 rename box keep all of it. Settings, the
 theme and projects live in the window's `localStorage`; chats from versions before 1.4.0 are moved
-to files the first time the new version starts. The window size and position are in `window-state.json`
+to files the first time the new version starts. The key combination that opens the window from anywhere
+is in `hotkey.json` (not in the chats, so an imported chat file cannot set it). The window size and position, and the
+text size when it is not 100 %, are in `window-state.json`
 next to it (the size it has when not maximized; the position is used again only while a
 connected screen still shows it, and is moved onto the screen otherwise), and the tool settings (what is on, asking, the folders and which may be written, and the most
 tool rounds in one turn) in `file-access.json`. A damaged `file-access.json` is set aside as `file-access.json.bad` before
@@ -667,7 +705,20 @@ Linux and on Windows.
 ```sh
 npm test
 npm run lint
+npm run smoke
 ```
+
+`npm run smoke` starts the real app on a throwaway profile with a small fake model server of its own
+(no model, no GPU), drives it through the DevTools protocol, and checks what the fake-DOM tests cannot
+see: that the page loads without errors, a reply is drawn, the find bar paints its matches, Undo and
+Continue work, nothing is wider than the window at 1280, 900 and 720 px (the smallest the window can be),
+a PDF can be attached, and it leaves screenshots (`-- --out DIR` picks the folder). It does not touch
+your chats or settings (its profile is its own), and it sends chat requests only to its own fake server.
+(As on any first start, the app looks for a model server on the usual ports, 11434, 1234, 8080 and 1337,
+with read-only requests for the model list; a model server that runs there sees those and nothing else.)
+A window that stops answering does not hang it: each request has a time limit and the whole run ends
+after four minutes. It is not part of `npm test`, and it does not test the text size keys (the
+protocol's key events do not pass through the main process's key hook).
 
 The tests use Node's built-in test runner and need nothing beyond `npm install`. They load
 the main-process code with a stand-in for Electron and run it against small mock servers,
@@ -698,7 +749,8 @@ of bug that syntax checks and unit tests cannot see.
 | `fileaccess-main.js` | Tools in the main process: settings, folder picker, checks and runs, worker, backups |
 | `filetools.js`, `filetools-worker.js` | The file-reading tools and their folder checks; the worker that runs a file or web tool |
 | `writetools.js` | `write_file` and `edit_file`: writable folders, backups, encodings, the stale-card check |
-| `officetools.js`, `officewrite.js` | `read_xlsx` and `read_pptx`; `write_xlsx` and `write_pptx` (they use the write checks of `writetools.js`) |
+| `officetools.js`, `officewrite.js` | `read_xlsx`, `read_pptx` and `read_pdf`; `write_xlsx` and `write_pptx` (they use the write checks of `writetools.js`) |
+| `pdf.js` | Reading a PDF as text: file structure, filters, encryption, fonts and the content stream |
 | `xlsx.js`, `pptx.js` | Reading and writing Excel and PowerPoint files as text; `zip.js` and `xml.js` are their ZIP and XML code |
 | `webtools.js` | `fetch_url`: public addresses only, redirects, HTML to text |
 | `shelltools.js` | `run_command`: the shell, time limits, stopping the process tree, output limits |
@@ -709,7 +761,8 @@ of bug that syntax checks and unit tests cannot see.
 | `contextmeter.js` | The context line under the message box, and compression of old messages into a summary |
 | `launchers.js`, `launchers-ui.js`, `launchers.css` | Loading, switching and unloading the local model from the Models button (`launchers.json`); the idle unload |
 | `indicator.js`, `indicator-ui.js`, `trayicons.js`, `gpu.js`, `gpu.ps1` | The status icon in the system tray: its states, menu and notices, the icons drawn in code, the graphics routing and memory warning, and Settings > Local models > Status icon |
-| `compare-ui.js`, `projects-ui.js`, `sampling.js`, `sampling-ui.js`, `speed.js` | Compare, projects, per-model sampling settings, and the speed figures of a reply |
+| `compare-ui.js`, `projects-ui.js`, `sampling.js`, `sampling-ui.js`, `speed.js` | Compare and Another answer, projects, per-model sampling settings, and the speed figures of a reply |
+| `findbar.js`, `htmlexport.js`, `zoom.js`, `hotkey.js`, `hotkey-ui.js` | Find in chat, the chat as a web page, text size, and the open-from-anywhere key (`hotkey.json`) with its Settings section |
 | `mathml.js`, `diagram.js` | LaTeX math to MathML, and the Mermaid flowchart drawer |
 | `docx.js`, `librarytools.js` | Reading and writing `.docx` files; the Zotero library tools |
 | `test/`       | Tests and their helpers                                       |
@@ -730,7 +783,9 @@ that it says the window keeps stopping and leaves it).
 - The done-notification is best-effort: Windows notification settings can suppress toasts.
 - The tools read and write text files only, and work only through a model that supports
   tool calling; small models may call them clumsily or not at all.
-- Attached Office files are copied into the app's attachments folder; **Clean up attachments...**
+- `read_pdf` gives text, not layout: no columns, tables or pictures, no reading of scans (there is no OCR), and a few
+  old files whose fonts have no text map cannot be decoded.
+- Attached Office files and PDFs are copied into the app's attachments folder; **Clean up attachments...**
   in Settings removes the ones no chat refers to.
 - The suggested prompts over the message box are made from the chat itself (its topics, the
   questions and lists and code of the last reply), not by the model; they are a starting point,

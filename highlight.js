@@ -216,5 +216,9 @@
   }
 
   if (typeof module === "object" && module.exports) module.exports = { highlight: highlight };
+  // This file's global is called Highlight, and so is the browser's class for painting ranges
+  // (CSS.highlights). The browser's is kept as NativeHighlight before this one takes the name, for
+  // findbar.js, which paints its matches with it.
+  if (typeof root.Highlight === "function") root.NativeHighlight = root.Highlight;
   root.Highlight = { highlight: highlight };
 })(typeof globalThis !== "undefined" ? globalThis : this);

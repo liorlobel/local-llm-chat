@@ -142,6 +142,11 @@ test("describeCall: Excel and PowerPoint files", () => {
   assert.equal(fa.describeCall("read_xlsx", { file_path: "a.xlsx", sheet_name: "Data", cell_range: "A1:C9" }), "Read a.xlsx, sheet Data, A1:C9");
   assert.equal(fa.describeCall("read_pptx", { path: "a.pptx", slide_number: 3 }), "Read a.pptx, slide 3");
   assert.equal(fa.describeCall("read_pptx", { path: "a.pptx", start_line: 20 }), "Read a.pptx, lines 20-...");
+  assert.equal(fa.describeCall("read_pdf", { path: "p.pdf" }), "Read p.pdf");
+  assert.equal(fa.describeCall("read_pdf", { path: "p.pdf", pages: "3-5" }), "Read p.pdf, pages 3-5");
+  assert.equal(fa.describeCall("read_pdf", { file_path: "p.pdf", page: 2 }), "Read p.pdf, page 2");
+  assert.equal(fa.describeCall("read_pdf", { path: "p.pdf", start_line: 20, end_line: 40 }), "Read p.pdf, lines 20-40");
+  assert.equal(fa.kindOf("read_pdf"), "read");
   assert.equal(fa.describeCall("write_xlsx", { path: "C:\\data\\t.xlsx", content: "a,b" }), "Write C:\\data\\t.xlsx");
   assert.equal(fa.describeCall("write_pptx", { filename: "d.pptx" }), "Write d.pptx");
   assert.equal(fa.kindOf("read_xlsx"), "read");

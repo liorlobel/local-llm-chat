@@ -107,7 +107,7 @@ const TOOL_DEFS = [
     ["path"]),
 ];
 
-// read_xlsx and read_pptx (officetools.js).
+// read_xlsx, read_pptx and read_pdf (officetools.js).
 const officeTools = require("./officetools");
 TOOL_DEFS.push(...officeTools.defs(fn, str));
 
@@ -731,8 +731,8 @@ function kindOf(name) {
 function kindMessage(kind, name) {
   switch (kind) {
     case "pdf":
-      return name + " is a PDF, and these tools read only text files. If it is a paper in Zotero, " +
-        "its extracted text is in the .zotero-ft-cache file in the same storage folder.";
+      return name + " is a PDF, which read_file cannot open. Use read_pdf to read its text. If it is a paper in Zotero, " +
+        "its extracted text is also in the .zotero-ft-cache file in the same storage folder.";
     case "office": {
       const tool = { xlsx: "read_xlsx", xlsm: "read_xlsx", pptx: "read_pptx", pptm: "read_pptx",
         docx: "read_docx", docm: "read_docx", dotx: "read_docx", dotm: "read_docx" }[path.extname(name).slice(1).toLowerCase()];

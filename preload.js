@@ -72,6 +72,11 @@ contextBridge.exposeInMainWorld("api", {
   },
   // The status icon in the system tray (indicator.js): its settings for Settings > Local models.
   // The page can only switch the documented options; what the icon does is the main process's.
+  // The key combination that brings the window up from anywhere (hotkey.js).
+  hotkey: {
+    get: () => ipcRenderer.invoke("hotkey:get"),
+    set: (accelerator) => ipcRenderer.invoke("hotkey:set", accelerator),
+  },
   indicator: {
     get: () => ipcRenderer.invoke("indicator:get"),
     set: (patch) => ipcRenderer.invoke("indicator:set", patch),

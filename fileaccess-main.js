@@ -912,7 +912,7 @@ ipcMain.handle("tools:cancel", (_e, runId) => {
 // The copy is made here, never in the page: the page cannot name where it goes, and the file
 // is checked as what it is (a ZIP of XML parts, not a renamed image or program).
 const IMPORT_MAX_BYTES = 200 << 20;
-const IMPORT_EXTENSIONS = new Set(["docx", "xlsx", "pptx", "docm", "xlsm", "pptm"]);
+const IMPORT_EXTENSIONS = new Set(["docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "pdf"]);
 const attachmentsDir = () => path.join(app.getPath("userData"), "attachments");
 
 // The name the copy gets: a safe version of the file's own name, with its extension.
@@ -939,15 +939,15 @@ ipcMain.handle("tools:import-file", async (_e, req) => {
   const file = r.path && typeof r.path === "string" ? r.path : "";
   if (!file) return { ok: false, text: "Error: no file was given." };
   const name = importName(r.name || file);
-  if (!name) return { ok: false, text: "Error: " + String(r.name || file).slice(0, 120) + " is not a Word, Excel or PowerPoint file (.docx, .xlsx, .pptx and their macro formats)." };
+  if (!name) return { ok: false, text: "Error: " + String(r.name || file).slice(0, 120) + " is not a Word, Excel, PowerPoint or PDF file (.docx, .xlsx, .pptx, .pdf and the macro formats)." };
   let st;
   try { st = await fs.promises.stat(file); } catch (e) { return { ok: false, text: "Error: cannot read the file (" + (e.code || e.message) + ")." }; }
   if (!st.isFile()) return { ok: false, text: "Error: that is not a file." };
   if (st.size > IMPORT_MAX_BYTES) return { ok: false, text: "Error: the file is too large (the limit is 200 MB)." };
   let buf;
   try { buf = await fs.promises.readFile(file); } catch (e) { return { ok: false, text: "Error: cannot read the file (" + (e.code || e.message) + ")." }; }
-  // An Office file is a ZIP of XML parts; the check catches a renamed image or program.
-  if (!docx.isDocx(buf)) return { ok: false, text: "Error: " + path.basename(file) + " does not look like a Word, Excel or PowerPoint file. Older formats (.doc, .xls, .ppt) have to be saved in a newer one first." };
+  // An Office file is a ZIP of XML parts and a PDF starts with %PDF; the check catches a renamed image or program.
+  if (name.endsWith(".pdf") ? !require("./pdf").isPdf(buf) : !docx.isDocx(buf)) return { ok: false, text: "Error: " + path.basename(file) + " does not look like a Word, Excel, PowerPoint or PDF file. Older formats (.doc, .xls, .ppt) have to be saved in a newer one first." };
   // A copy of the file, under a name of its own, in the app's attachments folder.
   const dir = attachmentsDir();
   await fs.promises.mkdir(dir, { recursive: true });

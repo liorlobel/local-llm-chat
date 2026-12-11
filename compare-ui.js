@@ -4,7 +4,7 @@
 // offers and, with the Models button's launchers, the ones that can be loaded first. The second
 // answer is kept next to the first (msg.alt), marked with the model that wrote it, and is never
 // sent with later requests. "Keep this one" makes it the answer; "Discard" removes it.
-/* global models, model, generating, startGeneration, saveConvs, renderConvList, renderConversation, toast, currentConv, conversations, stoppedStreamId */
+/* global server, models, model, generating, startGeneration, saveConvs, renderConvList, renderConversation, toast, currentConv, conversations, stoppedStreamId */
 (function () {
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
@@ -55,6 +55,9 @@
 
   async function run(conv, i, choice) {
     if (generating) return;
+    // The server can have gone since the button was drawn (Regenerate looks again too). A model that has
+    // to be loaded first (a launcher) brings its own server.
+    if (!choice.launcher && !server) { toast("Not connected to a server: open Settings to connect."); return; }
     const u = promptIndex(conv, i);
     if (u < 0) return;
     // The prompt is kept by reference: its index moves when a summary marker is put above it.
@@ -137,6 +140,31 @@
     bar.appendChild(btn);
   }
 
+  // Another answer from the model that gave this one: the first is kept and the new one stands
+  // beside it, with Keep this one and Discard, as for another model; only one other answer is kept,
+  // so asking again replaces it once the new one has an answer. Not for a turn that used tools: the
+  // other answer is asked without them, and the two could not be compared fairly.
+  function addAgainButton(bar, conv, i) {
+    const m = conv.messages[i];
+    if (!m || m.role !== "assistant" || m.alt) return;
+    const u = promptIndex(conv, i);
+    if (u < 0) return;
+    if (conv.messages.slice(u + 1, i + 1).some((x) => x.role === "tool" || (Array.isArray(x.toolCalls) && x.toolCalls.length))) return;
+    const written = usedBy(conv, i);
+    // The model that wrote it, if the server still offers it; else the one picked (as Regenerate does).
+    const target = (models || []).indexOf(written) !== -1 ? written : model;
+    if (!target) return;
+    const btn = el("button", "", "Another answer");
+    btn.title = "Ask " + target + " again and keep both answers, to pick the better one";
+    btn.addEventListener("click", () => {
+      // The models the server offers can have changed since the button was drawn: asked again now.
+      const now = (models || []).indexOf(usedBy(conv, i)) !== -1 ? usedBy(conv, i) : model;
+      if (!now) { toast("There is no model to ask: pick one in the top bar."); return; }
+      run(conv, i, { model: now });
+    });
+    bar.appendChild(btn);
+  }
+
   function addAltButtons(bar, conv, i) {
     // Keep this one: only for an answer. A failed request or a reply that is all reasoning has
     // none, and keeping it would delete the real answer and switch the chat to the failed model.
@@ -169,5 +197,5 @@
     bar.appendChild(drop);
   }
 
-  window.Compare = { addCompareButton, addAltButtons, candidates, run, generationEnded };
+  window.Compare = { addCompareButton, addAgainButton, addAltButtons, candidates, run, generationEnded };
 })();

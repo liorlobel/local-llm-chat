@@ -703,3 +703,39 @@ button, select, input, textarea { transition: border-color .15s, background-colo
 .btnrow button { border-radius: 9px; }
 .btnrow button:active { transform: translateY(1px); }
 .upd-section .btnrow, .fa-section .btnrow { margin-bottom: 12px; }
+
+/* ---------- Undo after deleting a chat, Continue, find in chat, the shortcut box ---------- */
+.undo-toast {
+  position: fixed; bottom: 118px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 12px;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  padding: 7px 8px 7px 16px; border-radius: 10px; font-size: 13px; box-shadow: var(--shadow);
+  z-index: 61; opacity: 0; pointer-events: none; transition: opacity 0.2s;
+}
+.undo-toast.show { opacity: 1; pointer-events: auto; }
+.undo-toast span { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.undo-toast button { background: transparent; border: 1px solid var(--accent); color: var(--accent); border-radius: 7px; padding: 3px 12px; font-size: 13px; cursor: pointer; }
+.undo-toast button:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+.cutoff-continue { margin-left: 10px; padding: 2px 12px; border-radius: 7px; border: 1px solid var(--wait); background: transparent; color: var(--wait); font-size: 12.5px; cursor: pointer; }
+.cutoff-continue:hover { background: color-mix(in srgb, var(--wait) 14%, transparent); }
+
+.findbar { display: flex; align-items: center; gap: 6px; padding: 6px 18px; border-bottom: 1px solid var(--border); background: var(--bg-elevated); }
+.findbar.hidden { display: none; }
+#findInput { flex: 1; min-width: 0; max-width: 360px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--field); color: var(--text); font-size: 13px; }
+#findInput:focus { border-color: var(--accent); outline: none; }
+#findInput.none { border-color: var(--danger); }
+.find-count { color: var(--text-muted); font-size: 12px; min-width: 70px; white-space: nowrap; }
+.find-btn { font-size: 0; width: 28px; height: 28px; padding: 0; border-radius: 7px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer; }
+.find-btn::before { font-size: 14px; line-height: 1; }
+#findPrev::before { content: "\2191"; }
+#findNext::before { content: "\2193"; }
+#findClose::before { content: "\00D7"; font-size: 17px; }
+.find-btn:disabled { opacity: 0.4; cursor: default; }
+.find-btn:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+::highlight(find-hit) { background-color: color-mix(in srgb, var(--wait) 45%, transparent); color: inherit; }
+::highlight(find-now) { background-color: var(--accent); color: #fff; }
+
+.hk-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.hk-row input { flex: 1; max-width: 260px; cursor: pointer; }
+.hk-row input:focus { border-color: var(--accent); }

@@ -77,6 +77,14 @@ function defaultCheck(req) {
       if (typeof a.range === "string" && a.range) card.range = a.range;
       return pass(card, shown);
     }
+    case "read_pdf": {
+      if (!given) return fail("A path is needed.", "A path is needed.");
+      const card = { tool: req.name, path: given, folders: null };
+      if (a.pages !== undefined) card.pages = String(a.pages);
+      card.start = Number(a.start_line) || null;
+      card.end = Number(a.end_line) || null;
+      return pass(card, shown);
+    }
     case "read_pptx": {
       if (!given) return fail("A path is needed.", "A path is needed.");
       const card = { tool: req.name, path: given, folders: null };
@@ -131,7 +139,8 @@ async function load(opts = {}) {
   const doc = new Document();
   buildPage(doc);
   const storage = new FakeStorage(opts.storage);
-  const log = { indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [] };
+  const observers = []; // the callbacks of the page's MutationObservers; h.mutate() calls them, as the browser would
+  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [] };
   const cbs = {};
   const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
   const pendingRuns = new Map();
@@ -154,7 +163,7 @@ async function load(opts = {}) {
     onError: (cb) => { cbs.error = cb; },
     onUI: (cb) => { cbs.ui = cb; },
     onNotice: (cb) => { cbs.notice = cb; },
-    exportChat: async () => ({ saved: false }),
+    exportChat: async (p) => { log.exports.push(clone(p)); return { saved: false }; },
     getFileAccess: async () => clone(tools),
     // Models button (launchers-ui.js): only when a test gives opts.launchers = { status, stopResult }.
     launchers: opts.launchers ? {
@@ -169,6 +178,16 @@ async function load(opts = {}) {
       get: async () => clone(opts.indicator),
       set: async (patch) => { log.indicatorSets.push(clone(patch)); Object.assign(opts.indicator.settings, patch); return clone(opts.indicator); },
       login: async (on) => { log.indicatorLogins.push(on); opts.indicator.loginItem = on === true; return clone(opts.indicator); },
+    } : undefined,
+    // The key combination that brings the window up (hotkey-ui.js): only when a test gives opts.hotkey = { accelerator, registered, error, answer(acc) }.
+    hotkey: opts.hotkey ? {
+      get: async () => ({ accelerator: opts.hotkey.accelerator || "", registered: !!opts.hotkey.registered, error: opts.hotkey.error || "" }),
+      set: async (acc) => {
+        log.hotkeySets.push(acc);
+        const r = opts.hotkey.answer ? opts.hotkey.answer(acc) : { ok: true };
+        if (r.ok) { opts.hotkey.accelerator = acc; opts.hotkey.registered = !!acc; opts.hotkey.error = ""; }
+        return { ok: r.ok, accelerator: opts.hotkey.accelerator || "", registered: !!opts.hotkey.registered, error: r.error || opts.hotkey.error || "" };
+      },
     } : undefined,
     setFileAccess: async (patch) => { Object.assign(tools, patch); return clone(tools); },
     addFileRoot: async () => ({ added: false, state: clone(tools) }),
@@ -255,7 +274,7 @@ async function load(opts = {}) {
     // A turn left running at the end of a test must not keep Node alive.
     setInterval: (fn, ms) => { const t = setInterval(fn, ms); if (t.unref) t.unref(); return t; },
     requestAnimationFrame: (fn) => setImmediate(fn),
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { constructor(cb) { observers.push(cb); } observe() {} disconnect() {} },
     Notification: class {
       constructor(title, o) { log.notifications.push(o && o.body); }
       static get permission() { return "granted"; }
@@ -269,14 +288,14 @@ async function load(opts = {}) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
-  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "projects-ui.js", "compare-ui.js"]) {
+  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "hotkey-ui.js", "projects-ui.js", "compare-ui.js", "findbar.js", "htmlexport.js"]) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);
   await settle();
 
   const h = {
-    doc, log, cbs, run, pendingRuns, pendingChecks, settle, sleep,
+    doc, log, cbs, run, pendingRuns, pendingChecks, settle, sleep, mutate: () => observers.forEach((cb) => cb([])),
     // STORAGE: what the files would hold now (opts.disk), and the handlers the page set on the window.
     files: () => diskFiles,
     fireWindow: (type) => (listeners[type] || []).forEach((fn) => fn({})),

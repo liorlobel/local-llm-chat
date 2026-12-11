@@ -243,6 +243,27 @@ test("a workbook or presentation read's card shows the sheet, the cells or the s
   await h2.choose("Deny");
 });
 
+test("a PDF read's card shows the PDF, the pages or the lines, and the step says what was read", T, async () => {
+  const card = { tool: "read_pdf", path: "C:\\notes\\p.pdf", pages: "3-5" };
+  const h = await load({ tools: ALL, check: () => ({ ok: true, text: "", summary: "", card }) });
+  await h.send("what is on pages 3 to 5");
+  await h.done([call("c1", "read_pdf", { path: "C:\\notes\\p.pdf", pages: "3-5" })]);
+  const text = h.cardText();
+  assert.match(text, /Allow the model to read this file\?/);
+  assert.match(text, /PDF\s*C:\\notes\\p\.pdf/);
+  assert.match(text, /Pages\s*3-5/);
+  assert.doesNotMatch(text, /Lines/);
+  await h.choose("Deny");
+
+  const card2 = { tool: "read_pdf", path: "C:\\notes\\p.pdf", start: 40, end: null };
+  const h2 = await load({ tools: ALL, check: () => ({ ok: true, text: "", summary: "", card: card2 }) });
+  await h2.send("go on");
+  await h2.done([call("c1", "read_pdf", { path: "C:\\notes\\p.pdf", start_line: 40 })]);
+  assert.match(h2.cardText(), /Lines\s*40 to the end/);
+  assert.doesNotMatch(h2.cardText(), /Pages/);
+  await h2.choose("Deny");
+});
+
 test("a write card shows the write tools' own warnings and an encoding change", T, async () => {
   const warn = "The whole file will be saved as UTF-8 (it is Windows-1252 now), because the new text needs it.";
   const card = {

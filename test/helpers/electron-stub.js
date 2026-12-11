@@ -84,6 +84,9 @@ function loadMain(opts) {
   let window = null;
   let windowOpenHandler = null; // what main.js gave setWindowOpenHandler
   const reloads = [];           // each webContents.reload() main.js asked for
+  const zoomCalls = [];         // each webContents.setZoomFactor() main.js made (the text size)
+  // Global shortcuts: the combinations main.js holds (opts.takenShortcuts: ones another program has already).
+  const shortcuts = new Map();
   const externalLinks = [];     // each URL main.js handed to shell.openExternal
   // The connected displays (what screen.getAllDisplays answers); a test can pass its own.
   const displays = (opts && opts.displays) || [{
@@ -94,6 +97,8 @@ function loadMain(opts) {
   if (opts && opts.windowState) fs.writeFileSync(path.join(paths.userData, "window-state.json"), JSON.stringify(opts.windowState));
   // opts.launchersJson: what launchers.json holds (the tray indicator shows only when it lists a model).
   if (opts && opts.launchersJson) fs.writeFileSync(path.join(paths.userData, "launchers.json"), JSON.stringify(opts.launchersJson));
+  // opts.hotkeyJson: what hotkey.json holds when main.js starts (the combination that brings the window up).
+  if (opts && opts.hotkeyJson) fs.writeFileSync(path.join(paths.userData, "hotkey.json"), JSON.stringify(opts.hotkeyJson));
   class BrowserWindow {
     constructor(options) {
       window = this;
@@ -109,6 +114,9 @@ function loadMain(opts) {
         // The handler main.js sets for window.open() and target=_blank links.
         setWindowOpenHandler(fn) { windowOpenHandler = fn; },
         reload() { reloads.push("reload"); },
+        setZoomFactor: (f) => { zoomCalls.push(f); },
+        isDestroyed: () => false,
+        isLoading: () => false,
         on: (name, fn) => listen("webContents", name, fn),
         // JSON round trip: IPC hands the renderer a copy, never a shared object.
         send: (channel, data) => sent.push({ channel, data: JSON.parse(JSON.stringify(data)) }),
@@ -203,6 +211,14 @@ function loadMain(opts) {
     // The displays: getAllDisplays and getPrimaryDisplay, each with a workArea.
     // (the tray classes are added below, only when opts.tray: most tests have no use for an icon)
     screen: { getAllDisplays: () => displays, getPrimaryDisplay: () => displays[0] },
+    globalShortcut: {
+      register: (acc, fn) => {
+        if (((opts && opts.takenShortcuts) || []).includes(acc)) return false;
+        shortcuts.set(acc, fn);
+        return true;
+      },
+      unregister: (acc) => { shortcuts.delete(acc); },
+    },
   };
 
   // The tray icon and its notices, when a test asks (opts.tray): recorded, never shown.
@@ -262,6 +278,8 @@ function loadMain(opts) {
     windowOptions: () => (window ? window.options : null),
     windowOpen: (url) => (windowOpenHandler ? windowOpenHandler({ url }) : null),
     reloads,
+    zoomCalls,
+    shortcuts,
     externalLinks,
     trays: () => trays,
     notifications: () => notifications,

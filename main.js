@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, screen, Tray, Menu, nativeImage, Notification } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, dialog, screen, Tray, Menu, nativeImage, Notification, globalShortcut } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -29,6 +29,9 @@ const { createIndicator } = require("./indicator");
 // The chats as files in the data folder, with backups (store.js).
 const { createStore } = require("./store");
 const sampling = require("./sampling");
+// Text size (Ctrl+plus, Ctrl+minus, Ctrl+0) and the key combination that brings the window up from anywhere.
+const zoom = require("./zoom");
+const { createHotkey } = require("./hotkey");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -38,6 +41,8 @@ let reallyQuitting = false;
 // A window that is meant to start maximized but has not been shown yet (a start with Windows, hidden in the tray)
 // is not maximized yet, and what is saved on quitting must still say it will be.
 let pendingMaximize = false;
+// The text size of the page (zoom.js), kept in window-state.json.
+let zoomFactor = 1;
 // The window was hidden by this app (closing to the tray). A minimized window that is hidden reports the same
 // as one that is only minimized, so this is remembered instead of worked out.
 let hiddenByApp = false;
@@ -75,6 +80,8 @@ function saveState() {
       JSON.stringify({
         x: b.x, y: b.y, width: b.width, height: b.height,
         maximized: mainWindow.isMaximized() || pendingMaximize,
+        // Only a text size that was changed is written: at 100 % the file is what it always was.
+        ...(zoomFactor !== 1 ? { zoom: zoomFactor } : {}),
       })
     );
   } catch (e) { /* ignore */ }
@@ -196,6 +203,17 @@ function createWindow() {
     recoverPage(details);
   });
 
+  // TEXT SIZE: Ctrl+plus, Ctrl+minus and Ctrl+0 (View has the same). The keys are read here, before the
+  // page sees them, because a custom menu has none of the browser's own zoom keys.
+  zoomFactor = zoom.clamp(saved.zoom === undefined ? 1 : saved.zoom);
+  wc.on("did-finish-load", () => { if (zoomFactor !== 1 && !wc.isDestroyed()) wc.setZoomFactor(zoomFactor); });
+  wc.on("before-input-event", (e, input) => {
+    const dir = zoom.direction(input);
+    if (dir === null) return;
+    e.preventDefault();
+    changeZoom(dir);
+  });
+
   firstWindow = false;
   mainWindow.loadFile("index.html");
   // With "keep running in the tray" on, closing the window hides it: what a closed window ends
@@ -220,6 +238,14 @@ function createWindow() {
     mainWindow = null;
     stopEverything();
   });
+}
+
+// dir: 1 bigger, -1 smaller, 0 back to 100 % (zoom.js).
+function changeZoom(dir) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  zoomFactor = zoom.next(zoomFactor, dir);
+  mainWindow.webContents.setZoomFactor(zoomFactor);
+  saveState();
 }
 
 // A page whose process crashed (out of memory, killed) stays blank, and the reply that was being
@@ -903,6 +929,17 @@ indicator = createIndicator({
     setLoginItem: (on) => { try { app.setLoginItemSettings({ openAtLogin: !!on, args: LOGIN_ARGS }); } catch (e) { /* the menu shows what is set */ } },
   },
 });
+// HOTKEY: a key combination that brings the window to the front from any program (hotkey.js).
+const hotkey = createHotkey({
+  globalShortcut,
+  file: path.join(app.getPath("userData"), "hotkey.json"),
+  onPress: () => {
+    showMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) mainWindow.webContents.send("ui:event", { cmd: "focusInput" });
+  },
+});
+ipcMain.handle("hotkey:get", () => hotkey.state());
+ipcMain.handle("hotkey:set", (_e, accelerator) => hotkey.set(accelerator));
 const INDICATOR_KEYS = ["tray", "keepRunning", "gpuRouting", "gpuIdle", "vramWarnMiB", "notices"];
 ipcMain.handle("indicator:get", () => indicator.snapshot());
 ipcMain.handle("indicator:set", (_e, patch) => {
@@ -980,6 +1017,7 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
   setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
+  hotkey.start();
   // The icon in the tray. A copy started hidden (with Windows) has no window until it is clicked;
   // when the icon cannot be there (switched off, the separate LLM Tray program runs, no model in
   // launchers.json) the window is shown after all, so that the app is never invisible.
@@ -1010,6 +1048,7 @@ app.on("before-quit", (e) => {
     reallyQuitting = true;             // the window's close is now a close, not a hide
     sweepLibraryCopies({ all: true }); // the quit goes ahead: no library call is left to need its copy
     try { indicator.dispose(); } catch (err) { /* the icon goes with the process */ }
+    try { hotkey.dispose(); } catch (err) { /* so does the shortcut */ }
     return;
   }
   e.preventDefault();
@@ -1049,13 +1088,16 @@ app.on("before-quit", (e) => {
       const base = path.basename(String((payload && payload.defaultName) || ""));
       const name = !base || base === "." || base === ".." ? "chat.md" : base;
       const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+      const html = payload && typeof payload.html === "string" ? payload.html : "";
       const res = await dialog.showSaveDialog(win, {
         title: "Export chat",
         defaultPath: path.join(exportStartDir(), name),
-        filters: [{ name: "Markdown", extensions: ["md"] }],
+        filters: html ? [{ name: "Markdown", extensions: ["md"] }, { name: "Web page", extensions: ["html"] }] : [{ name: "Markdown", extensions: ["md"] }],
       });
       if (res.canceled || !res.filePath) return { saved: false };
-      fs.writeFileSync(res.filePath, String((payload && payload.content) || ""), "utf8");
+      // The kind of file is what the name ends in, whichever type the dialog shows.
+      const asPage = !!html && /\.html?$/i.test(res.filePath);
+      fs.writeFileSync(res.filePath, asPage ? html : String((payload && payload.content) || ""), "utf8");
       lastExportDir = path.dirname(res.filePath);
       return { saved: true, path: res.filePath };
     } catch (err) {
@@ -1089,10 +1131,16 @@ app.on("before-quit", (e) => {
       label: "&View",
       submenu: [
         { label: "Search Chats", accelerator: "CmdOrCtrl+K", click: () => sendUI("search") },
+        { label: "Find in Chat", accelerator: "CmdOrCtrl+F", click: () => sendUI("find") },
         { type: "separator" },
         { role: "reload", accelerator: "F5" },
         { role: "toggleDevTools" },
         { role: "togglefullscreen" },
+        { type: "separator" },
+        // The keys are read in createWindow (zoom.js), so that they work as the page's own too.
+        { label: "Bigger Text", accelerator: "CmdOrCtrl+Plus", registerAccelerator: false, click: () => changeZoom(1) },
+        { label: "Smaller Text", accelerator: "CmdOrCtrl+-", registerAccelerator: false, click: () => changeZoom(-1) },
+        { label: "Normal Text Size", accelerator: "CmdOrCtrl+0", registerAccelerator: false, click: () => changeZoom(0) },
       ],
     },
   ];
