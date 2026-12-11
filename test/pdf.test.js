@@ -578,10 +578,12 @@ test("fonts that share one character map read it once, and a page of different o
     objs[2] = "<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /Font << " + res + ">> >> >>";
     return H.build(objs);
   };
-  const a = timed(() => text(make(300, 40, true)));
+  const shared = make(300, 40, true); // (built before the clock starts: compressing the files is not what is timed)
+  const a = timed(() => text(shared));
   assert.match(a.v, /^## Page 1\n/);
   assert.ok(a.ms < 8000, "300 fonts, one 40 MB map: " + a.ms + " ms (it is read again for each font when it is not kept)");
-  const b = timed(() => text(make(80, 30, false), { runMs: 400 }));
+  const apart = make(80, 30, false);
+  const b = timed(() => text(apart, { runMs: 400 }));
   assert.match(b.v, /reading took too long/);
   assert.ok(b.ms < 6000, "80 different maps, 400 ms allowed: " + b.ms + " ms");
 });
