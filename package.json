@@ -1,6 +1,6 @@
 {
     "name": "local-llm-chat",
-    "version": "1.5.3",
+    "version": "1.5.4",
     "main": "main.js",
     "scripts": {
         "start": "electron .",
@@ -50,6 +50,7 @@
             "librarytools.js",
             "projects-ui.js",
             "compare-ui.js",
+            "settings-nav.js",
             "sampling.js",
             "sampling-ui.js",
             "speed.js",

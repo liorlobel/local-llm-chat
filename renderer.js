@@ -307,6 +307,7 @@ function applyTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
   try { localStorage.setItem(LS.theme, theme); } catch (e) { /* the theme is still applied, only not remembered */ }
   $("themeBtn").textContent = theme === "dark" ? "Dark" : "Light";
+  $("themeBtn").title = theme === "dark" ? "Dark theme. Click for the light theme." : "Light theme. Click for the dark theme.";
 }
 (function initTheme() {
   const saved = localStorage.getItem(LS.theme);
@@ -517,6 +518,8 @@ function updateEmptyHint() {
   if (!server) hint.textContent = "No local LLM server found. Start Ollama or LM Studio, or open Settings to set the server URL.";
   else if (!models.length) hint.textContent = "Connected to " + server.baseUrl + ", but no models were found. Check that a model is loaded.";
   else hint.textContent = "Connected to " + server.baseUrl + ". Type a message below to start.";
+  const open = $("emptySettingsBtn");
+  if (open) open.classList.toggle("hidden", !!(server && models.length));
 }
 
 // REASONING: the "Thinking" block of a reply. open: shown unfolded (while the model is still
@@ -642,8 +645,8 @@ function drawConvRow(list, conv, q) {
   if (tm) { const s = document.createElement("span"); s.className = "conv-time"; s.textContent = tm; tw.appendChild(s); }
   const del = document.createElement("button");
   del.className = "conv-del";
-  del.textContent = "x";
-  del.style.cssText = "border:none;background:none;color:inherit;opacity:.5;cursor:pointer;font-size:14px;padding:0 2px;";
+  del.textContent = "x"; // drawn as a cross by styles.css
+  del.title = "Delete this chat";
   del.addEventListener("click", (e) => {
     e.stopPropagation();
     if (generating) return;
@@ -677,8 +680,8 @@ function drawBrokenRow(list, conv) {
   tw.appendChild(tt);
   const del = document.createElement("button");
   del.className = "conv-del";
-  del.textContent = "x";
-  del.style.cssText = "border:none;background:none;color:inherit;opacity:.5;cursor:pointer;font-size:14px;padding:0 2px;";
+  del.textContent = "x"; // drawn as a cross by styles.css
+  del.title = "Delete this chat";
   del.addEventListener("click", (e) => {
     e.stopPropagation();
     if (generating) return;
@@ -1302,7 +1305,13 @@ document.addEventListener("keydown", (e) => {
 });
 function autoGrow() {
   inputEl.style.height = "auto";
-  inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + "px";
+  // scrollHeight leaves out the border that a border-box box has to add, and rounds a line of
+  // 21.75 px up: the box was a pixel or two short and showed a scroll bar beside its one line. It
+  // scrolls only once it is as tall as it gets.
+  const border = (inputEl.offsetHeight - inputEl.clientHeight) || 0;
+  const want = inputEl.scrollHeight + border;
+  inputEl.style.height = Math.min(want, 200) + "px";
+  inputEl.style.overflowY = want > 200 ? "auto" : "hidden";
 }
 inputEl.addEventListener("input", autoGrow);
 
@@ -1325,15 +1334,26 @@ function setStatus(kind, text) {
   $("statusText").textContent = text;
 }
 function shortHost(url) { try { return new URL(url).host; } catch (e) { return url; } }
+// llama-server names its model after the file it loaded (a whole path, ending in .gguf, often
+// -00001-of-00002). The list shows the name without the folder and those endings; the tooltip
+// and the value keep the whole thing.
+function modelLabel(id) {
+  const s = String(id);
+  if (!/[\\/]/.test(s)) return s;
+  const base = s.split(/[\\/]/).pop().replace(/\.gguf$/i, "").replace(/-\d{5}-of-\d{5}$/, "");
+  return base || s;
+}
 function fillModelSelect() {
   const sel = $("modelSelect");
   sel.innerHTML = "";
   for (const m of models) {
     const o = document.createElement("option");
     o.value = m;
-    o.textContent = m;
+    o.textContent = modelLabel(m);
+    o.title = m;
     sel.appendChild(o);
   }
+  sel.title = model && models.indexOf(model) !== -1 ? "Model: " + model : "Model";
   const conv = currentConv();
   if (conv && conv.model && models.indexOf(conv.model) !== -1) model = conv.model;
   if (model) sel.value = model;
