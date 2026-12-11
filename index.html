@@ -38,7 +38,7 @@
       <div id="emptyState">
         <div class="empty-card">
           <div class="empty-glyph"></div>
-          <h2>No chat yet</h2>
+          <h2>Start a conversation</h2>
           <p id="emptyHint">Start Ollama or LM Studio, then type a message below.</p>
           <button id="emptySettingsBtn">Open settings</button>
         </div>
@@ -47,7 +47,7 @@
       <div id="composerWrap">
         <div id="composer">
           <textarea id="input" rows="1" dir="auto"
-            placeholder="Send a message... (Enter to send, Shift+Enter for a new line)"></textarea>
+            placeholder="Ask anything... (Shift+Enter for a new line)"></textarea>
           <button id="sendBtn" title="Send">Send</button>
           <button id="stopBtn" title="Stop generating" class="hidden">Stop</button>
         </div>
@@ -57,7 +57,14 @@
 
   <div id="settingsOverlay" class="hidden">
     <div id="settingsCard">
-      <h2>Settings</h2>
+      <div class="set-head">
+        <div class="set-title-row">
+          <h2>Settings</h2>
+          <button id="settingsClose" type="button" class="x-btn" title="Close (Esc)" aria-label="Close settings">&times;</button>
+        </div>
+      </div>
+      <div class="upd-section" id="setGeneral">
+      <div class="upd-title">General</div>
       <label>Server URL
         <input id="setServerUrl" type="text" placeholder="http://127.0.0.1:11434" />
       </label>
@@ -78,6 +85,7 @@
         <input id="setCompress" type="checkbox" checked />
         Summarize older messages by itself when the context window is 80% full (the chat keeps them)
       </label>
+      </div>
       <div class="btnrow end">
         <button id="settingsDone">Done</button>
       </div>
@@ -100,5 +108,6 @@
   <script src="sampling-ui.js"></script>
   <script src="projects-ui.js"></script>
   <script src="compare-ui.js"></script>
+  <script src="settings-nav.js"></script>
 </body>
 </html>
