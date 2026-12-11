@@ -41,7 +41,7 @@
   // Which setting each tool belongs to (kindOf in fileaccess-main.js says the same).
   const KIND = {
     list_directory: "read", find_files: "read", search_text: "read", read_file: "read", read_docx: "read",
-    read_xlsx: "read", read_pptx: "read",
+    read_xlsx: "read", read_pptx: "read", read_pdf: "read",
     write_file: "write", edit_file: "write", write_docx: "write", write_xlsx: "write", write_pptx: "write",
     fetch_url: "web",
     run_command: "shell",
@@ -67,6 +67,7 @@
     sheet: ["sheet", "sheet_name", "sheetname", "worksheet", "tab", "sheet_number", "sheet_index"],
     range: ["range", "cell_range", "cells", "area", "cell"],
     slide: ["slide", "slide_number", "slide_no", "page"],
+    pages: ["pages", "page", "page_range", "page_numbers", "page_number", "page_no"],
     url: ["url", "link", "href", "address", "uri", "website", "page"],
     start: ["start", "offset", "start_char"],
     command: ["command", "cmd", "script", "code", "powershell"],
@@ -231,6 +232,13 @@
         const s = pick(a, KEYS.startLine);
         const e = pick(a, KEYS.endLine);
         d = "Read " + (p || "?") + (sl ? ", slide " + sl : s || e ? ", lines " + (s || "1") + "-" + (e || "...") : "");
+        break;
+      }
+      case "read_pdf": {
+        const pg = pick(a, KEYS.pages);
+        const s = pick(a, KEYS.startLine);
+        const e = pick(a, KEYS.endLine);
+        d = "Read " + (p || "?") + (pg ? ", page" + (/^\s*\d+\s*$/.test(pg) ? " " : "s ") + pg : s || e ? ", lines " + (s || "1") + "-" + (e || "...") : "");
         break;
       }
       case "read_docx": {
@@ -591,7 +599,7 @@
     if (kindOn("read")) {
       lines.push("Files: list_directory, find_files, search_text and read_file read files (they never change them), only inside these folders:");
       for (const r of cfg.roots) lines.push("- " + r.path);
-      lines.push("read_xlsx and read_pptx read Excel workbooks and PowerPoint presentations.");
+      lines.push("read_xlsx, read_pptx and read_pdf read Excel workbooks, PowerPoint presentations and PDFs (read_pdf takes pages=\"3-5\" for a part).");
       lines.push("read_docx reads the text of a .docx (Word) document the same way.");
     }
     if (kindOn("write")) {
@@ -873,7 +881,8 @@
       case "search_text": return "Allow the model to search your files?";
       case "read_file":
       case "read_xlsx":
-      case "read_pptx": return "Allow the model to read this file?";
+      case "read_pptx":
+      case "read_pdf": return "Allow the model to read this file?";
       case "read_docx": return "Allow the model to read this Word document?";
       case "write_file":
       case "write_xlsx":
@@ -909,6 +918,11 @@
         rows.push(["Workbook", c.path || ""]);
         if (c.sheet) rows.push(["Sheet", c.sheet]);
         if (c.range) rows.push(["Cells", c.range]);
+        break;
+      case "read_pdf":
+        rows.push(["PDF", c.path || ""]);
+        if (c.pages) rows.push(["Pages", c.pages]);
+        else if (c.start || c.end) rows.push(["Lines", (c.start || 1) + " to " + (c.end || "the end")]);
         break;
       case "read_pptx":
         rows.push(["Presentation", c.path || ""]);

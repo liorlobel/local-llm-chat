@@ -429,6 +429,18 @@ function messageEl(msg, isStreaming) {
         : msg.incomplete === "length"
           ? "The reply was cut off: the model reached its length limit, or the context window was full. Regenerate it, or ask it to continue."
           : "The reply may be incomplete: the connection to the server ended before the reply was finished.";
+      // CONTINUE: one click asks the model to go on. Not for a tool call that was cut off in the middle
+      // (it is not run; what is asked then is a shorter call), nor for an answer kept beside another.
+      const here = currentConv();
+      if (!isStreaming && !generating && !msg.alt && !msg.cutCalls && here && here.messages[here.messages.length - 1] === msg) {
+        const go = document.createElement("button");
+        go.type = "button";
+        go.className = "cutoff-continue";
+        go.textContent = "Continue";
+        go.title = "Ask the model to go on from where it stopped";
+        go.addEventListener("click", () => send("Please continue from where you stopped."));
+        cut.appendChild(go);
+      }
       wrap.appendChild(cut);
     }
     // TOKENS: what the server said about this reply (prefill and decoded tokens).
@@ -647,13 +659,7 @@ function drawConvRow(list, conv, q) {
   del.className = "conv-del";
   del.textContent = "x"; // drawn as a cross by styles.css
   del.title = "Delete this chat";
-  del.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (generating) return;
-    conversations = conversations.filter((c) => c.id !== conv.id);
-    if (currentId === conv.id) currentId = null;
-    saveConvs(); renderConvList(); renderConversation();
-  });
+  del.addEventListener("click", (e) => { e.stopPropagation(); deleteConv(conv); });
   // The tooltip shows the title up to the same cap as the row (the whole title is in the rename box).
   item.title = (shownTitle(title) || "New chat") + "\nDouble-click to rename";
   item.addEventListener("dblclick", () => { if (!generating) { renamingId = conv.id; renderConvList(); } });
@@ -682,15 +688,59 @@ function drawBrokenRow(list, conv) {
   del.className = "conv-del";
   del.textContent = "x"; // drawn as a cross by styles.css
   del.title = "Delete this chat";
-  del.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (generating) return;
-    conversations = conversations.filter((c) => c !== conv);
-    if (currentConv() === conv) currentId = null;
-    saveConvs(); renderConvList(); renderConversation();
-  });
+  del.addEventListener("click", (e) => { e.stopPropagation(); deleteConv(conv); });
   item.append(tw, del);
   list.appendChild(item);
+}
+
+// UNDO-DELETE: a deleted chat comes back with Undo while the notice shows (the daily backups hold it
+// after that). Only the last one deleted is offered. The notice is its own element, so that the
+// ordinary toast() never writes over its button.
+let undoTimer = null;
+function undoToast(msg, label, onUndo, ms) {
+  let t = document.querySelector(".undo-toast");
+  if (!t) { t = document.createElement("div"); t.className = "undo-toast"; document.body.appendChild(t); }
+  const close = () => { t.classList.remove("show"); if (undoTimer) clearTimeout(undoTimer); undoTimer = null; };
+  const text = document.createElement("span");
+  text.textContent = msg;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = label;
+  btn.addEventListener("click", () => {
+    // false: it could not be done now (a reply is being written). The notice stays, for another try.
+    if (onUndo() === false) { if (undoTimer) clearTimeout(undoTimer); undoTimer = setTimeout(close, 30000); return; }
+    close();
+  });
+  t.textContent = "";
+  t.append(text, btn);
+  t.classList.add("show");
+  if (undoTimer) clearTimeout(undoTimer);
+  undoTimer = setTimeout(close, typeof ms === "number" && ms > 0 ? ms : 8000);
+}
+
+function deleteConv(conv) {
+  if (generating) return;
+  const at = conversations.indexOf(conv);
+  if (at < 0) return;
+  const wasCurrent = currentConv() === conv;
+  const after = conversations[at + 1] || null; // the chat that was just below it in the list
+  conversations = conversations.filter((c) => c !== conv);
+  if (wasCurrent) currentId = null;
+  saveConvs(); renderConvList(); renderConversation();
+  // A chat that cannot be read has no name to show (that is why its row is the broken one).
+  let name = "chat";
+  try { name = shownTitle(asText(isObj(conv) ? conv.title : "")) || "chat"; } catch (e) { /* as it was */ }
+  undoToast("Deleted " + name, "Undo", () => {
+    // Not while a reply is being written (the list is not changed under it), nor twice.
+    if (conversations.indexOf(conv) >= 0) return;
+    if (generating) { toast("A reply is being written: press Undo when it is finished."); return false; }
+    // Back above the chat that was below it; a chat made since is above both. With that one gone too: where it was.
+    let to = after ? conversations.indexOf(after) : conversations.length;
+    if (to < 0) to = Math.min(at, conversations.length);
+    conversations.splice(to, 0, conv);
+    if (wasCurrent && currentId === null && isObj(conv)) currentId = conv.id;
+    saveConvs(); renderConvList(); renderConversation();
+  });
 }
 
 function renderConvList() {
@@ -813,6 +863,7 @@ function attachActions(el, conv, i, m) {
     rb.textContent = "Regenerate";
     rb.addEventListener("click", regenerate);
     bar.appendChild(rb);
+    if (window.Compare && window.Compare.addAgainButton) window.Compare.addAgainButton(bar, conv, i);
     if (window.Compare) window.Compare.addCompareButton(bar, conv, i);
   }
   el.appendChild(bar);
@@ -923,7 +974,7 @@ function buildApiMessages(conv, upTo, withTools, opts) {
     // that offers no tools (withTools is false: they are off, or not for this request) does not
     // send the model to tools it has not got: it is told the file cannot be read.
     const readIt = withTools
-      ? " - read it with the file tools (read_docx, read_xlsx or read_pptx)."
+      ? " - read it with the file tools (read_docx, read_xlsx, read_pptx or read_pdf)."
       : " - it cannot be read: the file tools are not available.";
     const fileNote = (Array.isArray(m.files) ? m.files : []).filter((f) => !!filePathOf(f))
       .map((f) => "Attached file: " + filePathOf(f) + " (" + fileNameOf(f) + ")" + readIt).join("\n");
@@ -1517,7 +1568,10 @@ async function exportCurrentChat() {
     // A file name cannot hold line breaks or tabs (the Save dialog refuses it) nor \ / : * ? " < > |.
     const base = asText(conv.title).replace(/[\x00-\x1f]+/g, " ").replace(/[\\/:*?"<>|]/g, "").replace(/ {2,}/g, " ").trim().slice(0, 60).trim();
     const name = (base || "chat") + ".md";
-    const res = await window.api.exportChat({ defaultName: name, content: convToMarkdown(conv) });
+    // The dialog offers a web page too (htmlexport.js); if drawing one fails, Markdown is still there.
+    let html;
+    try { html = window.HtmlExport ? window.HtmlExport.build(conv) : undefined; } catch (e) { html = undefined; }
+    const res = await window.api.exportChat({ defaultName: name, content: convToMarkdown(conv), html });
     if (res && res.saved) toast("Exported to " + res.path);
     else if (res && res.error) toast("Export failed: " + res.error);
   } catch (e) {
@@ -1683,6 +1737,8 @@ window.api.onUI((d) => {
   if (d.cmd === "newChat") newChat();
   else if (d.cmd === "export") exportCurrentChat();
   else if (d.cmd === "search") focusSearch();
+  else if (d.cmd === "find") { if (window.FindBar) window.FindBar.open(); }
+  else if (d.cmd === "focusInput") inputEl.focus(); // the global shortcut (hotkey.js) brought the window up
 });
 document.addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey)) return;
@@ -2023,9 +2079,10 @@ function downscale(file) {
 // Office files (Word, Excel, PowerPoint) join the attachments as file chips: the main process
 // copies each into the app's attachments folder and answers with its path, which goes to the
 // model as text (see buildApiMessages) so the read tools can open it.
-const OFFICE_RE = /\.(docx|xlsx|pptx|docm|xlsm|pptm)$/i;
+const OFFICE_RE = /\.(docx|xlsx|pptx|docm|xlsm|pptm|pdf)$/i;
 const isOfficeFile = (name) => OFFICE_RE.test(String(name || ""));
-const isOfficeType = (type) => type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+const isOfficeType = (type) => type === "application/pdf"
+  || type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   || type === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   || type === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
   || type === "application/vnd.ms-word.document.macroEnabled.12"
@@ -2068,7 +2125,7 @@ async function addFiles(fileList) {
       continue;
     }
     if (!f.type || f.type.indexOf("image/") !== 0 || f.type === "image/svg+xml") {
-      say("Only image and Office files can be attached");
+      say("Only image, Office and PDF files can be attached");
       continue;
     }
     if (f.size > 20 * 1024 * 1024) { say((f.name || "image") + " is over 20 MB"); continue; }
@@ -2165,11 +2222,11 @@ function injectAttachUI() {
   // A paperclip, drawn as an inline SVG so it follows the text colour (currentColor)
   // and needs no image file.
   btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
-  btn.title = "Attach images or Office files - or press Ctrl+V, or drop files here";
-  btn.setAttribute("aria-label", "Attach images or Office files");
+  btn.title = "Attach images, Office files or PDFs - or press Ctrl+V, or drop files here";
+  btn.setAttribute("aria-label", "Attach images, Office files or PDFs");
   const picker = document.createElement("input");
   picker.type = "file";
-  picker.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp,.docx,.xlsx,.pptx,.docm,.xlsm,.pptm";
+  picker.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp,.docx,.xlsx,.pptx,.docm,.xlsm,.pptm,.pdf";
   picker.multiple = true;
   picker.style.display = "none";
   picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; });

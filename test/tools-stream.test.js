@@ -1960,7 +1960,7 @@ test("tools:import-file refuses what is not an Office file, and says why", async
   fs.writeFileSync(txt, "hello");
   let res = await main.invoke("tools:import-file", { path: txt, name: "notes.txt" });
   assert.equal(res.ok, false);
-  assert.match(res.text, /not a Word, Excel or PowerPoint file/);
+  assert.match(res.text, /not a Word, Excel, PowerPoint or PDF file/);
 
   // A .docx that is not one: the ZIP check catches a renamed file.
   const fake = path.join(dir, "fake.docx");
@@ -2522,3 +2522,26 @@ test("closing the window stops the runs (main.js forgets its window: only the qu
   assert.deepEqual([run.result.summary, run.result.interrupted], ["Interrupted", true]);
 });
 
+test("tools:import-file copies a PDF too, and a renamed program is not one", async (t) => {
+  const dir = tempFolder(t, "llmchat-imp-");
+  const pdf = path.join(dir, "paper.pdf");
+  fs.writeFileSync(pdf, "%PDF-1.7\n1 0 obj\n<< >>\nendobj\n");
+  let res = await main.invoke("tools:import-file", { path: pdf, name: "Some Paper.pdf" });
+  assert.equal(res.ok, true, res.text);
+  assert.match(res.name, /^Some Paper\.pdf$/);
+  assert.ok(fs.existsSync(res.path) && res.path.endsWith("Some Paper.pdf"));
+  assert.equal(fs.readFileSync(res.path, "latin1").startsWith("%PDF-"), true);
+
+  const fake = path.join(dir, "fake.pdf");
+  fs.writeFileSync(fake, "MZ this is a program, not a PDF");
+  res = await main.invoke("tools:import-file", { path: fake, name: "fake.pdf" });
+  assert.equal(res.ok, false);
+  assert.match(res.text, /does not look like a Word, Excel, PowerPoint or PDF file/);
+  // a ZIP renamed to .pdf is not one either, and a PDF renamed to .docx is not a Word file
+  const zipAsPdf = path.join(dir, "z.pdf");
+  fs.writeFileSync(zipAsPdf, Buffer.from("PK\x03\x04 not a pdf"));
+  assert.equal((await main.invoke("tools:import-file", { path: zipAsPdf, name: "z.pdf" })).ok, false);
+  const pdfAsDocx = path.join(dir, "p.docx");
+  fs.writeFileSync(pdfAsDocx, "%PDF-1.7\n");
+  assert.equal((await main.invoke("tools:import-file", { path: pdfAsDocx, name: "p.docx" })).ok, false);
+});

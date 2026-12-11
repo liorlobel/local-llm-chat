@@ -80,7 +80,7 @@
   // `file` where the importer stored it so; the name is `name`, or the end of the path. The
   // words buildApiMessages puts after each line are not here (the summary transcript does not
   // carry them): partTokens adds them where the size of a request is counted.
-  const FILE_READ_NOTE = " - read it with the file tools (read_docx, read_xlsx or read_pptx).";
+  const FILE_READ_NOTE = " - read it with the file tools (read_docx, read_xlsx, read_pptx or read_pdf).";
   const fileLines = (m) => (Array.isArray(m.files) ? m.files : []).map((f) => {
     if (!f || typeof f !== "object" || Array.isArray(f)) return "";
     const path = typeof f.path === "string" && f.path ? f.path : typeof f.file === "string" ? f.file : "";
