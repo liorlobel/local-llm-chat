@@ -1175,12 +1175,26 @@ test("links stay fast under a huge <base> or a long page address, and resolve as
     ["same-document links, 12,000-character query in the page address", fill("<a href=https:>x</a>"), longQuery],
     ["text links under a 1 MB <base>", "<base href=\"https://example.com/" + "x".repeat(1 << 20) + "/\">" + fill("<a href=b>x</a>"), "https://example.com/"],
   ];
+  // The limit is relative to the same input under a short page address, timed here and now:
+  // a fixed cutoff failed on a loaded CI runner (1.8-2.2 s for work that takes 0.3-0.5 s on
+  // a free machine) yet would not catch a slowdown of 4x on a fast one. Resolving every link
+  // with new URL() costs 15-20x the baseline for the long addresses and minutes for the
+  // huge <base>, so 8x still fails them, while ordinary machine speed and noise cancel out.
+  // The first run only warms the code up, so the baseline is the faster of the next two.
+  const baseHtml = fill("<a href=b>x</a>");
+  const run = (html, pageUrl) => {
+    const t0 = performance.now();
+    const r = w.htmlToText(html, pageUrl);
+    return [r, performance.now() - t0];
+  };
+  run(baseHtml, "https://example.com/");
+  const baseline = Math.min(run(baseHtml, "https://example.com/")[1], run(baseHtml, "https://example.com/")[1]);
+  const limit = Math.max(1500, 8 * baseline);
   const results = {};
   for (const [name, html, pageUrl] of cases) {
-    const t0 = performance.now();
-    const r = results[name] = w.htmlToText(html, pageUrl);
-    const ms = performance.now() - t0;
-    assert.ok(ms < 1500, name + " took " + Math.round(ms) + " ms");
+    const [r, ms] = run(html, pageUrl);
+    results[name] = r;
+    assert.ok(ms < limit, name + " took " + Math.round(ms) + " ms; the limit is " + Math.round(limit) + " ms (8x the " + Math.round(baseline) + " ms of the same links under a short address)");
     assert.ok(r.text.length <= w.WEB_LIMITS.textChars && r.text.isWellFormed(), name);
   }
   // A long query (a search results page) costs nothing per link, so every link up to the
