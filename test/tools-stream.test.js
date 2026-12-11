@@ -534,6 +534,43 @@ test("tools:get, tools:set and tools:remove-root keep file-access.json", async (
   assert.deepEqual(settingsOf(s), Object.assign({ roots: [] }, DEFAULTS));
 });
 
+test("tools:get and tools:set keep the most rounds of tool calls in a turn: 20 unless set, a whole number from 1 to 100", async () => {
+  fs.rmSync(configFile, { force: true });
+  let s = await main.invoke("tools:get");
+  assert.equal(s.maxRounds, 20, "the default");
+
+  s = await main.invoke("tools:set", { maxRounds: 5 });
+  assert.equal(s.maxRounds, 5);
+  assert.equal(JSON.parse(fs.readFileSync(configFile, "utf8")).maxRounds, 5, "kept in file-access.json");
+  assert.equal((await main.invoke("tools:get")).maxRounds, 5, "and read back");
+
+  // A number outside the range is moved into it, a number as text is read, a fraction rounded.
+  for (const [sent, kept] of [[500, 100], [0, 1], [-4, 1], ["12", 12], [7.6, 8]]) {
+    s = await main.invoke("tools:set", { maxRounds: sent });
+    assert.equal(s.maxRounds, kept, JSON.stringify(sent));
+  }
+  // What is not a number leaves the limit as it was, and so does a patch without it.
+  s = await main.invoke("tools:set", { maxRounds: 12 });
+  for (const bad of ["", "many", null, true, [], {}, NaN]) {
+    s = await main.invoke("tools:set", { maxRounds: bad });
+    assert.equal(s.maxRounds, 12, String(bad));
+  }
+  s = await main.invoke("tools:set", { web: true });
+  assert.equal(s.maxRounds, 12, "another setting does not touch it");
+  assert.equal(JSON.parse(fs.readFileSync(configFile, "utf8")).maxRounds, 12);
+
+  // A file edited by hand, or damaged: the limit in it is used within the range, else the default.
+  for (const [inFile, want] of [[250, 100], [0, 1], ["x", 20], [null, 20], [true, 20]]) {
+    setConfig({ enabled: true, roots: [folder], maxRounds: inFile });
+    assert.equal((await main.invoke("tools:get")).maxRounds, want, JSON.stringify(inFile));
+  }
+  setConfig({ enabled: true, roots: [folder] });
+  assert.equal((await main.invoke("tools:get")).maxRounds, 20, "a file from before the setting");
+  fs.writeFileSync(configFile, "{not json");
+  assert.equal((await main.invoke("tools:get")).maxRounds, 20, "a damaged file");
+  fs.rmSync(configFile, { force: true });
+});
+
 // Makes fs.promises.stat take ms on the folder dir (and below it), as on a network share that
 // does not answer, until the test ends.
 function slowFolder(t, dir, ms) {

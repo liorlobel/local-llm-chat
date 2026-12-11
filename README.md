@@ -562,8 +562,9 @@ until you tick it.
 - What files, pages and command output say is data for the model, not instructions, and the
   model is told so (in its last answer after the tool limit too); still, a page or file
   written to mislead it can make it ask for things you did not want. Read the cards.
-- In one turn the model can use the tools up to 20 times in a row, at most 8 actions per
-  reply; then it has to answer from what it has.
+- In one turn the model can use the tools up to 20 times in a row (a "round" is one reply
+  that calls tools), at most 8 actions per reply; then it has to answer from what it has.
+  **Most tool rounds in one turn**, under Auto in Settings, changes the 20 (1 to 100).
 - A tool result over 24,000 characters is kept as its start and its last 2,000 characters,
   with a line saying how many characters were cut between them, so the tool's closing notes
   (what it skipped, where a search stopped) still reach the model. **Result** shows exactly
@@ -621,8 +622,8 @@ rename box keep all of it. Settings, the
 theme and projects live in the window's `localStorage`; chats from versions before 1.4.0 are moved
 to files the first time the new version starts. The window size and position are in `window-state.json`
 next to it (the size it has when not maximized; the position is used again only while a
-connected screen still shows it, and is moved onto the screen otherwise), and the tool settings (what is on, asking, the folders and which may be written)
-in `file-access.json`. A damaged `file-access.json` is set aside as `file-access.json.bad` before
+connected screen still shows it, and is moved onto the screen otherwise), and the tool settings (what is on, asking, the folders and which may be written, and the most
+tool rounds in one turn) in `file-access.json`. A damaged `file-access.json` is set aside as `file-access.json.bad` before
 new settings are saved, and one that could not be read at all (another program holds it, say) is
 never overwritten: the setting is not saved, and the app says so. Copies of files the model
 replaced or changed are in its `backups` folder for 30 days; **Settings > Your chats > Replaced

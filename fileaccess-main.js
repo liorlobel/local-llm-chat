@@ -3,8 +3,8 @@
 // files), writetools.js (write files), webtools.js (fetch web pages) and shelltools.js (run
 // commands).
 //  - Settings, kept in file-access.json in the app's userData folder: file access on or off,
-//    the folders (each read-only or writable), fetching on or off, commands on or off, and for
-//    each kind whether to ask before each use. A folder can be added only through the native
+//    the folders (each read-only or writable), fetching on or off, commands on or off, for
+//    each kind whether to ask before each use, and the most rounds of tool calls in one turn. A folder can be added only through the native
 //    folder picker opened here, so the page cannot add one by itself, and the tools always get
 //    the folders from this file, never from the page.
 //  - A call is first checked (tools:check): what the approval card shows, or the error the
@@ -29,6 +29,9 @@ const { Worker } = require("worker_threads");
 const ft = require("./filetools");
 const docx = require("./docx");
 const { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES } = require("./writetools");
+// The page script's pure helpers (it loads under Node and in this process without a window):
+// the limit on tool rounds in a turn is one rule for both ends.
+const { roundsOf, cleanRounds } = require("./fileaccess");
 
 // Loaded when first needed: most sessions never fetch or run a command.
 const web = () => require("./webtools");
@@ -74,7 +77,7 @@ const backupDir = () => path.join(app.getPath("userData"), "backups");
 // fine a moment later), "damaged" when what was read is not settings. save() never writes over
 // such a file as if it were nothing: the folder list and the "Can write" marks are in it.
 function load() {
-  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true, library: false };
+  const c = { enabled: false, auto: false, ask: true, roots: [], writable: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true, library: false, maxRounds: cleanRounds() };
   let raw = null;
   let unreadable = null;
   try {
@@ -88,6 +91,7 @@ function load() {
     for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
       if (typeof raw[k] === "boolean") c[k] = raw[k];
     }
+    c.maxRounds = cleanRounds(raw.maxRounds);
     if (Array.isArray(raw.roots)) {
       for (const r of raw.roots) {
         if (typeof r === "string" && path.isAbsolute(r) && !c.roots.includes(r)) c.roots.push(r);
@@ -118,6 +122,7 @@ function save(c) {
   const keep = {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots: c.roots, writable: c.writable.filter((r) => c.roots.includes(r)),
     askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell, library: c.library,
+    maxRounds: c.maxRounds,
   };
   // Flushed to disk before the rename, so that a power cut cannot leave the settings name on an
   // empty file (the same as store.js).
@@ -157,6 +162,8 @@ async function publicState(c) {
     web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
     // The Zotero library: on or off, and where it was found (null: nowhere, so it cannot be turned on).
     library: c.library, libraryDir: library().findLibrary(),
+    // The most rounds of tool calls (replies that call tools) in one turn, 1 to 100.
+    maxRounds: c.maxRounds,
     // For the system prompt and Settings: the shell, where commands start, and where the
     // copies of changed files go.
     shellName: shellName(), shellCwd: opts ? opts.defaultCwd : "", backupDir: backupDir(),
@@ -220,6 +227,9 @@ ipcMain.handle("tools:set", async (_e, patch) => {
   for (const k of ["enabled", "auto", "ask", "askWrite", "web", "askWeb", "shell", "askShell", "library"]) {
     if (typeof p[k] === "boolean") c[k] = p[k];
   }
+  // A number is moved into the range; anything else leaves the limit as it is.
+  const rounds = roundsOf(p.maxRounds);
+  if (rounds !== null) c.maxRounds = rounds;
   // One folder at a time, and only a folder already in the list (chosen with the picker).
   if (p.writable && typeof p.writable === "object" && typeof p.writable.path === "string" && c.roots.includes(p.writable.path)) {
     const on = new Set(c.writable);

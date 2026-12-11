@@ -713,6 +713,136 @@ test("TOKENS: the server's counts show under the reply as a meter; without them,
   assert.equal(h.doc.querySelectorAll(".token-meter").length, 1, "the new reply adds no meter");
 });
 
+// The model keeps calling a tool until the round limit ends the turn; returns how many rounds it got.
+async function roundsUntilFinal(h, cap) {
+  let rounds = 0;
+  while (h.lastStart().useTools && rounds < cap) {
+    await h.done([call("r" + rounds, "read_file", { path: "C:\\notes\\x.txt" })]);
+    await h.waitFor(() => h.log.startChat.length === rounds + 2, "the next request");
+    rounds++;
+  }
+  return rounds;
+}
+
+test("the round limit is the Settings value, lower or higher than 20; the note and the toast give it", { timeout: 60000 }, async () => {
+  const run = (maxRounds) => load({ tools: Object.assign({}, ALL, { ask: false, maxRounds }), autoRun: () => ({ ok: true, text: "x", summary: "x" }) });
+  let h = await run(3);
+  await h.send("go on forever");
+  assert.equal(await roundsUntilFinal(h, 10), 3, "a lower limit ends the turn sooner");
+  let last = h.lastStart();
+  assert.equal(last.useTools, false);
+  assert.equal(last.keepToolHistory, true);
+  assert.equal(last.messages.filter((m) => m.role === "tool").length, 3, "the results are still there");
+  assert.match(last.messages[last.messages.length - 1].content, /^\[Tools\] The tools were used 3 times in this turn, which is the limit\./);
+  assert.match(h.doc.querySelector(".toast").textContent, /The model used tools 3 times in a row/);
+
+  // One round ends the turn after the first reply that calls a tool.
+  h = await run(1);
+  await h.send("once");
+  assert.equal(await roundsUntilFinal(h, 5), 1);
+  assert.match(h.lastStart().messages.slice(-1)[0].content, /^\[Tools\] The tools were used once in this turn/);
+  assert.match(h.doc.querySelector(".toast").textContent, /^The model used tools once; it now has to answer/);
+
+  // A higher limit lets it past the old 20.
+  h = await run(MAX_ROUNDS + 2);
+  await h.send("a long job");
+  assert.equal(await roundsUntilFinal(h, 2 * MAX_ROUNDS), MAX_ROUNDS + 2);
+  assert.match(h.lastStart().messages.slice(-1)[0].content, new RegExp("used " + (MAX_ROUNDS + 2) + " times in this turn"));
+
+  // A state without the setting (an older main process) or with a bad value gets 20.
+  for (const bad of [undefined, "many", null, 0 / 0]) {
+    h = await run(bad);
+    await h.send("go on");
+    assert.equal(await roundsUntilFinal(h, 2 * MAX_ROUNDS), MAX_ROUNDS, String(bad));
+  }
+});
+
+test("a limit changed in Settings during a turn applies when that round ends, and the note says how many rounds were used", { timeout: 30000 }, async () => {
+  const setLimit = async (h, n) => {
+    h.doc.getElementById("settingsBtn").click();
+    await h.settle();
+    const box = h.doc.getElementById("faRounds");
+    box.value = String(n);
+    box.dispatchEvent({ type: "change", target: box, stopPropagation() {}, preventDefault() {} });
+    await h.settle();
+  };
+  // Two rounds done or under way: round 1 ran, round 2 waits on its card.
+  const untilRoundTwoWaits = async (h) => {
+    await h.send("two rounds, then the limit changes");
+    await h.done([call("c1", "read_file", { path: "C:\\notes\\a.txt" })]);
+    await h.choose("Allow");
+    await h.finishRun({ ok: true, text: "x", summary: "x" });
+    await h.done([call("c2", "read_file", { path: "C:\\notes\\b.txt" })]);
+    assert.equal(h.cards().length, 1, "round 2 waits for its card");
+  };
+
+  // Lowered to 1 while round 2 waits: its results go back with no tools, and the model and the
+  // toast are told 2 rounds, which is what the turn used, not the new limit.
+  let h = await load({ tools: Object.assign({}, ALL, { maxRounds: 20 }) });
+  await untilRoundTwoWaits(h);
+  await setLimit(h, 1);
+  await h.choose("Allow");
+  await h.finishRun({ ok: true, text: "y", summary: "y" });
+  const last = h.lastStart();
+  assert.equal(last.useTools, false);
+  assert.match(last.messages[last.messages.length - 1].content, /^\[Tools\] The tools were used 2 times in this turn/);
+  assert.match(h.doc.querySelector(".toast").textContent, /^The model used tools 2 times in a row/);
+
+  // Raised to 5 while round 2 waits (the limit was 2, which ends the turn after this round):
+  // the model keeps its tools.
+  h = await load({ tools: Object.assign({}, ALL, { maxRounds: 2 }) });
+  await untilRoundTwoWaits(h);
+  await setLimit(h, 5);
+  await h.choose("Allow");
+  await h.finishRun({ ok: true, text: "y", summary: "y" });
+  assert.equal(h.lastStart().useTools, true);
+});
+
+test("Settings > Tools: the box shows the round limit; a change is saved inside 1 to 100; what is not a number puts it back", T, async () => {
+  const h = await load({ tools: Object.assign({}, ALL, { maxRounds: 7 }) });
+  h.doc.getElementById("settingsBtn").click();
+  await h.settle();
+  h.run("window.__saves = []; const real = window.api.setFileAccess; window.api.setFileAccess = (p) => { window.__saves.push(p); return real(p); };");
+  const box = h.doc.getElementById("faRounds");
+  const hint = h.doc.getElementById("faRoundsHint");
+  assert.equal(box.value, "7");
+  assert.match(hint.textContent, /After 7 rounds in one turn it gets no more tools/);
+  assert.match(hint.textContent, new RegExp("up to " + MAX_CALLS + " calls"));
+  assert.match(hint.textContent, /1 to 100; the default is 20/);
+  const saves = () => JSON.parse(h.run("JSON.stringify(window.__saves)"));
+  const type = async (text) => {
+    box.value = text;
+    box.dispatchEvent({ type: "change", target: box, stopPropagation() {}, preventDefault() {} });
+    await h.settle();
+  };
+
+  await type("4");
+  assert.deepEqual(saves(), [{ maxRounds: 4 }]);
+  assert.equal(box.value, "4");
+  assert.match(hint.textContent, /After 4 rounds in one turn/);
+
+  // Outside the range: the nearest end is saved and shown.
+  await type("500");
+  assert.equal(box.value, "100");
+  await type("0");
+  assert.equal(box.value, "1");
+  assert.match(hint.textContent, /After 1 round in one turn it gets no more tools/, "not \"1 rounds\"");
+  assert.deepEqual(saves(), [{ maxRounds: 4 }, { maxRounds: 100 }, { maxRounds: 1 }]);
+
+  // Not a number, or the limit already in force: nothing is saved, the box shows the limit.
+  for (const text of ["abc", "", "  ", "1"]) {
+    await type(text);
+    assert.equal(box.value, "1", JSON.stringify(text));
+  }
+  assert.equal(saves().length, 3, "nothing more was saved");
+
+  // A save that fails puts the box back to what is in force.
+  h.run("window.api.setFileAccess = async () => { throw new Error('locked'); }");
+  await type("9");
+  assert.equal(box.value, "1");
+  assert.match(h.doc.querySelector(".toast").textContent, /Could not save/);
+});
+
 // ---------- audit fixes: Settings shows what is in force; "Allow writing for this chat" ----------
 
 // The user flips a checkbox the way a click does: the box changes, then "change" fires.
