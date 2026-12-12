@@ -401,7 +401,9 @@ async function main() {
     check("the model list has the fake model", await c.ev("[...document.getElementById('modelSelect').options].some((o) => o.value === 'smoke-model')"));
     check("no script errors at start", c.problems.length === 0, c.problems);
 
-    // The scripts are all there.
+    // The scripts are all there. (The connection can be made while the last scripts of the page are still being read: on a slow disk,
+    // as on a CI Mac, the label names the server before the last three have run.)
+    await c.waitFor("document.readyState === 'complete'", "the page to finish loading");
     const missing = await c.ev("['FindBar','HtmlExport','Compare','HotkeyUI','Remote'].filter((n) => typeof window[n] === 'undefined')");
     check("the page modules are loaded", missing.length === 0, missing);
     await c.shot("01-start");

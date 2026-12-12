@@ -227,7 +227,10 @@ for (const shellExe of ["/bin/sh", "/bin/bash"]) {
         "echo 'prompt noise'",
       ].join("\n"));
       const marker = "0123456789abcdef01234567";
-      const out = execFileSync(shellExe, ["-c", ". " + shq(rc) + "\n" + se.buildProbeScript(marker, se.ALLOWED_VARS, "bash")], { encoding: "utf8" });
+      // A clean environment: whatever the machine running the test exports (NVM_DIR, ANDROID_HOME, LANG... on a CI runner) is allowed by name too,
+      // and would be printed, which is what the probe is for but not what this test looks at.
+      const env = { PATH: process.env.PATH || "/usr/bin:/bin", HOME: dir };
+      const out = execFileSync(shellExe, ["-c", ". " + shq(rc) + "\n" + se.buildProbeScript(marker, se.ALLOWED_VARS, "bash")], { encoding: "utf8", env });
       assert.match(out, /^Last login: yesterday\nprompt noise\n/);
       const got = se.parseProbe(out, marker);
       assert.ok(got.path.startsWith(path.join(dir, "my bin") + ":"), got.path);

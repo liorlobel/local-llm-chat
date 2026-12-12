@@ -194,8 +194,12 @@ test("each Mac script builds what it says: the targets, the identity, the harden
   assert.equal(real.mac.notarize, undefined, "notarization follows the APPLE_* variables");
 
   assert.deepEqual(targetsOf(parseFlags(scripts["pack:mac"])), ["mac:arm64:dir"]);
-  // And the Windows script still builds the Windows installer and only that.
-  assert.deepEqual(targetsOf(parseFlags(scripts.dist)), ["windows:x64:nsis"]);
+  // And the Windows script still builds the Windows installer and only that. (With no flag that names one, electron-builder builds for
+  // the architecture of the machine it runs on: x64 where the release is built, arm64 on an Apple silicon Mac. So the architecture is
+  // pinned only where this runs on x64.)
+  const windows = targetsOf(parseFlags(scripts.dist));
+  assert.deepEqual(windows.map((t) => t.replace(/^windows:[a-z0-9]+:/, "windows:ARCH:")), ["windows:ARCH:nsis"]);
+  if (process.arch === "x64") assert.deepEqual(windows, ["windows:x64:nsis"]);
 });
 
 /* ---------------- the repository's own rules ---------------- */

@@ -46,4 +46,14 @@ function platformTest(name, opts, fn) {
   }
 }
 
-module.exports = { withPlatform, platformTest };
+// The tests written before there was a Mac version say what a PC does: Windows wording, Ctrl as the shortcut key,
+// no Mac menu. Run on a Mac (the macOS leg of CI), they would be asked about a Mac and fail. pcTest runs one as
+// Linux there, the nearest Unix; the Mac branches have tests of their own that name darwin. Anywhere else it
+// changes nothing at all: the platform stays the host's. (Decided when the module loads, from the real platform.)
+const PC_PLATFORM = real.value === "darwin" ? "linux" : real.value;
+function pcTest(name, opts, fn) {
+  if (typeof opts === "function") { fn = opts; opts = {}; }
+  return test(name, opts || {}, (t) => withPlatform(PC_PLATFORM, () => fn(t)));
+}
+
+module.exports = { withPlatform, platformTest, pcTest, PC_PLATFORM };
