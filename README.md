@@ -216,6 +216,75 @@ changes how the computer behaves is **off until you tick it**:
 The options are in `indicator.json` in the app's data folder, and the icon's log is
 `logs/indicator.log` (`gpu-route.log` for the graphics setting).
 
+## Remote control: use the chat from your phone
+
+The app can serve a small web page, so that a phone (or another computer) shows the same chats as
+this window, can send a message, stop a reply, and allow or deny what the model wants to do. The
+phone is a second screen for this window, not a second copy of the app: the chats, the model and
+the tools stay on this PC, and the window has to be open (it may be hidden in the tray) with a model
+running. It is **off until you turn it on** in **Settings > Remote control**.
+
+**Set up**
+
+1. Tick **Allow remote control**. The app listens on the port shown (8731 unless you change it).
+   *This PC only* listens on `127.0.0.1` and nothing else; *My private network (Tailscale)* also
+   listens on this PC's Tailscale network card (an address from 100.64.0.0 to 100.127.255.255 on
+   an interface that Windows calls Tailscale; an address in that range on another card, such as a
+   mobile carrier's, is not used). The app never listens on all addresses, and it is not meant to
+   be opened to the internet: do not forward the port on your router.
+2. Choose what the new device may do (below), then **Pair a device**. A code of eight letters is
+   shown for five minutes; it works once, and five wrong tries use it up.
+3. On the phone, open the address shown and type the code. The phone stays paired until you
+   sign out on it or remove it in Settings (a device not used for 30 days is dropped; at most 10).
+
+**From anywhere, privately.** Install [Tailscale](https://tailscale.com) on this PC and on the
+phone, sign in to the same network, choose *My private network*, and open
+`http://<this PC's Tailscale address>:8731/` on the phone (Tailscale encrypts the traffic between
+the two). `tailscale serve --bg 8731` with *This PC only* gives an `https://<name>.ts.net` address
+instead; the app then sets the cookie as Secure. The app does not install or configure Tailscale.
+
+**What the phone can do.** List and search the chats, open one, start a new one, send a message,
+stop a reply, and answer the approval card of a tool (Allow once, or Deny; the
+choices that allow a whole chat are only on the PC, and the buttons wait about 0.7 seconds so that
+a tap meant for the page behind cannot hit one). Each device is paired with one of:
+
+- **may allow or deny what the model wants to read, change or fetch** (files, web pages, your
+  library), and
+- **may also allow commands to run on this PC**.
+
+Both are ticked in the pairing box by default. A device without a permission still sees the card
+and is told to answer on the PC. A reply that such a device starts is also held to it: every tool
+call of a kind it may not allow asks on the PC, whatever the PC's own settings are (also in Auto
+mode, or with asking turned off for that kind, or after a chat was allowed), and only you can
+answer it there (no phone can, not even another one that holds the permission). Think of a paired phone as holding a key to what the tools may do:
+someone who gets hold of it can ask the model to read or change the files that tools reach, and a
+device with the second permission can have commands run. Remove a device in Settings, or choose
+*Remove all*, the moment a phone is lost; the key is kept only as a hash in `remote.json`, so
+neither the file nor a backup of it holds a usable one.
+
+**What protects it.** Each device has its own random 256-bit key in an HttpOnly, SameSite=Strict
+cookie; every request that changes something must carry a header that a web page on another site
+cannot send and an `Origin` of this app; the Host header must be this PC's own address (so a
+website cannot reach it through DNS tricks); pairing is locked for a minute after ten wrong codes
+(only while a code is open; keys are 256 bits, so a wrong or removed key is not counted); a device
+may send 40 commands in 10 seconds and open 12 live pages in 10 seconds; the page is served with a strict
+Content-Security-Policy, and what a model wrote is shown as text or through the markdown renderer
+that cannot make scripts, images or links that run code. The web server has no tool commands: all it
+can do is ask this window to do what its own buttons do, and an approval is checked again in the app
+(the card must still be open, and the device must hold the permission for that kind of card). A
+command that reaches the window after the phone has stopped waiting (15 seconds) is not carried
+out, and one written for a chat that is no longer the open one is refused with a note.
+
+**Limits.** The window must be running (closing it to the tray ends a reply that is being
+written, as it always does) and the PC awake; a phone that loses the connection reconnects and
+catches up. Pictures in a chat are shown as a count, not drawn. The phone cannot change the model,
+the settings, or rename or delete a chat. Only one reply is written at a time, so a chat cannot be
+opened or started from the phone while one is being written, or while something is open on this PC
+that it would pull the ground from under (a message being edited, a chat being renamed, the Prompt
+window or Settings); you are told which. A very large chat is cut to its last messages on the
+phone. While a code is open, anyone who can reach the port can use it up with wrong tries (start
+it again); nobody can guess it in that time.
+
 ## Prompts and settings
 
 The global system prompt, temperature and context length live in **Settings**. The **Prompt**
@@ -657,7 +726,7 @@ title is shown cut at about 200 characters in the list and its tooltip; the stor
 rename box keep all of it. Settings, the
 theme and projects live in the window's `localStorage`; chats from versions before 1.4.0 are moved
 to files the first time the new version starts. The key combination that opens the window from anywhere
-is in `hotkey.json` (not in the chats, so an imported chat file cannot set it). The window size and position, and the
+is in `hotkey.json` (not in the chats, so an imported chat file cannot set it). Remote control (on or off, the port, and the paired devices as hashes, never as keys) is in `remote.json`. The window size and position, and the
 text size when it is not 100 %, are in `window-state.json`
 next to it (the size it has when not maximized; the position is used again only while a
 connected screen still shows it, and is moved onto the screen otherwise), and the tool settings (what is on, asking, the folders and which may be written, and the most
@@ -787,6 +856,7 @@ that it says the window keeps stopping and leaves it).
   old files whose fonts have no text map cannot be decoded.
 - Attached Office files and PDFs are copied into the app's attachments folder; **Clean up attachments...**
   in Settings removes the ones no chat refers to.
+- Remote control is for a phone beside this PC or on your private network: no sign-in with an account, no pictures, no model or settings changes, and it needs this window and the model to be running.
 - The suggested prompts over the message box are made from the chat itself (its topics, the
   questions and lists and code of the last reply), not by the model; they are a starting point,
   not an answer.

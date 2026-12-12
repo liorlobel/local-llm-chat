@@ -49,6 +49,9 @@
   };
   const TOOL_NAMES = Object.keys(KIND);
   const KINDS = ["read", "write", "web", "shell", "library"];
+  // REMOTE: the kinds of call a paired phone may approve with the "tools" permission; the others (a command, and any kind
+  // that is added later and not named here) need "commands". remote.js has the same list and a test holds them together.
+  const KIND_TOOLS = ["read", "write", "web", "library"];
   const kindOf = (name) => (Object.prototype.hasOwnProperty.call(KIND, name) ? KIND[name] : null);
 
   // The system-prompt paragraph starts with this; fileaccess-main.js removes the paragraph
@@ -522,7 +525,7 @@
     parseArgs, describeCall, isLoopbackUrl, toolRoundsInTurn, serializeMessage, uniqueIds, allowOf, needsAsk,
     visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf, isScriptPath,
     roundsOf, cleanRounds, ROUNDS_MIN, ROUNDS_MAX,
-    SCRIPT_EXTS, NOTE_MARK, TOOL_NAMES, KIND, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
+    SCRIPT_EXTS, NOTE_MARK, TOOL_NAMES, KIND, KINDS, KIND_TOOLS, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = helpers;
   if (typeof window === "undefined" || !window.api) return; // under Node: the helpers only
@@ -545,6 +548,13 @@
   // main process said the app is quitting (or this page is going away), so the turn goes no
   // further.
   let phase = null;
+  // REMOTE: a turn a paired phone started is run under what that device may do ({ tools, commands }, set by
+  // remote-bridge.js and put back to null when the turn ends). A call of a kind it may not approve is always
+  // asked on the PC: Auto, "ask: off" and "allowed for this chat" do not let it through, because the phone
+  // was not given that, and the card can only be answered here.
+  let turnLimit = null;
+  function limitTurn(l) { turnLimit = l && typeof l === "object" ? { tools: l.tools === true, commands: l.commands === true } : null; }
+  const limited = (kind) => !!turnLimit && (KIND_TOOLS.includes(kind) ? !turnLimit.tools : !turnLimit.commands);
   let section = null; // the Tools section in Settings
 
   function setCfg(state) {
@@ -729,6 +739,7 @@
     // Every path-like argument, of any type: the main process reads one of them (the first that is
     // set) as String() makes it, and isScriptPath reads each the same way.
     let ask = needsAsk(cfg, kind, allowOf(conv), "", kind === "write" ? KEYS.path.map((k) => args[k]).filter((v) => v !== undefined && v !== null && v !== "") : "");
+    if (limited(kind)) ask = true;
     let check = null;
     if (ask) {
       ph.checkId = newId("chk");
@@ -745,7 +756,7 @@
       if (check.interrupted === true) return interrupted();
       if (!check.ok) return done(String(check.text || check.error || "Error"), false, check.summary || "Failed");
       const host = check.card && typeof check.card.host === "string" ? check.card.host : "";
-      if (kind === "web") ask = needsAsk(cfg, kind, allowOf(conv), host);
+      if (kind === "web") ask = needsAsk(cfg, kind, allowOf(conv), host) || limited(kind);
       if (ask) {
         const now = { state: "ask", kind, card: check.card && typeof check.card === "object" ? check.card : {}, askedAt: Date.now() };
         ph.live.set(call.id, now);
@@ -1082,6 +1093,20 @@
 
   // ---------- the steps under a reply ----------
 
+  // The state of one call under its reply: ok, err or off (declined, stopped, skipped) from its result;
+  // ask or run from the card or the run it has now; wait (the turn has not got to it yet); or err when
+  // the turn it belonged to is over and it has no result (a reload or a crash cut it off).
+  function stepOf(conv, msg, call, live) {
+    const res = conv ? resultFor(conv.messages, msg, call.id) : null;
+    const now = live ? live.get(call.id) : null;
+    let state;
+    if (res) state = res.ok ? "ok" : (/^(Declined|Stopped|Skipped)$/.test(res.summary) ? "off" : "err");
+    else if (now) state = now.state === "ask" ? "ask" : "run";
+    else state = live ? "wait" : "err";
+    const note = res ? res.summary : now ? (now.state === "ask" ? "waiting for you" : "running...") : live ? "" : "Interrupted";
+    return { res, now, state, note: note || "" };
+  }
+
   // The steps of a reply that called tools (renderer.js puts them under the reply).
   function renderSteps(msg) {
     const conv = currentConv();
@@ -1090,22 +1115,16 @@
     const live = phase && phase.msg === msg ? phase.live : null;
     const box = el("div", "fa-steps");
     for (const call of msg.toolCalls || []) {
-      const res = conv ? resultFor(conv.messages, msg, call.id) : null;
-      const now = live ? live.get(call.id) : null;
       // A call with no result outside the turn being handled was cut off by a reload or a
       // crash (interruptOrphans gives it its result when the page starts).
-      let state;
-      if (res) state = res.ok ? "ok" : (/^(Declined|Stopped|Skipped)$/.test(res.summary) ? "off" : "err");
-      else if (now) state = now.state === "ask" ? "ask" : "run";
-      else state = live ? "wait" : "err";
+      const { res, now, state, note: stepNote } = stepOf(conv, msg, call, live);
 
       const step = el("div", "fa-step fa-" + state);
       const line = el("div", "fa-line");
       const desc = el("span", "fa-desc", describeCall(call.name, safeArgs(call.arguments)));
       desc.title = desc.textContent;
       line.append(el("span", "fa-dot"), desc);
-      const note = res ? res.summary : now ? (now.state === "ask" ? "waiting for you" : "running...") : live ? "" : "Interrupted";
-      const said = note || "";
+      const said = stepNote;
       const sum = el("span", "fa-sum", said + (res && res.dropped ? (said ? " - " : "") + "dropped from context" : ""));
       if (sum.textContent) line.appendChild(sum);
       // A large result can be taken out of what the model is sent from now on (the chat keeps it).
@@ -1381,7 +1400,71 @@
     return { text: "Using tools" };
   }
 
-  window.FileAccess = { toolsOn, systemNote, serializeMessage, renderSteps, continueWithTools, stop, exportLines, activity };
+  // ---------- for a paired phone (remote-bridge.js) ----------
+
+  // One line and a state for each call of a reply, the same as the steps under it on this page.
+  function steps(msg) {
+    const conv = currentConv();
+    const live = phase && phase.msg === msg ? phase.live : null;
+    return (msg.toolCalls || []).map((call) => {
+      const s = stepOf(conv, msg, call, live);
+      return { id: String(call.id), desc: cutAt(describeCall(call.name, safeArgs(call.arguments)), 300), state: s.state, note: cutAt(String(s.note || ""), 200) };
+    });
+  }
+
+  // The approval card that waits for an answer, as plain data: what the card says (rows, texts,
+  // warnings) comes from the card's own builder, so a phone is shown what this window would show.
+  function pendingAsk() {
+    if (!phase || !phase.decide) return null;
+    for (const [callId, now] of phase.live) {
+      if (now.state !== "ask") continue;
+      const call = (phase.msg.toolCalls || []).find((c) => c.id === callId);
+      if (!call) continue;
+      const c = now.card && typeof now.card === "object" ? now.card : {};
+      const box = el("div", "");
+      cardBody(call.name, c, box);
+      const rows = [];
+      const blocks = [];
+      let cap = "";
+      for (const part of Array.from(box.children)) {
+        const cls = String(part.className || "");
+        if (cls.indexOf("fa-rows") !== -1) {
+          const kids = Array.from(part.children);
+          for (let i = 0; i + 1 < kids.length; i += 2) rows.push([String(kids[i].textContent), String(kids[i + 1].textContent)]);
+        } else if (cls.indexOf("fa-cap") !== -1) cap = String(part.textContent);
+        else if (cls.indexOf("fa-pre") !== -1) { blocks.push({ cap, text: String(part.textContent) }); cap = ""; }
+      }
+      // A caption with no text under it ("nothing changes") is still said.
+      if (cap) blocks.push({ cap, text: "" });
+      return {
+        callId: String(callId), kind: now.kind, tool: call.name, question: question(call.name, c), rows, blocks,
+        warnings: warnings(now.kind, c), args: argsText(safeArgs(call.arguments)), askedAt: now.askedAt || 0,
+        // A card that was forced by a phone's limit (see limitTurn) can be answered only on the PC, by any phone.
+        pcOnly: limited(now.kind),
+      };
+    }
+    return null;
+  }
+
+  // An answer from a phone: Allow once or Deny, for the card that is open now. The wait that keeps a
+  // click aimed elsewhere from hitting a new card's buttons holds here too.
+  function answerAsk(callId, choice, kind) {
+    if (choice !== "once" && choice !== "deny") return { ok: false, error: "That answer is not offered here." };
+    if (!phase || !phase.decide) return { ok: false, error: "There is no question open." };
+    let key;
+    for (const k of phase.live.keys()) if (String(k) === String(callId)) key = k;
+    const now = key === undefined ? null : phase.live.get(key);
+    if (!now || now.state !== "ask") return { ok: false, error: "That question is no longer open." };
+    // The main process checked the phone's permission against the kind of card it knew of: it must be this card.
+    if (kind !== undefined && now.kind !== kind) return { ok: false, error: "That question is no longer open." };
+    // Asked only because the phone that started this turn may not allow it: no phone answers it, the PC does.
+    if (limited(now.kind)) return { ok: false, error: "This one was asked by a device that may not allow it. Answer it on the PC." };
+    if (Date.now() - (now.askedAt || 0) < ASK_DELAY_MS) return { ok: false, error: "That question has only just come up: look at it, then answer." };
+    phase.decide(choice);
+    return { ok: true };
+  }
+
+  window.FileAccess = { toolsOn, systemNote, serializeMessage, renderSteps, continueWithTools, stop, exportLines, activity, steps, pendingAsk, answerAsk, limitTurn };
 
   // Calls that were running or waiting when the app was last closed, reloaded or crashed never
   // got a result; they get one now, which the chat shows and the model is sent.

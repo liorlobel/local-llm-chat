@@ -59,6 +59,7 @@ process.once("exit", () => {
 function loadMain(opts) {
   const sent = [];            // every webContents.send(channel, data), in order
   const handlers = new Map(); // ipcMain.handle registrations
+  const ons = new Map();      // ipcMain.on registrations (the messages the page sends without waiting for an answer)
 
   // app.getPath(name): separate temporary folders, so tests can tell them apart.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-test-"));
@@ -84,6 +85,8 @@ function loadMain(opts) {
   let window = null;
   let windowOpenHandler = null; // what main.js gave setWindowOpenHandler
   const reloads = [];           // each webContents.reload() main.js asked for
+  const throttles = [];         // each webContents.setBackgroundThrottling() main.js made
+  let loading = false;          // what webContents.isLoading() says (setLoading)
   const zoomCalls = [];         // each webContents.setZoomFactor() main.js made (the text size)
   // Global shortcuts: the combinations main.js holds (opts.takenShortcuts: ones another program has already).
   const shortcuts = new Map();
@@ -99,6 +102,9 @@ function loadMain(opts) {
   if (opts && opts.launchersJson) fs.writeFileSync(path.join(paths.userData, "launchers.json"), JSON.stringify(opts.launchersJson));
   // opts.hotkeyJson: what hotkey.json holds when main.js starts (the combination that brings the window up).
   if (opts && opts.hotkeyJson) fs.writeFileSync(path.join(paths.userData, "hotkey.json"), JSON.stringify(opts.hotkeyJson));
+  // opts.remoteJson: what remote.json holds when main.js starts (remote control: on or off, port, paired devices).
+  if (opts && opts.remoteJson) fs.writeFileSync(path.join(paths.userData, "remote.json"), JSON.stringify(opts.remoteJson));
+  if (opts && typeof opts.remoteText === "string") fs.writeFileSync(path.join(paths.userData, "remote.json"), opts.remoteText); // the file as it is, damaged or not
   class BrowserWindow {
     constructor(options) {
       window = this;
@@ -116,7 +122,9 @@ function loadMain(opts) {
         reload() { reloads.push("reload"); },
         setZoomFactor: (f) => { zoomCalls.push(f); },
         isDestroyed: () => false,
-        isLoading: () => false,
+        isLoading: () => loading,
+        // remote control: a window hidden in the tray is not slowed down while a phone watches it
+        setBackgroundThrottling: (on) => { throttles.push(on); },
         on: (name, fn) => listen("webContents", name, fn),
         // JSON round trip: IPC hands the renderer a copy, never a shared object.
         send: (channel, data) => sent.push({ channel, data: JSON.parse(JSON.stringify(data)) }),
@@ -198,6 +206,7 @@ function loadMain(opts) {
   // As on Windows, the entry is read back only with the arguments it was written with.
   app.getLoginItemSettings = (o) => ({ openAtLogin: login.openAtLogin && JSON.stringify((o && o.args) || []) === JSON.stringify(login.args) });
   app.setLoginItemSettings = (o) => { loginSets.push(JSON.parse(JSON.stringify(o))); login.openAtLogin = o.openAtLogin; login.args = o.args || []; };
+  app.getVersion = () => "9.9.9";
   Object.assign(app, opts && opts.app);
 
   const electron = {
@@ -206,7 +215,7 @@ function loadMain(opts) {
     Menu,
     dialog,
     // on() is for the synchronous calls (storage:load); the tests have no use for them.
-    ipcMain: { handle: (channel, fn) => handlers.set(channel, fn), on() {} },
+    ipcMain: { handle: (channel, fn) => handlers.set(channel, fn), on: (channel, fn) => { (ons.get(channel) || ons.set(channel, []).get(channel)).push(fn); } },
     shell: { openExternal(url) { externalLinks.push(url); }, openPath: async () => "", showItemInFolder() {} },
     // The displays: getAllDisplays and getPrimaryDisplay, each with a workArea.
     // (the tray classes are added below, only when opts.tray: most tests have no use for an icon)
@@ -278,6 +287,8 @@ function loadMain(opts) {
     windowOptions: () => (window ? window.options : null),
     windowOpen: (url) => (windowOpenHandler ? windowOpenHandler({ url }) : null),
     reloads,
+    throttles,
+    setLoading(on) { loading = !!on; },
     zoomCalls,
     shortcuts,
     externalLinks,
@@ -292,6 +303,15 @@ function loadMain(opts) {
       if (!fn) throw new Error("no ipcMain handler registered for " + channel);
       return fn({ sender: window ? window.webContents : null }, ...args);
     },
+    // The same from another sender (another window, a frame that is not the app's): what a handler must not trust.
+    invokeFrom(sender, channel, ...args) {
+      const fn = handlers.get(channel);
+      if (!fn) throw new Error("no ipcMain handler registered for " + channel);
+      return fn({ sender }, ...args);
+    },
+    // A message the page sends with ipcRenderer.send (ipcMain.on): from the window, or from another sender.
+    emitIpc(channel, ...args) { for (const fn of ons.get(channel) || []) fn({ sender: window ? window.webContents : null }, ...args); },
+    emitIpcFrom(sender, channel, ...args) { for (const fn of ons.get(channel) || []) fn({ sender }, ...args); },
     // main.js creates its window in app.whenReady().then(...); wait one turn for that.
     ready: new Promise((resolve) => setImmediate(resolve)),
   };
