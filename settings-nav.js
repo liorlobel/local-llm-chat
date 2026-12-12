@@ -11,7 +11,7 @@
   const cross = document.getElementById("settingsClose");
   if (cross) cross.addEventListener("click", () => { const done = document.getElementById("settingsDone"); if (done) done.click(); });
 
-  const SHORT = { "Status icon in the system tray": "Status icon", "Open the window from anywhere": "Shortcut", "Model settings": "This model" };
+  const SHORT = { "Status icon in the system tray": "Status icon", "Open the window from anywhere": "Shortcut", "Model settings": "This model", "Remote control": "Remote" };
   let nav = null;
   let chips = [];
 

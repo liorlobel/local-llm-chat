@@ -140,7 +140,7 @@ async function load(opts = {}) {
   buildPage(doc);
   const storage = new FakeStorage(opts.storage);
   const observers = []; // the callbacks of the page's MutationObservers; h.mutate() calls them, as the browser would
-  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [] };
+  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [], remoteSets: [], remotePairs: [], remoteCancels: 0, remoteRevokes: [], remoteReady: 0, remotePublished: [], remoteReplies: [] };
   const cbs = {};
   const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
   const pendingRuns = new Map();
@@ -188,6 +188,27 @@ async function load(opts = {}) {
         if (r.ok) { opts.hotkey.accelerator = acc; opts.hotkey.registered = !!acc; opts.hotkey.error = ""; }
         return { ok: r.ok, accelerator: opts.hotkey.accelerator || "", registered: !!opts.hotkey.registered, error: r.error || opts.hotkey.error || "" };
       },
+    } : undefined,
+    // Remote control (remote-bridge.js, remote-ui.js): only when a test gives opts.remote = { state, pairResult }. state is what
+    // the main process answers with; the test fires what the main process sends with h.cbs.remoteCommand / remoteClients / remoteState.
+    remote: opts.remote ? {
+      get: async () => clone(opts.remote.state),
+      set: async (patch) => { log.remoteSets.push(clone(patch)); Object.assign(opts.remote.state, patch); return clone(opts.remote.state); },
+      pair: async (o) => {
+        log.remotePairs.push(clone(o));
+        const r = opts.remote.pairResult || { ok: true, pairing: { code: "ABCD-EFGH", expires: Date.now() + 300000, tools: !!(o && o.tools), commands: !!(o && o.commands) } };
+        if (r.ok) opts.remote.state.pairing = r.pairing;
+        return clone(r);
+      },
+      cancelPair: async () => { log.remoteCancels++; opts.remote.state.pairing = null; return clone(opts.remote.state); },
+      revoke: async (id) => { log.remoteRevokes.push(id); opts.remote.state.devices = (opts.remote.state.devices || []).filter((d) => d.id !== id); return clone(opts.remote.state); },
+      revokeAll: async () => { log.remoteRevokes.push("all"); opts.remote.state.devices = []; return clone(opts.remote.state); },
+      onState: (fn) => { cbs.remoteState = fn; },
+      ready: () => { log.remoteReady++; },
+      publish: (v) => { log.remotePublished.push(clone(v)); },
+      reply: (r) => { log.remoteReplies.push(clone(r)); },
+      onCommand: (fn) => { cbs.remoteCommand = fn; },
+      onClients: (fn) => { cbs.remoteClients = fn; },
     } : undefined,
     setFileAccess: async (patch) => { Object.assign(tools, patch); return clone(tools); },
     addFileRoot: async () => ({ added: false, state: clone(tools) }),
@@ -288,7 +309,7 @@ async function load(opts = {}) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
-  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "hotkey-ui.js", "projects-ui.js", "compare-ui.js", "findbar.js", "htmlexport.js"]) {
+  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "remote-bridge.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "hotkey-ui.js", "remote-ui.js", "projects-ui.js", "compare-ui.js", "findbar.js", "htmlexport.js"]) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);

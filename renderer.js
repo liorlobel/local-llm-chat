@@ -258,6 +258,7 @@ function writeConvs() {
 // alone, so that a failing disk is not tried at every token; a change of the person's (no delay) is
 // not made to wait for it.
 const saveConvs = (delay) => {
+  if (window.Remote) window.Remote.changed();
   if (!disk) { writeConvs(); return; }
   saveVersion++;
   const wait = typeof delay === "number" ? delay : 400;
@@ -550,6 +551,7 @@ function reasoningEl(msg, open) {
 }
 
 function scheduleStreamRender() {
+  if (window.Remote) window.Remote.changed(); // REMOTE: the reply grows on the phone too (this page's own redraw may wait: a hidden window draws nothing)
   if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => {
@@ -574,6 +576,7 @@ function scheduleStreamRender() {
 }
 
 function updateComposer() {
+  if (window.Remote) window.Remote.changed();
   $("sendBtn").classList.toggle("hidden", generating);
   $("stopBtn").classList.toggle("hidden", !generating);
   $("sendBtn").disabled = !server || !model;
@@ -744,6 +747,7 @@ function deleteConv(conv) {
 }
 
 function renderConvList() {
+  if (window.Remote) window.Remote.changed(); // REMOTE: a paired phone sees the list
   const list = $("convList");
   list.innerHTML = "";
   const q = searchQuery.trim().toLowerCase();
@@ -762,6 +766,7 @@ function renderConvList() {
 }
 
 function renderConversation() {
+  if (window.Remote) window.Remote.changed(); // REMOTE: a paired phone sees the chat
   const conv = currentConv();
   refreshPromptBtn(); // PHASE3-PRESETS: the topbar badge follows the chat's prompt
   const sug = emptyStateEl.querySelector(".suggestions");
@@ -1381,6 +1386,7 @@ function newChat() {
 $("newChatBtn").addEventListener("click", newChat);
 
 function setStatus(kind, text) {
+  if (window.Remote) window.Remote.changed();
   $("statusDot").className = "dot " + kind;
   $("statusText").textContent = text;
 }

@@ -77,6 +77,21 @@ contextBridge.exposeInMainWorld("api", {
     get: () => ipcRenderer.invoke("hotkey:get"),
     set: (accelerator) => ipcRenderer.invoke("hotkey:set", accelerator),
   },
+  // Remote control (remote.js): its Settings, and the page's end of the bridge to a paired phone (remote-bridge.js).
+  remote: {
+    get: () => ipcRenderer.invoke("remote:get"),
+    set: (patch) => ipcRenderer.invoke("remote:set", patch),
+    pair: (o) => ipcRenderer.invoke("remote:pair", o),
+    cancelPair: () => ipcRenderer.invoke("remote:cancel-pair"),
+    revoke: (id) => ipcRenderer.invoke("remote:revoke", id),
+    revokeAll: () => ipcRenderer.invoke("remote:revoke-all"),
+    onState: (cb) => ipcRenderer.on("remote:state", (_e, d) => cb(d)),
+    ready: () => ipcRenderer.send("remote:ready"),
+    publish: (view) => ipcRenderer.send("remote:publish", view),
+    reply: (r) => ipcRenderer.send("remote:reply", r),
+    onCommand: (cb) => ipcRenderer.on("remote:cmd", (_e, d) => cb(d)),
+    onClients: (cb) => ipcRenderer.on("remote:clients", (_e, d) => cb(d)),
+  },
   indicator: {
     get: () => ipcRenderer.invoke("indicator:get"),
     set: (patch) => ipcRenderer.invoke("indicator:set", patch),

@@ -739,3 +739,18 @@ button, select, input, textarea { transition: border-color .15s, background-colo
 .hk-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .hk-row input { flex: 1; max-width: 260px; cursor: pointer; }
 .hk-row input:focus { border-color: var(--accent); }
+
+/* Settings > Remote control (remote-ui.js) */
+.rc-field { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.rc-field select, .rc-field input { max-width: 100%; }
+.rc-field input[type="number"] { width: 110px; }
+.rc-urls { display: grid; gap: 6px; margin: 6px 0; }
+.rc-url { display: flex; align-items: center; gap: 8px; }
+.rc-url code { background: var(--code-bg); padding: 3px 8px; border-radius: 6px; font-size: 12.5px; overflow-wrap: anywhere; }
+.rc-pair-opts { margin: 8px 0 4px; }
+.rc-box { margin: 10px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elevated); }
+.rc-code { font-family: Consolas, "Courier New", monospace; font-size: 30px; letter-spacing: .16em; font-weight: 700; color: var(--accent); user-select: all; }
+.rc-devices { display: grid; gap: 8px; margin-top: 10px; }
+.rc-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.rc-device-info { min-width: 0; }
+.rc-device-name { font-weight: 600; }
