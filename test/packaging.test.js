@@ -53,6 +53,16 @@ test("every file the app loads is in build.files", () => {
   }
 });
 
+test("the files the remote control page is made of are packed (remote.js serves them by name, which the walk above cannot see)", () => {
+  const { STATIC } = require("../remote.js");
+  const served = Object.values(STATIC).map((v) => v[0]);
+  assert.deepEqual(served.slice().sort(), ["markdown.js", "phone.css", "phone.html", "phone.js"]);
+  const needed = new Set([...served, ...refsOf("phone.html"), "remote.js", "remote-bridge.js", "remote-ui.js"]);
+  const missing = [...needed].filter((f) => !listed.has(f));
+  assert.deepEqual(missing, [], "the remote page needs these, and the installer would leave them out: " + missing.join(", "));
+  for (const f of needed) assert.ok(fs.existsSync(path.join(ROOT, f)), f);
+});
+
 test("every file in build.files exists", () => {
   for (const f of listed) assert.ok(fs.existsSync(path.join(ROOT, f)), f + " is listed but missing");
 });

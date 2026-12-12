@@ -35,6 +35,8 @@ const keep = args.includes("--keep");
 const outDir = path.resolve(argValue("--out") || fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-shots-")));
 fs.mkdirSync(outDir, { recursive: true });
 let profile = ""; // the throwaway profile folder, made in main() and removed there when it ends
+let filesDir = ""; // a folder with one text file, which the model is allowed to read (file-access.json of the profile)
+let toolCalls = 0;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -50,6 +52,74 @@ const freePort = () => new Promise((resolve, reject) => {
   s.once("error", reject);
   s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
 });
+
+// ---------- a phone, played over real HTTP (remote control) ----------
+
+// One request to the app's remote server; a failed connection is answered as { status: 0, error }.
+function rq(port, method, urlPath, o) {
+  const opt = o || {};
+  const body = opt.body === undefined ? null : JSON.stringify(opt.body);
+  const headers = Object.assign({}, opt.headers);
+  if (opt.host) headers.Host = opt.host;
+  if (body !== null) headers["Content-Length"] = Buffer.byteLength(body);
+  return new Promise((resolve) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path: urlPath, headers, timeout: 10000 }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { text += c; });
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text }));
+    });
+    req.on("timeout", () => req.destroy(new Error("timed out")));
+    req.on("error", (e) => resolve({ status: 0, error: e.code || String(e.message), headers: {}, text: "" }));
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+// The live stream of a paired phone: every event is kept, and waitFor looks for one.
+function sseOpen(port, cookie) {
+  const events = [];
+  let closed = false;
+  const req = http.request({ host: "127.0.0.1", port, path: "/api/events", headers: { Cookie: cookie, Accept: "text/event-stream" } }, (res) => {
+    let buf = "";
+    res.setEncoding("utf8");
+    res.on("data", (chunk) => {
+      buf += chunk;
+      for (let i = buf.indexOf("\n\n"); i >= 0; i = buf.indexOf("\n\n")) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        let name = "message";
+        let data = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) name = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        let parsed = data;
+        try { parsed = JSON.parse(data); } catch (e) { /* plain text */ }
+        events.push({ name, data: parsed });
+      }
+    });
+    res.on("end", () => { closed = true; });
+    res.on("error", () => { closed = true; });
+  });
+  req.on("error", () => { closed = true; });
+  req.end();
+  return {
+    events,
+    get closed() { return closed; },
+    status: () => events.length,
+    // The first event from index "from" on that the test accepts, or null after ms.
+    async waitFor(pred, ms, from) {
+      const end = Date.now() + (ms || 10000);
+      for (;;) {
+        for (let i = from || 0; i < events.length; i++) if (pred(events[i])) return events[i];
+        if (Date.now() > end) return null;
+        await sleep(50);
+      }
+    },
+    close: () => { try { req.destroy(); } catch (e) { /* closing */ } },
+  };
+}
 
 // ---------- the fake model server (OpenAI-style) ----------
 
@@ -73,14 +143,26 @@ function fakeServer(port) {
         chatRequests++;
         let parsed = {};
         try { parsed = JSON.parse(body); } catch (e) { /* answered below */ }
-        const last = ((parsed.messages || []).slice(-1)[0] || {}).content;
+        const lastMsg = (parsed.messages || []).slice(-1)[0] || {};
+        const last = lastMsg.content;
         const text = typeof last === "string" ? last : JSON.stringify(last);
         const cut = /cut ?off/i.test(text);
         const long = /longpara/i.test(text); // one very tall paragraph, with a word at its very end
+        const phone = /from the phone/i.test(text) && lastMsg.role === "user"; // a message sent from the paired phone
+        const askTool = lastMsg.role === "user" && /toolcall/i.test(text); // answered with a call of read_file
+        const afterTool = lastMsg.role === "tool"; // the result of that call is in
         if (parsed.stream === false) return json(200, { choices: [{ message: { role: "assistant", content: "A title" }, finish_reason: "stop" }] });
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
         const send = (o) => res.write("data: " + JSON.stringify(o) + "\n\n");
-        for (const piece of cut ? ["This reply stops in the mid"] : long ? ["Start. " + "lorem ipsum dolor sit amet ".repeat(400) + "needle-at-the-bottom of one paragraph."] : REPLY) { send({ choices: [{ index: 0, delta: { content: piece } }] }); await sleep(15); }
+        if (askTool) {
+          const args = JSON.stringify({ path: path.join(filesDir, "note.txt") });
+          send({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_smoke_" + (++toolCalls), type: "function", function: { name: "read_file", arguments: args } }] } }] });
+          send({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        for (const piece of afterTool ? ["The note was handled: smoke-note-seen."] : phone ? ["The phone message arrived, ", "and this is the reply for it."] : cut ? ["This reply stops in the mid"] : long ? ["Start. " + "lorem ipsum dolor sit amet ".repeat(400) + "needle-at-the-bottom of one paragraph."] : REPLY) { send({ choices: [{ index: 0, delta: { content: piece } }] }); await sleep(15); }
         send({ choices: [{ index: 0, delta: {}, finish_reason: cut ? "length" : "stop" }], usage: { prompt_tokens: 12, completion_tokens: 40, total_tokens: 52 } });
         res.write("data: [DONE]\n\n");
         res.end();
@@ -173,14 +255,19 @@ const OVERFLOW = `(() => {
 // ---------- the run ----------
 
 function removeProfile() {
-  if (!keep && profile) { try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) { /* the system cleans its temp folder */ } }
+  if (!keep) for (const dir of [profile, filesDir]) if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* the system cleans its temp folder */ } }
 }
 
 async function main() {
   const electron = require("electron"); // the path of the binary, when required from Node
   profile = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-profile-"));
+  // The model may read this one folder (asking each time), so that a tool card can be answered from the phone.
+  filesDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-files-")));
+  fs.writeFileSync(path.join(filesDir, "note.txt"), "hello from the smoke file\n");
+  fs.writeFileSync(path.join(profile, "file-access.json"), JSON.stringify({ enabled: true, ask: true, roots: [filesDir] }));
   const debugPort = await freePort();
   const modelPort = await freePort();
+  const remotePort = await freePort();
   const model = await fakeServer(modelPort);
   const env = Object.assign({}, process.env, { LLMCHAT_USER_DATA: profile, LLMCHAT_NO_GPU: "1" });
   delete env.ELECTRON_RUN_AS_NODE;
@@ -225,7 +312,7 @@ async function main() {
     check("no script errors at start", c.problems.length === 0, c.problems);
 
     // The scripts are all there.
-    const missing = await c.ev("['FindBar','HtmlExport','Compare','HotkeyUI'].filter((n) => typeof window[n] === 'undefined')");
+    const missing = await c.ev("['FindBar','HtmlExport','Compare','HotkeyUI','Remote'].filter((n) => typeof window[n] === 'undefined')");
     check("the page modules are loaded", missing.length === 0, missing);
     await c.shot("01-start");
 
@@ -314,6 +401,7 @@ async function main() {
     await c.waitFor("!document.getElementById('settingsOverlay').classList.contains('hidden')", "Settings");
     await sleep(300);
     check("Settings has the shortcut section", await c.ev("!!document.getElementById('hotkeyInput') && !!document.getElementById('hotkeyClear')"));
+    check("Settings has the Remote control section, off", await c.ev("!!document.getElementById('remoteOn') && document.getElementById('remoteOn').checked === false && !!document.getElementById('remotePair')"));
     await c.shot("07-settings");
     for (const width of [900, 720]) {
       await c.send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
@@ -353,6 +441,115 @@ async function main() {
     } else {
       info("(text size keys: not tested here - the protocol's key events do not pass through the main process's key hook; see test/main-extras.test.js)");
     }
+
+    // Remote control: a phone, paired and driven over real HTTP against the real window. The tool card
+    // is the one the window shows, and it is answered from the phone.
+    const rp = remotePort;
+    const off = await c.ev("window.api.remote.get()");
+    const closedBefore = await rq(rp, "GET", "/");
+    check("remote control is off until it is turned on, and nothing listens", off && off.enabled === false && closedBefore.status === 0 && closedBefore.error === "ECONNREFUSED", { off, closedBefore: closedBefore.error });
+    const on = await c.ev("window.api.remote.set({ enabled: true, port: " + rp + " })");
+    check("turning it on starts the server on this PC's loopback address only", !!on && on.enabled === true && on.running === true && !on.error && JSON.stringify(on.urls) === JSON.stringify(["http://127.0.0.1:" + rp + "/"]), on);
+    const page = await rq(rp, "GET", "/");
+    check("the phone page is served, with a strict content policy", page.status === 200 && /id="pairForm"/.test(page.text) && /default-src 'none'/.test(page.headers["content-security-policy"] || "") && page.headers["cache-control"] === "no-store", { status: page.status, csp: page.headers["content-security-policy"] });
+    check("an unpaired browser is told it is not paired", /"paired":\s*false/.test((await rq(rp, "GET", "/api/session")).text));
+    check("a request under another host name is refused (DNS rebinding)", (await rq(rp, "GET", "/", { host: "evil.example" })).status === 421);
+    check("the live stream needs a key", (await rq(rp, "GET", "/api/events")).status === 401);
+    const H = { "X-LLMChat": "1", Origin: "http://127.0.0.1:" + rp, "Content-Type": "application/json" };
+    check("a post without the page's own header is refused", (await rq(rp, "POST", "/api/pair", { headers: { "Content-Type": "application/json" }, body: { code: "AAAAAAAA", name: "x" } })).status === 403);
+    check("a post from another web site is refused", (await rq(rp, "POST", "/api/pair", { headers: Object.assign({}, H, { Origin: "http://evil.example" }), body: { code: "AAAAAAAA", name: "x" } })).status === 403);
+
+    // Pair the first phone: it may allow tools, not commands.
+    const pr = await c.ev("window.api.remote.pair({ tools: true, commands: false })");
+    const code = pr && pr.pairing && pr.pairing.code;
+    check("Pair a device makes a code", typeof code === "string" && code.replace(/[^A-Za-z0-9]/g, "").length === 8, pr);
+    const paired = await rq(rp, "POST", "/api/pair", { headers: H, body: { code: String(code).toLowerCase(), name: "Smoke phone" } });
+    const setCookie = (paired.headers["set-cookie"] || [])[0] || "";
+    check("the code pairs the phone; its key is an HttpOnly, SameSite=Strict cookie", paired.status === 200 && /HttpOnly/i.test(setCookie) && /SameSite=Strict/i.test(setCookie), { status: paired.status, setCookie });
+    const ck = setCookie.split(";")[0];
+    check("the same code does not work a second time", (await rq(rp, "POST", "/api/pair", { headers: H, body: { code, name: "Again" } })).status === 403);
+    const asPhone = (cookie) => (body) => rq(rp, "POST", "/api/cmd", { headers: Object.assign({ Cookie: cookie }, H), body });
+    const cmd = asPhone(ck);
+
+    const live = sseOpen(rp, ck);
+    const first = await live.waitFor((e) => e.name === "view" && e.data && e.data.kind === "full", 10000);
+    check("the phone's stream starts with the chats and the model", !!first && Array.isArray(first.data.chats) && first.data.chats.length >= 1 && first.data.status && first.data.status.model === "smoke-model" && first.data.status.connected === true, first && first.data && first.data.status);
+    const hello = live.events.find((e) => e.name === "hello");
+    check("and says what this device may do", !!hello && hello.data.device && hello.data.device.tools === true && hello.data.device.commands === false, hello && hello.data);
+
+    // A message from the phone is written by the window, and both see the reply.
+    const from = live.events.length;
+    const sent = await cmd({ cmd: "send", text: "Please answer this message from the phone." });
+    check("a message sent from the phone is accepted", sent.status === 200 && /"ok":\s*true/.test(sent.text), sent.text);
+    await c.waitFor("[...document.querySelectorAll('.msg.user')].some((m) => /from the phone/.test(m.textContent)) && [...document.querySelectorAll('.msg.assistant')].some((m) => /reply for it/.test(m.textContent)) && !document.querySelector('.msg.streaming') && !document.getElementById('stopBtn').offsetParent", "the phone's message to be answered in the window");
+    check("the window shows the phone's message and its reply", true);
+    const reply = await live.waitFor((e) => e.name === "view" && JSON.stringify(e.data).includes("reply for it"), 10000, from);
+    check("the phone sees the reply too", !!reply);
+    const finished = await live.waitFor((e) => e.name === "view" && e.data && e.data.status && e.data.status.generating === false, 10000, live.events.indexOf(reply));
+    check("and that the model has finished", !!finished);
+
+    // A tool the model calls: the card is in the window and on the phone; Allow from the phone runs it.
+    const fromTool = live.events.length;
+    await cmd({ cmd: "send", text: "Please do a toolcall for the note." });
+    const askEv = await live.waitFor((e) => e.name === "view" && e.data && e.data.ask && e.data.ask.callId, 15000, fromTool);
+    const ask = askEv && askEv.data.ask;
+    check("a tool the model calls shows up on the phone as a card", !!ask && ask.kind === "read" && /note\.txt/.test(JSON.stringify(ask)), ask);
+    check("and is the card the window shows", await c.ev("!!document.querySelector('.fa-card-read')"));
+    await sleep(900); // the window's own wait before a card can be answered
+    const wrong = await cmd({ cmd: "answer", callId: "not-this-one", choice: "once" });
+    check("an answer for a card that is not open is refused", wrong.status === 409, wrong.text);
+    const allowed = await cmd({ cmd: "answer", callId: ask && ask.callId, choice: "once" });
+    check("Allow from the phone is accepted", allowed.status === 200 && /"ok":\s*true/.test(allowed.text), allowed.text);
+    const handled = await live.waitFor((e) => e.name === "view" && JSON.stringify(e.data).includes("smoke-note-seen"), 15000, fromTool);
+    check("the tool ran and the model's answer reaches the phone", !!handled);
+    await c.waitFor("!document.querySelector('.msg.streaming') && !document.querySelector('.fa-card') && !document.getElementById('stopBtn').offsetParent", "the tool turn to end");
+    check("the card is gone from the window", true);
+    check("the phone is told the card is closed", live.events.slice(fromTool).some((e) => e.name === "view" && e.data && e.data.ask === null));
+
+    // A second phone, paired without the tools permission, cannot allow anything; the PC can.
+    const pr2 = await c.ev("window.api.remote.pair({ tools: false, commands: false })");
+    const paired2 = await rq(rp, "POST", "/api/pair", { headers: H, body: { code: pr2.pairing.code, name: "Chat-only phone" } });
+    const ck2 = ((paired2.headers["set-cookie"] || [])[0] || "").split(";")[0];
+    const cmd2 = asPhone(ck2);
+    const live2 = sseOpen(rp, ck2);
+    await live2.waitFor((e) => e.name === "view" && e.data && e.data.kind === "full", 10000);
+    const from2 = live2.events.length;
+    await cmd2({ cmd: "send", text: "Please do a toolcall again." });
+    const ask2 = await live2.waitFor((e) => e.name === "view" && e.data && e.data.ask && e.data.ask.callId, 15000, from2);
+    await sleep(900);
+    const refused = await cmd2({ cmd: "answer", callId: ask2 && ask2.data.ask.callId, choice: "once" });
+    check("a phone paired without the tools permission cannot allow a tool", refused.status === 403, refused.text);
+    check("and the card is still open for the PC", await c.ev("!!document.querySelector('.fa-card-read')"));
+    await c.ev("[...document.querySelectorAll('.fa-card-btns button')].find((b) => b.textContent.trim() === 'Deny').click()");
+    await c.waitFor("!document.querySelector('.msg.streaming') && !document.querySelector('.fa-card') && !document.getElementById('stopBtn').offsetParent", "the denied tool turn to end");
+    check("Deny on the PC closes it", true);
+
+    // The devices are listed in Settings, and fit at the narrowest window.
+    await c.ev("document.getElementById('settingsBtn').click()");
+    await c.waitFor("!document.getElementById('settingsOverlay').classList.contains('hidden') && document.querySelectorAll('#remoteDevices .rc-device').length === 2", "the paired devices in Settings");
+    check("Settings lists both paired phones", true);
+    await c.ev("document.getElementById('remoteSection').scrollIntoView({ block: 'start' })");
+    await sleep(200);
+    await c.shot("08-remote-settings");
+    await c.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 700, deviceScaleFactor: 1, mobile: false });
+    await sleep(250);
+    const ro = await c.ev(OVERFLOW);
+    check("Settings with remote control on fits at 720 px", ro.page <= 1 && ro.bad.length === 0, ro);
+    await c.send("Emulation.clearDeviceMetricsOverride");
+    await c.ev("document.getElementById('settingsDone').click()");
+    await sleep(200);
+
+    // Removing the devices ends their access at once; turning it off closes the port.
+    await c.ev("window.api.remote.revokeAll()");
+    const gone = await rq(rp, "GET", "/api/events", { headers: { Cookie: ck } });
+    check("removing the devices ends their keys at once", gone.status === 401, gone.status);
+    await sleep(500);
+    check("and cuts their live streams", live.closed && live2.closed);
+    live.close();
+    live2.close();
+    await c.ev("window.api.remote.set({ enabled: false })");
+    const shut = await rq(rp, "GET", "/");
+    check("turning it off closes the port", shut.status === 0 && shut.error === "ECONNREFUSED", shut.error);
 
     check("no script errors during the run", c.problems.length === 0, c.problems);
   } finally {

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Local LLM Chat</title>
+  <link rel="stylesheet" href="phone.css" />
+</head>
+<body>
+  <div id="pairView" class="view" hidden>
+    <form id="pairForm" autocomplete="off">
+      <h1>Local LLM Chat</h1>
+      <p>This is the remote control of the app on your PC. On the PC, open Settings &gt; Remote control, press <b>Pair a device</b>, and type the code it shows.</p>
+      <input id="pairCode" type="text" inputmode="text" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="12" placeholder="XXXX-XXXX" aria-label="Pairing code" />
+      <button id="pairBtn" type="submit">Pair this device</button>
+      <p id="pairErr" role="alert"></p>
+    </form>
+  </div>
+
+  <div id="chatView" class="view" hidden>
+    <div id="scrim"></div>
+    <aside id="side" aria-label="Chats">
+      <div class="side-top">
+        <button id="newBtn" type="button">+ New chat</button>
+        <input id="filter" type="search" placeholder="Search chats" aria-label="Search chats" dir="auto" />
+      </div>
+      <div id="chats"></div>
+      <div class="side-foot">
+        <span id="deviceName"></span>
+        <button id="forgetBtn" type="button">Sign out this device</button>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <button id="menuBtn" type="button" aria-label="Chats">&#9776;</button>
+        <div class="titles">
+          <div id="title" dir="auto">Chats</div>
+          <div id="sub"></div>
+        </div>
+      </header>
+      <div id="banner" hidden></div>
+      <div id="msgs"></div>
+      <div id="ask" hidden></div>
+      <form id="composer">
+        <textarea id="input" rows="1" dir="auto" placeholder="Message" aria-label="Message"></textarea>
+        <button id="sendBtn" type="submit">Send</button>
+        <button id="stopBtn" type="button" hidden>Stop</button>
+      </form>
+    </main>
+  </div>
+
+  <div id="toast" role="status" hidden></div>
+  <script src="markdown.js"></script>
+  <script src="phone.js"></script>
+</body>
+</html>

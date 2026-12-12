@@ -32,6 +32,8 @@ const sampling = require("./sampling");
 // Text size (Ctrl+plus, Ctrl+minus, Ctrl+0) and the key combination that brings the window up from anywhere.
 const zoom = require("./zoom");
 const { createHotkey } = require("./hotkey");
+// Remote control: a paired phone watches and drives this window (remote.js; remote-bridge.js is the page's end).
+const { createRemote } = require("./remote");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -195,10 +197,12 @@ function createWindow() {
   // did-navigate, once a new page is in, also catches anything the old one started meanwhile.
   const wc = mainWindow.webContents;
   wc.on("did-start-navigation", (details) => {
+    if (details && details.isMainFrame && !details.isSameDocument) remoteGone(); // REMOTE: the page that answered the phone is going
     if (details && details.isMainFrame && !details.isSameDocument && !details.initiator) stopEverything();
   });
   wc.on("did-navigate", () => { stopEverything(); });
   wc.on("render-process-gone", (_e, details) => {
+    remoteGone();
     stopEverything();
     recoverPage(details);
   });
@@ -236,6 +240,7 @@ function createWindow() {
   mainWindow.on("unmaximize", saveState);
   mainWindow.on("closed", () => {
     mainWindow = null;
+    remoteGone();
     stopEverything();
   });
 }
@@ -940,6 +945,70 @@ const hotkey = createHotkey({
 });
 ipcMain.handle("hotkey:get", () => hotkey.state());
 ipcMain.handle("hotkey:set", (_e, accelerator) => hotkey.set(accelerator));
+
+// ---------- remote control ----------
+
+// The window answers the commands a phone sends (remote-bridge.js): each goes to it as remote:cmd with
+// an id, and its remote:reply with that id is the answer. Only the app's own window is listened to.
+const remoteWaits = new Map(); // command id -> { resolve, reject, timer }
+let remoteSeq = 0;
+const fromAppWindow = (e) => !!(mainWindow && !mainWindow.isDestroyed() && e && e.sender === mainWindow.webContents);
+const remote = createRemote({
+  file: path.join(app.getPath("userData"), "remote.json"),
+  dir: __dirname,
+  version: typeof app.getVersion === "function" ? app.getVersion() : "",
+  bridge: {
+    send(msg, ms) {
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) return Promise.reject(new Error("no window"));
+      const id = ++remoteSeq;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { remoteWaits.delete(id); reject(new Error("timeout")); }, ms);
+        remoteWaits.set(id, { resolve, reject, timer });
+        // The command's own id can never be replaced by a field of msg. "by" is when the phone stops waiting: a command that
+        // reaches the window later is not carried out (the phone was told it did not work, and may send it again).
+        mainWindow.webContents.send("remote:cmd", Object.assign({}, msg, { id, by: Date.now() + ms }));
+      });
+    },
+    // How many phones are connected: the page publishes what they see only while there are some. A
+    // window hidden in the tray is not slowed down while one is watching.
+    clients(n) {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const wc = mainWindow.webContents;
+      try { if (typeof wc.setBackgroundThrottling === "function") wc.setBackgroundThrottling(n === 0); } catch (err) { /* only a slower update */ }
+      if (!wc.isLoading()) wc.send("remote:clients", { n });
+    },
+  },
+  onChange: (st) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) mainWindow.webContents.send("remote:state", st);
+  },
+});
+// The page is reloading, crashed or closed: what a phone asked for will not be answered, and it is told.
+function remoteGone() {
+  for (const [id, w] of remoteWaits) { clearTimeout(w.timer); w.reject(new Error("no window")); remoteWaits.delete(id); }
+  remote.rendererUp(false);
+}
+ipcMain.handle("remote:get", (e) => (fromAppWindow(e) ? remote.state() : null));
+ipcMain.handle("remote:set", (e, patch) => (fromAppWindow(e) ? remote.set(patch) : null));
+ipcMain.handle("remote:pair", (e, o) => (fromAppWindow(e) ? remote.startPairing(o) : { ok: false }));
+ipcMain.handle("remote:cancel-pair", (e) => (fromAppWindow(e) ? remote.cancelPairing() : null));
+ipcMain.handle("remote:revoke", (e, id) => (fromAppWindow(e) ? remote.revoke(id) : null));
+ipcMain.handle("remote:revoke-all", (e) => (fromAppWindow(e) ? remote.revokeAll() : null));
+ipcMain.on("remote:ready", (e) => {
+  if (!fromAppWindow(e)) return;
+  remote.rendererUp(true);
+  // The page says this while its scripts are still loading, when the count made above is not sent (isLoading): a phone that
+  // was connected before a reload would be left on its old view. This page is listening now.
+  try { e.sender.send("remote:clients", { n: remote.state().clients }); } catch (err) { /* the page is gone */ }
+});
+ipcMain.on("remote:publish", (e, view) => { if (fromAppWindow(e)) remote.publish(view); });
+ipcMain.on("remote:reply", (e, r) => {
+  if (!fromAppWindow(e) || !r || typeof r !== "object") return;
+  const w = remoteWaits.get(r.id);
+  if (!w) return;
+  clearTimeout(w.timer);
+  remoteWaits.delete(r.id);
+  w.resolve({ ok: r.ok === true, error: typeof r.error === "string" ? r.error : "" });
+});
 const INDICATOR_KEYS = ["tray", "keepRunning", "gpuRouting", "gpuIdle", "vramWarnMiB", "notices"];
 ipcMain.handle("indicator:get", () => indicator.snapshot());
 ipcMain.handle("indicator:set", (_e, patch) => {
@@ -1018,6 +1087,7 @@ app.whenReady().then(() => {
   });
   setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
   hotkey.start();
+  remote.start().catch(() => {}); // off until it is turned on in Settings
   // The icon in the tray. A copy started hidden (with Windows) has no window until it is clicked;
   // when the icon cannot be there (switched off, the separate LLM Tray program runs, no model in
   // launchers.json) the window is shown after all, so that the app is never invisible.
@@ -1049,6 +1119,7 @@ app.on("before-quit", (e) => {
     sweepLibraryCopies({ all: true }); // the quit goes ahead: no library call is left to need its copy
     try { indicator.dispose(); } catch (err) { /* the icon goes with the process */ }
     try { hotkey.dispose(); } catch (err) { /* so does the shortcut */ }
+    remote.dispose().catch(() => {});
     return;
   }
   e.preventDefault();
