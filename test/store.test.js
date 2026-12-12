@@ -7,7 +7,8 @@ const path = require("path");
 const { createStore, DAILY_KEEP, SHRINK_KEEP } = require("../store");
 const DataIO = require("../dataio");
 
-function tmp() { return fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-store-")); }
+// The real path of the temp folder: on a Mac os.tmpdir() is a link (/var is /private/var).
+function tmp() { return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-store-"))); }
 function clockAt(iso) { const c = { t: new Date(iso) }; c.now = () => new Date(c.t); return c; }
 const chat = (id, n) => ({ id, title: "Chat " + id, messages: Array.from({ length: n || 1 }, (_, i) => ({ role: "user", content: "message " + i + " " + "x".repeat(50) })) });
 const list = (...cs) => JSON.stringify(cs);

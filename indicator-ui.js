@@ -2,28 +2,46 @@
 // Settings > Local models > Status icon: the options of the icon in the system tray (indicator.js
 // does the work in the main process; this only shows the options and sends the change). Nothing
 // is saved here: the main process keeps them in indicator.json.
+//
+// On a Mac the same section says "menu bar" for "system tray", leaves out the graphics rows (an
+// element with data-os="win32" is hidden there) and has the words of MAC_TEXT in the elements that
+// carry data-os-text. The text of those elements is the Windows text until a Mac asks for the other.
 (function () {
   const api = window.api && window.api.indicator;
   const card = document.getElementById("settingsCard");
   const doneRow = card && card.querySelector(".btnrow.end");
   if (!api || !card || !doneRow) return;
 
+  // The words that differ on a Mac, by the data-os-text of the element that holds them.
+  const MAC_TEXT = {
+    title: "Status icon in the menu bar",
+    tray: "Show the status icon in the menu bar",
+    login: "Open at login (installed app only)",
+    notices: "Show desktop notices (model loaded, server stopped)",
+    legend: "The icon: a ring = stopped, a half-filled ring = loading, a green disc = ready (a white dot while it answers), a red triangle = something else uses the port. Click it for the models of launchers.json. Desktop notices need the signed app and your permission (System Settings > Notifications); the newest one is also the first line of the icon's menu.",
+  };
+  const APPROVE = "Approve it in System Settings > General > Login Items.";
+  // Read when it is needed: the page's Platform can be set after this file has run (as a test does).
+  const isMac = (s) => { const P = window.Platform || null; return P ? !!P.isMac : !!(s && s.platform === "darwin"); };
+
   const sec = document.createElement("div");
   sec.className = "upd-section";
   sec.id = "indicatorSection";
   sec.innerHTML =
-    '<div class="upd-title">Status icon in the system tray</div>' +
+    '<div class="upd-title" data-os-text="title">Status icon in the system tray</div>' +
     '<p class="upd-text" id="indStatus"></p>' +
-    '<label class="idle-row"><input type="checkbox" id="indTray" /> Show the status icon in the system tray</label>' +
-    '<label class="idle-row"><input type="checkbox" id="indKeep" /> Keep running in the tray when the window is closed</label>' +
-    '<label class="idle-row"><input type="checkbox" id="indLogin" /> Start with Windows, hidden in the tray (installed app only)</label>' +
-    '<label class="idle-row"><input type="checkbox" id="indNotices" /> Show desktop notices (model loaded, server stopped, memory warning)</label>' +
-    '<label class="idle-row"><input type="checkbox" id="indGpu" /> Move new apps to the Intel GPU while the model runs</label>' +
-    '<label class="idle-row">When the model is stopped, new apps may use <select id="indIdle">' +
+    '<label class="idle-row"><input type="checkbox" id="indTray" /> <span data-os-text="tray">Show the status icon in the system tray</span></label>' +
+    '<label class="idle-row" data-os="win32"><input type="checkbox" id="indKeep" /> Keep running in the tray when the window is closed</label>' +
+    '<label class="idle-row"><input type="checkbox" id="indLogin" /> <span data-os-text="login">Start with Windows, hidden in the tray (installed app only)</span></label>' +
+    '<p class="upd-text hidden" id="indLoginNote"></p>' +
+    '<label class="idle-row"><input type="checkbox" id="indNotices" /> <span data-os-text="notices">Show desktop notices (model loaded, server stopped, memory warning)</span></label>' +
+    '<p class="upd-text hidden" id="indLast"></p>' +
+    '<label class="idle-row" data-os="win32"><input type="checkbox" id="indGpu" /> Move new apps to the Intel GPU while the model runs</label>' +
+    '<label class="idle-row" data-os="win32">When the model is stopped, new apps may use <select id="indIdle">' +
     '<option value="Nvidia">the NVIDIA GPU</option><option value="Auto">the GPU Windows picks</option></select></label>' +
-    '<p class="upd-text">This changes NVIDIA\'s global "Preferred graphics processor" (as NVIDIA Control Panel does) while the icon is shown, so that the card\'s memory is the model\'s. Only apps started after a change are affected; the model itself is not. It is off until you tick it.</p>' +
-    '<label class="idle-row">Warn when GPU memory rises by <input type="number" id="indVram" min="0" max="100000" step="100" /> MB while the model is ready (0 = off)</label>' +
-    '<p class="upd-text">The icon: grey ring = stopped, amber = loading, green = ready (a white dot while it answers), red = something else uses the port. Click it for the models of launchers.json. It stays off while the separate LLM Tray program runs.</p>';
+    '<p class="upd-text" data-os="win32">This changes NVIDIA\'s global "Preferred graphics processor" (as NVIDIA Control Panel does) while the icon is shown, so that the card\'s memory is the model\'s. Only apps started after a change are affected; the model itself is not. It is off until you tick it.</p>' +
+    '<label class="idle-row" data-os="win32">Warn when GPU memory rises by <input type="number" id="indVram" min="0" max="100000" step="100" /> MB while the model is ready (0 = off)</label>' +
+    '<p class="upd-text" data-os-text="legend">The icon: grey ring = stopped, amber = loading, green = ready (a white dot while it answers), red = something else uses the port. Click it for the models of launchers.json. It stays off while the separate LLM Tray program runs.</p>';
   card.insertBefore(sec, doneRow);
 
   const $ = (id) => sec.querySelector("#" + id);
@@ -44,8 +62,17 @@
     $("indLogin").disabled = !s.packaged;
     $("indKeep").disabled = !c.tray;
     $("indGpu").disabled = !s.supported;
+    const mac = isMac(s);
+    for (const el of sec.querySelectorAll('[data-os="win32"]')) el.classList.toggle("hidden", mac);
+    if (mac) for (const el of sec.querySelectorAll("[data-os-text]")) el.textContent = MAC_TEXT[el.getAttribute("data-os-text")];
+    const approve = mac ? s.loginMessage || (s.loginItemStatus === "requires-approval" ? APPROVE : "") : "";
+    $("indLoginNote").textContent = approve;
+    $("indLoginNote").classList.toggle("hidden", !approve);
+    const last = mac && s.lastNotice ? "Last notice: " + s.lastNotice : "";
+    $("indLast").textContent = last;
+    $("indLast").classList.toggle("hidden", !last);
     let text;
-    if (!s.supported) text = "The icon is for Windows.";
+    if (!s.supported) text = mac ? "The status icon is not available on this system." : "The icon is for Windows.";
     else if (!c.tray) text = "The icon is off.";
     else if (s.blockedBy) text = "The separate LLM Tray program is running, so the icon here is off. Close it to use this one.";
     else if (!s.hasLaunchers) text = "No model is listed in launchers.json yet, so there is no icon. Use Edit launchers.json above to add one.";

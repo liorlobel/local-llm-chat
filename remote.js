@@ -21,12 +21,19 @@
 //  - The tool channels of the app (tools:run and the rest) are NOT reachable from here. A call is only
 //    ever run by the window's own turn, after the window's own approval card has been answered, here or
 //    on the PC.
+//  - On a Mac (opts.platform "darwin") it is the same server, with what only a Mac needs: the messages
+//    and the pages say Mac, a pairing code ends by the clock as well as by its timer (a Mac sleeps), a
+//    port that another program already holds on every address is noticed (BSD lets 127.0.0.1 be bound
+//    all the same), and state() tells the Settings page what could not be listened on. Everywhere else
+//    nothing is added to what state(), /api/session and the live stream say.
 
 const nodeHttp = require("http");
 const nodeFs = require("fs");
 const nodePath = require("path");
 const nodeOs = require("os");
 const nodeCrypto = require("crypto");
+const nodeNet = require("net");
+const nodeChild = require("child_process");
 
 const DEFAULT_PORT = 8731;
 const PORT_MIN = 1024;
@@ -78,6 +85,10 @@ const SECURITY = {
   "Cache-Control": "no-store",
 };
 const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const LSOF = "/usr/sbin/lsof"; // where every Mac has it (an app started from the Dock has no /usr/sbin in its PATH)
+const WHO_MS = 1000;           // how long the name of the program that holds a port may take
+const PROBE_MS = 300;          // how long a connection to our own port may take before nothing is taken to answer
+const TAILSCALE_ULA = /^fd7a:115c:a1e0:/i; // the first 48 bits of the IPv6 address every Tailscale node has
 
 // The Tailscale range: 100.64.0.0/10.
 function isTailnetV4(a) {
@@ -91,6 +102,33 @@ function isTailnetV4(a) {
 function cleanName(v) {
   const s = typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f<>]/g, " ").replace(/\s+/g, " ").trim() : "";
   return s.slice(0, LIMITS.nameMax) || "Phone";
+}
+
+// The program that listens on a port, as "node, pid 123", from the output of lsof -F pc (one "p" line, then
+// its "c" line, for each process); "" when it says nothing.
+function parseLsof(text) {
+  let pid = "";
+  for (const line of String(text || "").split("\n")) {
+    if (line[0] === "p") pid = line.slice(1).trim();
+    else if (line[0] === "c" && pid) return line.slice(1).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 40) + ", pid " + pid;
+  }
+  return "";
+}
+// lsof is best effort: not there, no answer in a second, or nobody found is the same as not knowing.
+function lsofWho(port) {
+  return new Promise((resolve) => {
+    nodeChild.execFile(LSOF, ["-nP", "-iTCP:" + port, "-sTCP:LISTEN", "-Fpc"], { timeout: WHO_MS, windowsHide: true }, (err, out) => resolve(err ? "" : parseLsof(out)));
+  });
+}
+// True when something accepts a connection on 127.0.0.1:port.
+function answers(port) {
+  return new Promise((resolve) => {
+    const s = nodeNet.connect({ host: "127.0.0.1", port });
+    const done = (v) => { s.destroy(); resolve(v); };
+    s.setTimeout(PROBE_MS, () => done(false));
+    s.once("connect", () => done(true));
+    s.once("error", () => done(false));
+  });
 }
 
 // "k7qm 4txp" -> "K7QM4TXP"
@@ -125,7 +163,8 @@ function cleanConfig(j) {
 }
 
 // opts: { file, dir, version, bridge: { send(msg, ms) -> Promise<reply>, clients(n) }, onChange(state),
-//         fs, http, os, crypto, now }
+//         fs, http, os, crypto, now, platform, who(port) -> Promise<"program, pid 1"> }
+// platform is read when the remote is made (process.platform unless given); who is for a Mac, where it is lsof unless given.
 function createRemote(opts) {
   const io = opts.fs || nodeFs;
   const httpMod = opts.http || nodeHttp;
@@ -137,10 +176,15 @@ function createRemote(opts) {
   const version = String(opts.version || "");
   const bridge = opts.bridge || { send: () => Promise.reject(new Error("no window")), clients: () => {} };
   const onChange = typeof opts.onChange === "function" ? opts.onChange : () => {};
+  const platform = typeof opts.platform === "string" && opts.platform ? opts.platform : process.platform;
+  const mac = platform === "darwin";
+  const host = mac ? "Mac" : "PC"; // what a phone is told this computer is
+  const whoIs = typeof opts.who === "function" ? opts.who : mac ? lsofWho : null;
 
   let cfg = cleanConfig(null);
   const servers = new Map();  // address -> { srv, port, sockets }
   let error = "";
+  const bindFails = new Map(); // address -> why the last listen on it failed (shown on a Mac)
   let pairing = null;         // { code, expires, tools, commands, tries }
   let pairTimer = null;
   const streams = new Set();  // { res, id }
@@ -187,25 +231,44 @@ function createRemote(opts) {
 
   // The address of the Tailscale interface (named Tailscale on Windows, tailscale0 on Linux, utunN on a Mac). An address in
   // 100.64.0.0/10 on any other interface (a mobile network's carrier-grade NAT, say) is not a private network of this person's.
+  // (Every VPN on a Mac is a utunN, and some of them hand out 100.64.0.0/10 too: Cloudflare WARP gives each device an address in
+  // 100.96.0.0/12, which the other devices of its organisation can reach. So on a Mac only an address with Tailscale's own IPv6
+  // address on the same interface, "confirmed", is listened on, and Settings says why for any other. Elsewhere, as it has always
+  // been, the name of the interface and the range decide.)
   const isTailscaleIf = (name) => /tailscale/i.test(String(name)) || /^utun\d+$/.test(String(name));
-  function tailnetAddrs() {
+  function tailnetInfo() {
     const out = [];
     let nets = {};
     try { nets = osMod.networkInterfaces() || {}; } catch (e) { nets = {}; }
     for (const [name, list] of Object.entries(nets)) {
       if (!isTailscaleIf(name)) continue;
+      const confirmed = (list || []).some((n) => n && (n.family === "IPv6" || n.family === 6) && TAILSCALE_ULA.test(String(n.address)));
       for (const n of list || []) {
-        if (n && (n.family === "IPv4" || n.family === 4) && !n.internal && isTailnetV4(n.address) && !out.includes(n.address)) out.push(n.address);
+        if (n && (n.family === "IPv4" || n.family === 4) && !n.internal && isTailnetV4(n.address) && !out.some((x) => x.address === n.address)) out.push({ address: n.address, name, confirmed });
       }
     }
     return out;
   }
+  const tailnetAddrs = () => tailnetInfo().filter((t) => !mac || t.confirmed).map((t) => t.address);
   const wanted = () => ["127.0.0.1"].concat(cfg.reach === "private" ? tailnetAddrs() : []);
   const liveCount = (id) => { let n = 0; for (const s of streams) if (s.id === id) n++; return n; };
   const publicDevice = (d) => ({ id: d.id, name: d.name, createdAt: d.createdAt, lastSeen: d.lastSeen, tools: d.tools, commands: d.commands, online: liveCount(d.id) > 0 });
 
+  // One sentence for each address that could not be listened on, and for each one that may not be Tailscale's (and is left alone).
+  function warnings() {
+    const out = [];
+    for (const [addr, why] of bindFails) out.push("Could not listen on " + addr + ":" + cfg.port + " (" + why + "). It is tried again every 20 seconds.");
+    if (cfg.reach === "private") {
+      for (const t of tailnetInfo()) {
+        if (!t.confirmed) out.push(t.address + " (" + t.name + ") has no Tailscale IPv6 address (fd7a:115c:a1e0::), so it may belong to another VPN, and the app does not listen on it.");
+      }
+    }
+    return out;
+  }
+
   function state() {
-    return {
+    expireCode();
+    const s = {
       enabled: cfg.enabled,
       reach: cfg.reach,
       port: cfg.port,
@@ -218,6 +281,8 @@ function createRemote(opts) {
       clients: streams.size,
       up,
     };
+    if (mac) { s.platform = platform; s.warnings = warnings(); }
+    return s;
   }
   function changed() { try { onChange(state()); } catch (e) { /* the Settings page is not worth a crash */ } }
 
@@ -422,7 +487,7 @@ function createRemote(opts) {
     const gone = () => { if (streams.delete(s)) streamsChanged(); };
     req.on("close", gone);
     res.on("close", gone);
-    sseRaw(s, "hello", JSON.stringify({ up, version, device: { name: d.name, tools: d.tools, commands: d.commands } }));
+    sseRaw(s, "hello", JSON.stringify(Object.assign({ up, version, device: { name: d.name, tools: d.tools, commands: d.commands } }, mac ? { host } : null)));
     streamsChanged();
   }
 
@@ -469,7 +534,7 @@ function createRemote(opts) {
     if (!b || typeof b !== "object" || Array.isArray(b)) return fail(res, 400, "That is not a command.");
     const msg = cleanCommand(b);
     if (!msg) return fail(res, 400, "That command is not understood.");
-    if (!up) return fail(res, 503, "The app window is not open on the PC.");
+    if (!up) return fail(res, 503, "The app window is not open on the " + host + ".");
     if (msg.cmd === "answer") {
       // The card must be the one the window shows now, and the device must be allowed to answer its kind.
       if (!ask || ask.callId !== msg.callId) return fail(res, 409, "That question is no longer open.");
@@ -477,8 +542,8 @@ function createRemote(opts) {
       // anything this code does not know, needs the stronger permission.
       if (TOOL_KINDS.has(ask.kind) ? !d.tools : !d.commands) {
         return fail(res, 403, ask.kind === "shell"
-          ? "This device may not run commands. Allow it when pairing on the PC, or answer on the PC."
-          : "This device may not allow tool calls. Allow it when pairing on the PC, or answer on the PC.");
+          ? "This device may not run commands. Allow it when pairing on the " + host + ", or answer on the " + host + "."
+          : "This device may not allow tool calls. Allow it when pairing on the " + host + ", or answer on the " + host + ".");
       }
       msg.kind = ask.kind; // the window checks it is still this kind of card
     }
@@ -501,6 +566,13 @@ function createRemote(opts) {
   function clearPairing() {
     pairing = null;
     if (pairTimer) { clearTimeout(pairTimer); pairTimer = null; }
+  }
+  // A code lives five minutes, but its timer stops while a Mac sleeps (pair() has always looked at the clock too): on a
+  // Mac the clock ends it here as well, so that Settings does not show a code that no longer works. true when it ended now.
+  function expireCode() {
+    if (!mac || !pairing || now() <= pairing.expires) return false;
+    clearPairing();
+    return true;
   }
 
   function startPairing(o) {
@@ -528,7 +600,7 @@ function createRemote(opts) {
     const p = pairing;
     if (!p || now() > p.expires) {
       // Nothing is open, so there is nothing to guess: this is not counted, and cannot lock the owner's next pairing.
-      return fail(res, 403, "No pairing is open. Press Pair a device in Settings on the PC, then enter the code.");
+      return fail(res, 403, "No pairing is open. Press Pair a device in Settings on the " + host + ", then enter the code.");
     }
     const given = normalizeCode(b.code);
     const a = Buffer.from(given.padEnd(CODE_LENGTH, "-").slice(0, CODE_LENGTH));
@@ -536,7 +608,7 @@ function createRemote(opts) {
     if (!same) {
       noteFail();
       p.tries++;
-      if (p.tries >= LIMITS.pairTries) { clearPairing(); changed(); return fail(res, 403, "Too many wrong codes. Press Pair a device on the PC for a new one."); }
+      if (p.tries >= LIMITS.pairTries) { clearPairing(); changed(); return fail(res, 403, "Too many wrong codes. Press Pair a device on the " + host + " for a new one."); }
       return fail(res, 403, "That code is not right.");
     }
     if (cfg.devices.length >= LIMITS.devices) { clearPairing(); changed(); return fail(res, 409, "There are already too many paired devices."); }
@@ -568,7 +640,7 @@ function createRemote(opts) {
       if (p === "/api/session") {
         const d = deviceOf(req);
         if (d) touch(d);
-        return json(res, 200, { app: "Local LLM Chat", version, paired: !!d, up, device: d ? { name: d.name, tools: d.tools, commands: d.commands } : null },
+        return json(res, 200, Object.assign({ app: "Local LLM Chat", version, paired: !!d, up, device: d ? { name: d.name, tools: d.tools, commands: d.commands } : null }, mac ? { host } : null),
           !d && hadCookie(req) ? { "Set-Cookie": cookieOf("", req, 0) } : null);
       }
       if (p === "/api/events") return events(req, res);
@@ -596,7 +668,23 @@ function createRemote(opts) {
 
   // ---------- listening ----------
 
-  function listenOn(addr) {
+  // "Port N is in use by another program", and which one when it can be found out (a Mac, through lsof).
+  async function inUseText() {
+    let who = "";
+    if (whoIs) {
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(() => resolve(""), WHO_MS); });
+      try { who = String(await Promise.race([Promise.resolve(whoIs(cfg.port)), late]) || ""); } catch (e) { who = ""; }
+      clearTimeout(timer);
+    }
+    return "Port " + cfg.port + " is in use by another program" + (who ? " (" + who + ")" : "") + ". Choose another port.";
+  }
+
+  async function listenOn(addr) {
+    // BSD (macOS) lets a program bind 127.0.0.1 while another one holds the same port on every address, so listen() would
+    // not fail, and that program would lose its connections from this computer to this server. Something that answers
+    // on the port is somebody else's.
+    if (mac && addr === "127.0.0.1" && await answers(cfg.port)) { error = await inUseText(); return false; }
     return new Promise((resolve) => {
       const srv = httpMod.createServer(handle);
       const entry = { srv, port: cfg.port, sockets: new Set() };
@@ -607,9 +695,12 @@ function createRemote(opts) {
       srv.on("clientError", (e, socket) => { try { socket.destroy(); } catch (x) { /* gone */ } });
       srv.on("connection", (s) => { entry.sockets.add(s); s.on("close", () => entry.sockets.delete(s)); });
       srv.once("error", (e) => {
-        if (addr === "127.0.0.1") {
-          error = e.code === "EADDRINUSE" ? "Port " + cfg.port + " is in use by another program. Choose another port." : "Could not start: " + (e.code || e.message);
+        if (addr === "127.0.0.1" && e.code === "EADDRINUSE") {
+          inUseText().then((text) => { error = text; resolve(false); });
+          return;
         }
+        if (addr === "127.0.0.1") error = "Could not start: " + (e.code || e.message);
+        else if (mac) bindFails.set(addr, e.code || "error");
         resolve(false);
       });
       try {
@@ -617,6 +708,7 @@ function createRemote(opts) {
           srv.removeAllListeners("error");
           srv.on("error", () => {});
           servers.set(addr, entry);
+          bindFails.delete(addr);
           resolve(true);
         });
       } catch (e) { error = "Could not start: " + e.message; resolve(false); }
@@ -638,14 +730,16 @@ function createRemote(opts) {
   }
 
   async function doSync() {
-    const before = [...servers.keys()].join() + "|" + error + "|" + cfg.enabled;
+    const before = [...servers.keys()].join() + "|" + error + "|" + cfg.enabled + "|" + [...bindFails].join();
     if (!cfg.enabled) {
       clearPairing();
       error = "";
+      bindFails.clear();
       await closeAll();
     } else {
       error = "";
       const want = wanted();
+      for (const addr of [...bindFails.keys()]) if (!want.includes(addr)) bindFails.delete(addr);
       for (const [addr, e] of [...servers]) if (!want.includes(addr) || e.port !== cfg.port) await closeOne(addr);
       for (const addr of want) {
         if (servers.has(addr)) continue;
@@ -653,7 +747,7 @@ function createRemote(opts) {
         if (!ok && addr === "127.0.0.1") break;
       }
     }
-    if (before !== [...servers.keys()].join() + "|" + error + "|" + cfg.enabled) changed();
+    if (before !== [...servers.keys()].join() + "|" + error + "|" + cfg.enabled + "|" + [...bindFails].join()) changed();
     watchNetwork();
   }
   function sync() {
@@ -671,6 +765,7 @@ function createRemote(opts) {
   // ---------- what the app calls ----------
 
   function beat() {
+    if (expireCode()) changed();
     for (const s of [...streams]) sseRaw(s, "ping", "{}");
     // A device with a page open is in use (a 30-day idle rule must not drop it), and one that has not been seen for that long
     // and holds no page goes, so that it does not count against the limit for ever.
@@ -746,4 +841,4 @@ function createRemote(opts) {
   return { start, state, set, startPairing, cancelPairing, revoke, revokeAll, rendererUp, publish, heartbeat: beat, dispose };
 }
 
-module.exports = { createRemote, cleanConfig, isTailnetV4, normalizeCode, cleanName, CODE_ALPHABET, DEFAULT_PORT, LIMITS, COOKIE, TOOL_KINDS, PAGE_CSP, STATIC };
+module.exports = { createRemote, cleanConfig, isTailnetV4, normalizeCode, cleanName, parseLsof, CODE_ALPHABET, DEFAULT_PORT, LIMITS, COOKIE, TOOL_KINDS, PAGE_CSP, STATIC };

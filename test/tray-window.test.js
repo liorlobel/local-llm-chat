@@ -5,6 +5,7 @@
 // is never reached (launchers.json names a port nothing listens on, and nothing is started).
 
 const test = require("node:test");
+const { pcTest } = require("./helpers/fake-platform");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
@@ -45,7 +46,7 @@ test("Settings: the icon's options are read and changed through the main process
   assert.deepEqual(await main.invoke("indicator:set", null).then((s) => s.settings.keepRunning), true);
 });
 
-test("start with Windows: only the installed app registers, with --hidden, and only when asked", async () => {
+pcTest("start with Windows: only the installed app registers, with --hidden, and only when asked", async () => {
   const src = await start({ launchersJson: LAUNCHERS });
   await src.invoke("indicator:login", true);
   assert.deepEqual(src.loginSets, [], "a copy run from source never registers itself");

@@ -1,7 +1,25 @@
-# CI guard: lint + unit tests on every push to main and every pull request, on Linux and on
-# Windows. The app is a Windows app: the Windows path rules, the PowerShell tests and the .cmd
-# launcher test run only there, so without the Windows leg a break in them would show up first
-# on the tag build. Tests stub Electron, so no Electron binary is downloaded on the runner.
+# CI guard: lint + unit tests on every push to main and every pull request, on Linux, on
+# Windows and on a Mac with Apple silicon (arm64). The app is a Windows and a macOS app: the
+# Windows path rules, the PowerShell tests and the .cmd launcher test run only on Windows, the
+# POSIX tests (real processes, process groups, and lsof where it is installed: the two tests that
+# need it skip without it) only on Linux and macOS, so without every leg a break in them would
+# show up first on the tag build. Tests stub Electron, so no Electron binary is downloaded for them.
+#
+# The Mac runner is named macos-15: GitHub retired the macOS 14 image on 2 November 2026, and the
+# label that follows the newest image moves under us (it is macOS 26 now), so the version is
+# written out. Never a label that ends in "intel" or "large": those are x64 machines, which would
+# hide what only arm64 shows.
+#
+# Mac jobs (nothing in them has run on a Mac yet, so the first runs are expected to teach us things):
+# - "test" on the Mac runs the suite one test file at a time (npm run test:serial: the tests that
+#   measure time are unreliable on 3 shared cores with files in parallel). That leg may fail
+#   without turning the whole run red until it has been green once.
+# - "mac-build" builds the app with the real build script (ad hoc signed) and checks what a
+#   user's Mac would check: the signature, arm64 only, the Info.plist, the dmg and the zip.
+#   It is blocking, and independent of the other jobs.
+# - "mac-smoke" starts the real window (npm run smoke) on a Mac session. It stays non-blocking
+#   until it has been green once.
+#
 # Actions are pinned to a commit (the version is in the comment); update them on purpose.
 name: CI
 
@@ -18,8 +36,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
+    # FLIP AFTER FIRST GREEN RUN: the Mac leg has never run, so it may fail without failing the
+    # workflow. Once it is green, delete this line and the Mac leg blocks like the others.
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
+    # A hung Mac leg is ended after half an hour; the other two keep the limit they always had.
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 30 || 360 }}
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: 1
     steps:
@@ -32,4 +55,145 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run lint
-      - run: npm test
+      - name: Unit tests
+        if: runner.os != 'macOS'
+        run: npm test
+      # Not "npm test -- --test-concurrency=1": npm puts that after the list of test files, where
+      # node takes it for a file filter and ignores it. The script has the flag in front of them.
+      - name: Unit tests, one file at a time (macOS)
+        if: runner.os == 'macOS'
+        run: npm run test:serial
+
+  mac-build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # electron-builder does not sign a build made for a pull request unless it is told to, and the
+      # ad hoc signature that an arm64 app needs would be missing. Nothing here is a secret: the
+      # identity is "-" (ad hoc), and the job has no certificate and no Apple account.
+      CSC_FOR_PULL_REQUEST: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # dmg-builder fetches its tools from GitHub, and hdiutil now and then answers "Resource busy":
+      # a failed build is tried again, twice at most.
+      - name: Build the app (ad hoc signed)
+        run: |
+          for attempt in 1 2 3; do
+            if npm run dist:mac; then exit 0; fi
+            echo "The build failed (try $attempt of 3)." >&2
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          exit 1
+      - name: Check the app bundle
+        run: |
+          set -euo pipefail
+          uname -m
+          app="dist/mac-arm64/Local LLM Chat.app"
+          test -d "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dvv "$app" 2>&1 | grep -E 'Identifier=|Signature=|flags=' || true
+          test "$(lipo -archs "$app/Contents/MacOS/Local LLM Chat")" = "arm64"
+          test "$(lipo -archs "$app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework")" = "arm64"
+          plist="$app/Contents/Info.plist"
+          plutil -lint "$plist"
+          test "$(plutil -extract CFBundleName raw -o - "$plist")" = "Local LLM Chat"
+          echo "LSMinimumSystemVersion: $(plutil -extract LSMinimumSystemVersion raw -o - "$plist")"
+          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")" = "13.0"
+          plutil -extract NSLocalNetworkUsageDescription raw -o - "$plist" > /dev/null
+      - name: Check the update file
+        run: |
+          set -euo pipefail
+          ls -l dist
+          test -f dist/latest-mac.yml
+          grep -q -- '-mac-arm64\.zip' dist/latest-mac.yml
+      - name: Check the signature inside the dmg
+        run: |
+          set -euo pipefail
+          mnt="$RUNNER_TEMP/llmchat-dmg"
+          mkdir -p "$mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls dist/*.dmg)"
+          codesign --verify --deep --strict --verbose=2 "$mnt/Local LLM Chat.app"
+      - name: Let go of the dmg
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/llmchat-dmg" -force || true
+      # A zip that lost the links inside the framework, or the executable bits, fails here.
+      - name: Check the signature after unpacking the zip
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/llmchat-zip"
+          rm -rf "$out"
+          mkdir -p "$out"
+          ditto -x -k "$(ls dist/*.zip)" "$out"
+          codesign --verify --deep --strict --verbose=2 "$out/Local LLM Chat.app"
+      # What Gatekeeper says about an ad hoc signed app is the reason for the README's Open Anyway
+      # steps. It is written to the log; it is checked only where the runner enforces Gatekeeper at all.
+      - name: Gatekeeper (an ad hoc signed app is not accepted until the user allows it)
+        run: |
+          app="dist/mac-arm64/Local LLM Chat.app"
+          spctl --status || true
+          if spctl --assess --type execute -vv "$app"; then accepted=1; else accepted=0; fi
+          if spctl --status 2>&1 | grep -q 'assessments enabled' && [ "$accepted" = 1 ]; then
+            echo "Gatekeeper accepted an app that is only ad hoc signed." >&2
+            exit 1
+          fi
+      # FLIP AFTER FIRST GREEN RUN: this has never run on a Mac, so it is not allowed to fail the job
+      # yet. It starts the app that was just built (the packed files, not the source) and drives it.
+      - name: Smoke test of the built app
+        continue-on-error: true
+        run: npm run smoke -- --app "dist/mac-arm64/Local LLM Chat.app/Contents/MacOS/Local LLM Chat" --out smoke-shots
+      # (A name of its own: upload-artifact v4 refuses a second upload under a name that this run
+      # has used already, and the mac-smoke job below uploads its pictures too.)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: mac-build-smoke-shots
+          if-no-files-found: ignore
+          retention-days: 7
+          path: smoke-shots
+      # The dmg and the zip that electron-builder made: they keep the links and the executable bits
+      # that an .app needs. The folder "Local LLM Chat.app" itself is never uploaded: an artifact
+      # loses both, and what came out would not start.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-app
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist/*.dmg
+            dist/*.zip
+
+  mac-smoke:
+    runs-on: macos-15
+    timeout-minutes: 30
+    # FLIP AFTER FIRST GREEN RUN: the real window has never been started on a Mac by this test, so a
+    # failure here is information, not yet a reason to stop a pull request. After one green run,
+    # delete this line.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Since Electron 42 the package does not fetch the program when it is installed (and the
+      # variable that skipped it is gone): it is fetched by this, or by the first run.
+      - name: Fetch the Electron program
+        run: node node_modules/electron/install.js
+      - run: npm run smoke -- --out smoke-shots
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: mac-smoke-shots
+          if-no-files-found: ignore
+          retention-days: 7
+          path: smoke-shots

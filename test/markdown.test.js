@@ -525,3 +525,36 @@ test("an escaped backtick is a plain backtick, also when two of them pair up", (
   const [, ms2] = timed(() => render("\\`".repeat(50000)));
   assert.ok(ms2 < 500, "took " + ms2.toFixed(0) + " ms");
 });
+
+/* ---------------- shell globs on a Mac ---------------- */
+
+// markdown.js asks the page's platform.js (globalThis.Platform here), when it renders, whether this is a Mac.
+function withPlatform(platform, fn) {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, "Platform");
+  const before = globalThis.Platform;
+  globalThis.Platform = platform;
+  try { return fn(); } finally { if (had) globalThis.Platform = before; else delete globalThis.Platform; }
+}
+
+test("a Mac does not read ~/Documents/*.pdf and /tmp/*.txt as italics; every other platform renders it as it always did", () => {
+  const line = "Run ls ~/Documents/*.pdf and then /tmp/*.txt";
+  const plain = "<p>Run ls ~/Documents/*.pdf and then /tmp/*.txt</p>";
+  const oldWay = "<p>Run ls ~/Documents/<em>.pdf and then /tmp/</em>.txt</p>";
+  assert.equal(withPlatform({ isMac: true, name: "darwin" }, () => render(line)), plain);
+  assert.equal(render(line), oldWay, "no platform.js (a test page, the phone's page): as before");
+  assert.equal(withPlatform({ isMac: false, name: "win32" }, () => render(line)), oldWay);
+  assert.equal(withPlatform({ isMac: false, name: "linux" }, () => render(line)), oldWay);
+});
+
+test("on a Mac the other emphasis is the same: words, bold, *a b* after a space, and a*b*c", () => {
+  const cases = [
+    ["**bold** *italic* ***both***", "<p><strong>bold</strong> <em>italic</em> <strong><em>both</em></strong></p>"],
+    ["2 * 3 * 4 and a*b*c and f(*args, **kwargs)", "<p>2 * 3 * 4 and a*b*c and f(*args, **kwargs)</p>"],
+    ["see (*this*) and \"*that*\"", "<p>see (<em>this</em>) and &quot;<em>that</em>&quot;</p>"],
+    ["and *a/b* is a path inside italics", "<p>and <em>a/b</em> is a path inside italics</p>"],
+  ];
+  for (const [src, html] of cases) {
+    assert.equal(withPlatform({ isMac: true, name: "darwin" }, () => render(src)), html, src);
+    assert.equal(render(src), html, src + " (no platform)");
+  }
+});

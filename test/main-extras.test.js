@@ -4,6 +4,7 @@
 // web page offered in the Export dialog.
 
 const test = require("node:test");
+const { pcTest } = require("./helpers/fake-platform");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -48,7 +49,7 @@ test("bigger and smaller go in steps of 10 % without drifting, stop at the ends,
   assert.equal(zoom.next("junk", 1), 1.1, "a damaged value is 100 % before the step");
 });
 
-test("Ctrl and plus, minus or 0 ask for a size; no other key does", () => {
+pcTest("Ctrl and plus, minus or 0 ask for a size; no other key does", () => {
   assert.equal(zoom.direction(key("=")), 1);
   assert.equal(zoom.direction(key("+", { shift: true })), 1, "the plus sign is Shift and = on most keyboards");
   assert.equal(zoom.direction(key("-")), -1);
@@ -64,7 +65,7 @@ test("Ctrl and plus, minus or 0 ask for a size; no other key does", () => {
 
 // ---------------- the text size in the app ----------------
 
-test("Ctrl+= and Ctrl+- change the page's size, the key is taken from the page, and the size is kept", async () => {
+pcTest("Ctrl+= and Ctrl+- change the page's size, the key is taken from the page, and the size is kept", async () => {
   const main = await start({});
   assert.equal(press(main, key("=")), true, "the page does not also get the key");
   assert.deepEqual(main.zoomCalls, [1.1]);
@@ -92,7 +93,7 @@ test("the size that was kept is given back when the page has loaded, and is not 
   assert.deepEqual(bad.zoomCalls, [], "a damaged value is 100 %");
 });
 
-test("View has Find in Chat and the three text-size commands, and they work as the keys do", async () => {
+pcTest("View has Find in Chat and the three text-size commands, and they work as the keys do", async () => {
   const main = await start({});
   const view = main.menuTemplate().find((m) => m.label === "&View").submenu;
   const item = (label) => view.find((i) => i.label === label);
@@ -113,7 +114,7 @@ test("View has Find in Chat and the three text-size commands, and they work as t
 
 // ---------------- hotkey.js ----------------
 
-test("a key combination is written the way Electron names it, and needs the Windows key or two of Ctrl, Alt and Shift", () => {
+pcTest("a key combination is written the way Electron names it, and needs the Windows key or two of Ctrl, Alt and Shift", () => {
   const good = [
     ["ctrl+alt+space", "Ctrl+Alt+Space"], ["Alt+Ctrl+K", "Ctrl+Alt+K"], ["  Ctrl + Shift + 7 ", "Ctrl+Shift+7"],
     ["win+space", "Super+Space"], ["Ctrl+Shift+Plus", "Ctrl+Shift+Plus"], ["Ctrl+Shift+=", "Ctrl+Shift+="], ["Ctrl+Alt+f12", "Ctrl+Alt+F12"], ["Alt+Shift+Tab", "Alt+Shift+Tab"], ["Super+L", "Super+L"],
@@ -159,7 +160,7 @@ test("a combination saved by an earlier version that is not allowed now (one mod
   assert.equal(ok.start().accelerator, "Ctrl+Shift+K", "two modifiers are fine");
 });
 
-test("a combination that is set is held, kept in the file, and a press brings the window up", () => {
+pcTest("a combination that is set is held, kept in the file, and a press brings the window up", () => {
   const gs = fakeShortcuts();
   const io = memoryFs();
   let pressed = 0;
@@ -175,7 +176,7 @@ test("a combination that is set is held, kept in the file, and a press brings th
   assert.deepEqual(again.start(), { accelerator: "Ctrl+Alt+Space", registered: true, error: "" });
 });
 
-test("a combination another program holds leaves the earlier one as it was, and says why", () => {
+pcTest("a combination another program holds leaves the earlier one as it was, and says why", () => {
   const gs = fakeShortcuts(["Ctrl+Alt+J"]);
   const io = memoryFs();
   const hk = createHotkey({ globalShortcut: gs, file: "h.json", onPress() {}, fs: io });
@@ -191,7 +192,7 @@ test("a combination another program holds leaves the earlier one as it was, and 
   assert.deepEqual([bad.ok, bad.error, bad.accelerator], [false, NOT_ONE, "Ctrl+Alt+K"]);
 });
 
-test("a saved combination that is taken at start stays saved, says so, and is tried again by the next set", () => {
+pcTest("a saved combination that is taken at start stays saved, says so, and is tried again by the next set", () => {
   const gs = fakeShortcuts(["Ctrl+Alt+K"]);
   const io = memoryFs({ "h.json": JSON.stringify({ accelerator: "Ctrl+Alt+K" }) });
   const hk = createHotkey({ globalShortcut: gs, file: "h.json", onPress() {}, fs: io });
@@ -200,7 +201,7 @@ test("a saved combination that is taken at start stays saved, says so, and is tr
   assert.equal(hk.set("Ctrl+Alt+K").registered, true);
 });
 
-test("an empty combination turns it off, a damaged file is no combination, and without Electron's module nothing is held", () => {
+pcTest("an empty combination turns it off, a damaged file is no combination, and without Electron's module nothing is held", () => {
   const gs = fakeShortcuts();
   const io = memoryFs({ "h.json": "{not json" });
   const hk = createHotkey({ globalShortcut: gs, file: "h.json", onPress() {}, fs: io });
@@ -227,7 +228,7 @@ test("a press whose handler throws does not throw into the app", () => {
 
 // ---------------- the combination, in the app ----------------
 
-test("the page can read and set the combination; a press shows the window and puts the cursor in the message box", async () => {
+pcTest("the page can read and set the combination; a press shows the window and puts the cursor in the message box", async () => {
   const main = await start({});
   assert.deepEqual(await main.invoke("hotkey:get"), { accelerator: "", registered: false, error: "" });
   const r = await main.invoke("hotkey:set", "ctrl+alt+space");
@@ -252,7 +253,7 @@ test("a saved combination is held at start, and let go when the app quits", asyn
   assert.equal(held.shortcuts.size, 0, "gone with the quit");
 });
 
-test("a combination that another program holds is refused with the reason", async () => {
+pcTest("a combination that another program holds is refused with the reason", async () => {
   const main = await start({ takenShortcuts: ["Ctrl+Alt+Space"] });
   const r = await main.invoke("hotkey:set", "Ctrl+Alt+Space");
   assert.deepEqual([r.ok, r.error, r.accelerator], [false, TAKEN, ""]);

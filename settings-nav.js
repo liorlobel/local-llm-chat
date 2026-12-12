@@ -11,12 +11,14 @@
   const cross = document.getElementById("settingsClose");
   if (cross) cross.addEventListener("click", () => { const done = document.getElementById("settingsDone"); if (done) done.click(); });
 
-  const SHORT = { "Status icon in the system tray": "Status icon", "Open the window from anywhere": "Shortcut", "Model settings": "This model", "Remote control": "Remote" };
+  // "Status icon in the menu bar" is what the same section is called on a Mac.
+  const SHORT = { "Status icon in the system tray": "Status icon", "Status icon in the menu bar": "Status icon", "Open the window from anywhere": "Shortcut", "Model settings": "This model", "Remote control": "Remote" };
   let nav = null;
   let chips = [];
 
+  // A section that is hidden (one that a computer has no use for) gets no chip: it has no place on the card to scroll to or to mark.
   function sections() {
-    return Array.from(card.children).filter((c) => c.classList && (c.classList.contains("fa-section") || c.classList.contains("upd-section")) && c.querySelector(".fa-title, .upd-title"));
+    return Array.from(card.children).filter((c) => c.classList && !c.classList.contains("hidden") && (c.classList.contains("fa-section") || c.classList.contains("upd-section")) && c.querySelector(".fa-title, .upd-title"));
   }
 
   function mark() {

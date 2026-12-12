@@ -522,6 +522,44 @@ test("a refused write leaves nothing behind", T, async () => {
   assert.deepEqual(fs.readdirSync(root).sort(), before, "nothing left behind (no temporary file, no folder)");
 });
 
+// ---------- a name with a line break (macOS names may have one) ----------
+
+test("read_xlsx, read_pptx and read_pdf on macOS: a name with a line break stays on one line of the answer", { skip: process.platform === "win32" ? "Windows cannot hold such a name" : false, timeout: 30000 }, async () => {
+  const LF = String.fromCharCode(10);
+  const x = fixtureCopy("office-sample.xlsx", "w" + LF + "b.xlsx");
+  const pp = fixtureCopy("office-sample.pptx", "s" + LF + "d.pptx");
+  const docx = put("t" + LF + "t.docx", "x");
+  const folder = path.dirname(put("f" + LF + "dir/inside.txt", "x"));
+  const opts = readOpts({ platform: "darwin" });
+  const shown = (s) => s.replace(LF, String.fromCharCode(0xfffd));
+  const clean = (r, name) => assert.ok(!r.text.includes(name), "the raw name is not in the text: " + JSON.stringify(r.text));
+  let r = await ft.runTool("read_xlsx", { path: x }, opts);
+  assert.equal(r.ok, true, r.text);
+  assert.ok(r.text.includes(shown("w" + LF + "b.xlsx")), r.text);
+  clean(r, "w" + LF + "b");
+  r = await ft.runTool("read_pptx", { path: pp }, opts);
+  assert.equal(r.ok, true, r.text);
+  assert.ok(r.text.includes(shown("s" + LF + "d.pptx")), r.text);
+  clean(r, "s" + LF + "d");
+  for (const tool of ["read_xlsx", "read_pptx", "read_pdf"]) {
+    r = await ft.runTool(tool, { path: docx }, opts);
+    assert.equal(r.ok, false);
+    assert.ok(r.text.includes(shown("t" + LF + "t.docx")), r.text);
+    clean(r, "t" + LF + "t");
+    r = await ft.runTool(tool, { path: folder }, opts);
+    assert.equal(r.ok, false);
+    assert.match(r.text, /is a folder/);
+    clean(r, "f" + LF + "dir");
+    const c = await ft.checkTool(tool, { path: folder }, opts);
+    assert.equal(c.ok, false);
+    clean(c, "f" + LF + "dir");
+  }
+  // elsewhere the name is what it was
+  r = await ft.runTool("read_xlsx", { path: x }, readOpts({ platform: "linux" }));
+  assert.equal(r.ok, true, r.text);
+  assert.ok(r.text.includes("w" + LF + "b.xlsx"), "linux: the name as it is");
+});
+
 // ---------- read_pdf (pdf.js does the reading; see pdf.test.js) ----------
 
 const PDFM = require("./helpers/pdfmake");

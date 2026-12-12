@@ -15,6 +15,9 @@
   // The browser's Highlight class, which highlight.js keeps as NativeHighlight (its own global
   // Highlight is the code colouring, and hides the browser's). Looked up when it is used.
   const canMark = () => typeof CSS !== "undefined" && !!CSS && !!CSS.highlights && typeof NativeHighlight === "function";
+  // On a Mac the application menu has Cmd+F (it sends the Find in Chat command, which opens the bar and selects the box
+  // again), so the page does not also act on that key; the menu has no Find Next, so Cmd+G and Shift+Cmd+G are the page's.
+  const mac = () => !!(window.Platform && window.Platform.isMac);
 
   const bar = document.createElement("div");
   bar.id = "findBar";
@@ -197,6 +200,11 @@
     // Not behind Settings (the key is left alone there, and so is the View menu's Find in Chat).
     const settings = document.getElementById("settingsOverlay");
     if (settings && !settings.classList.contains("hidden")) return;
+    // On a Mac the menu's Find in Chat (Cmd+F) also comes here with the bar open, to put the cursor in the box and select
+    // it again: with the same text, in the same chat, the search stays where it stands. (Ctrl+F elsewhere searches again, as it always did.)
+    const again = mac() && isOpen();
+    const before = query;
+    const chatBefore = lastChat;
     bar.classList.remove("hidden");
     // Text that is selected in a message (a word or a short phrase) is what to look for.
     let sel = "";
@@ -206,7 +214,16 @@
     input.focus();
     input.select();
     lastChat = typeof currentConv === "function" ? currentConv() : null;
-    if (query) run(false, true); else show();
+    if (query) { if (!(again && query === before && lastChat === chatBefore)) run(false, true); } else show();
+  }
+  // Cmd+G is the next match and Shift+Cmd+G the one before, as in every Mac find box; with the bar shut, Cmd+G opens it.
+  function findAgain(e) {
+    if (!mac() || !e.metaKey || e.ctrlKey || e.altKey || (e.key || "").toLowerCase() !== "g") return false;
+    const settings = document.getElementById("settingsOverlay");
+    if (settings && !settings.classList.contains("hidden")) return false;
+    e.preventDefault();
+    if (isOpen()) step(e.shiftKey ? -1 : 1); else open();
+    return true;
   }
   function close() {
     if (!isOpen()) return;
@@ -225,6 +242,7 @@
     if (e.isComposing || e.keyCode === 229) return; // a key of the input method, not the box's
     if (e.key === "Enter") { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
     else if (e.key === "Escape") { e.preventDefault(); close(); }
+    else if (mac()) findAgain(e);
     else if ((e.ctrlKey || e.metaKey) && (e.key || "").toLowerCase() === "f") { e.preventDefault(); input.select(); }
   });
   prev.addEventListener("click", () => step(-1));
@@ -232,6 +250,7 @@
   shut.addEventListener("click", close);
 
   document.addEventListener("keydown", (e) => {
+    if (mac()) { findAgain(e); return; }
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
     if ((e.key || "").toLowerCase() !== "f") return;
     const settings = document.getElementById("settingsOverlay");

@@ -2,6 +2,7 @@
 // The installed app has one window; a copy run from source can be started more than once.
 
 const test = require("node:test");
+const { pcTest } = require("./helpers/fake-platform");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -102,7 +103,7 @@ test("a window saved as maximized by an older version (the whole screen as its s
   assert.equal(main.window().maximizeCalls, 1);
 });
 
-test("the window state keeps the restored size while the window is maximized or minimized, not the screen-sized rectangle", async () => {
+pcTest("the window state keeps the restored size while the window is maximized or minimized, not the screen-sized rectangle", async () => {
   const main = await startWith({});
   const w = main.window();
   w.bounds = { x: -8, y: -8, width: 1936, height: 1056 };        // what getBounds says while maximized

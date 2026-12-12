@@ -33,8 +33,12 @@
 //  - an existing file is replaced in one step (written next to it, then renamed over it), so
 //    a stopped or failed write leaves the old file whole. On Windows the new copy starts as a
 //    copy of the old file, so it keeps its attributes (Hidden, System) and its alternate data
-//    streams (such as the mark of a file that came from the internet); elsewhere it keeps the
-//    old file's permission bits. A new file is created exclusively. A write that fails removes
+//    streams (such as the mark of a file that came from the internet); elsewhere (on macOS too) it
+//    is a new file that keeps the old file's permission bits, and nothing else of the old one: on a
+//    Mac the extended attributes (Finder tags, the quarantine mark, where the file was downloaded
+//    from) and the ACL are not carried over, because Node's copyFile does not copy them there
+//    (libuv has no copyfile(3) or clonefile call, and COPYFILE_FICLONE does nothing on macOS).
+//    A new file is created exclusively. A write that fails removes
 //    its temporary file, a new file it wrote only partly (only while the name is still that
 //    file: never a link, a folder or someone else's file), and the folders it made;
 //  - a file keeps its encoding (UTF-8 with or without BOM, UTF-16, Windows-1252) and its line
@@ -271,7 +275,11 @@ const withEol = (s, eol) => (eol === "crlf" ? toCrlf(s) : eol === "lf" ? s.repla
 // ---------- paths ----------
 
 const IS_WIN = process.platform === "win32";
-const sameCase = (s) => (IS_WIN ? s.toLowerCase() : s);
+// filetools.js foldCase says how a platform compares names. Only Windows folds here: macOS ignores
+// case too, but these two comparisons (which folder was marked writable, which file the card
+// showed) guard what the user was shown, and both sides come out of the same code, so an exact
+// match is enough and cannot be too lenient on a volume that tells case apart.
+const sameCase = (s) => ft.foldCase(s, process.platform === "win32" ? "win32" : "linux");
 const samePath = (a, b) => sameCase(path.resolve(a)) === sameCase(path.resolve(b));
 
 // The read tools refuse only the bare device names (NUL, COM1). Windows 10 and older also
@@ -289,8 +297,8 @@ function outsideError(ctx) {
 }
 
 function kindError(name, kind) {
-  const what = { pdf: "a PDF", office: "an Office document", image: "an image", media: "a sound or video file", archive: "an archive" }[kind] ||
-    "a binary file";
+  const what = { pdf: "a PDF", office: "an Office document", image: "an image", media: "a sound or video file", archive: "an archive",
+    iwork: "an Apple iWork document", appledouble: "a macOS metadata file" }[kind] || "a binary file";
   const tool = { docx: "write_docx", xlsx: "write_xlsx", pptx: "write_pptx" }[path.extname(name).slice(1).toLowerCase()];
   return new ToolError(name + " is " + what + ", and write_file and edit_file write text files only." +
     (tool ? " Use " + tool + " to make it." : ""));
@@ -300,6 +308,9 @@ function kindError(name, kind) {
 // (the extensions that tool writes, without the dot) says it is theirs.
 const officeName = (name, exts) => !!exts && exts.includes(path.extname(name).slice(1).toLowerCase());
 
+// The sentence that says where macOS lets the user allow what it blocked (EPERM, EACCES), with a space before it; "" elsewhere.
+const hintFor = (e, ctx) => { const h = ft.errorHint(e, ctx && ctx.platform); return h ? " " + h : ""; };
+
 const binaryError = (name) => new ToolError(name + " looks like a binary file, not text, and these tools write text files only.");
 
 // Files that make something run later (filetools.js codeBearing says what a name is). "Allow
@@ -308,10 +319,10 @@ const binaryError = (name) => new ToolError(name + " looks like a binary file, n
 // or launch file, a dev container file, a file in a Startup folder. A change there runs outside this app, and no review of the project
 // looks at it. A script (.bat, .ps1, .sh, ...) is written like any text, and its card says that
 // it can run code. Of the paths given (the name as typed, and where it really is) the worst counts.
-function codeBearingOf(...paths) {
+function codeBearingOf(ctx, ...paths) {
   let found = null;
   for (const p of paths) {
-    const c = ft.codeBearing(p);
+    const c = ft.codeBearing(p, ctx && ctx.platform);
     if (c && (!found || c.kind === "autorun")) found = c;
   }
   return found;
@@ -407,7 +418,7 @@ async function checkRealFolder(real, ctx) {
   if (!root) throw new ToolError(ft.OUTSIDE_MSG);
   if (ctx.denyDirs.some((d) => ft.isInside(real, d))) throw new ToolError(ft.APP_DATA_MSG);
   const rel = path.relative(root.real, real);
-  if (rel && rel.split(path.sep).some((n, i, all) => ft.isPrivateName(n, true, path.join(root.real, ...all.slice(0, i))))) throw new ToolError(ft.PRIVATE_MSG);
+  if (rel && rel.split(path.sep).some((n, i, all) => ft.isPrivateName(n, true, path.join(root.real, ...all.slice(0, i)), ctx.platform))) throw new ToolError(ft.PRIVATE_MSG);
 }
 
 // The nearest folder on the way to dir that exists, checked by its real path, and the names
@@ -424,7 +435,7 @@ async function nearestFolder(dir, ctx) {
       break;
     } catch (e) {
       if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) {
-        throw new ToolError("Cannot open the folder " + probe + " (" + ft.codeOf(e) + ").");
+        throw new ToolError("Cannot open the folder " + probe + " (" + ft.codeOf(e) + ")." + hintFor(e, ctx));
       }
       // A name that is there but leads nowhere is a link or junction whose folder is gone.
       if (!dangling) {
@@ -440,9 +451,9 @@ async function nearestFolder(dir, ctx) {
   // private folder) gets the same refusal whatever is in it.
   await checkRealFolder(real, ctx);
   let st;
-  try { st = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open the folder " + real + " (" + ft.codeOf(e) + ")."); }
+  try { st = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open the folder " + real + " (" + ft.codeOf(e) + ")." + hintFor(e, ctx)); }
   if (!st.isDirectory()) {
-    if (ft.isPrivateName(path.basename(real), false)) throw new ToolError(ft.PRIVATE_MSG);
+    if (ft.isPrivateName(path.basename(real), false, undefined, ctx.platform)) throw new ToolError(ft.PRIVATE_MSG);
     throw new ToolError(real + " is a file, not a folder, so nothing can be written inside it.");
   }
   // The write could not make a folder there, so say so now, not after the user said yes.
@@ -490,12 +501,29 @@ async function pickPath(p, ctx) {
     if (!fallback && r.writable) fallback = abs;
     let state = null;
     try {
-      ft.checkShape(abs);
+      ft.checkShape(abs, ctx.platform);
       state = await ft.walkLinks(abs, ctx);
     } catch (e) { /* refused below, with the reason */ }
     if (state === "ok") return abs;
   }
   return fallback || path.resolve(ctx.roots.find((r) => r.writable).real, p);
+}
+
+// On a Mac's case-insensitive volume a file is also opened by its name in another letter case, or with
+// an accent written in the other Unicode form, and realpath may give the name as it was typed. The folder
+// lists the name the file is kept under: that name is the file's own (a replace puts the new bytes under
+// the old name, so nothing is renamed, which a Git folder would show as a change). Only when exactly one
+// name of the folder is that name; otherwise the path is kept as it is. The folder above it is not looked
+// at: the checks have been made on its real path.
+async function storedName(real) {
+  const dir = path.dirname(real);
+  const base = path.basename(real);
+  let names;
+  try { names = await fsp.readdir(dir); } catch (e) { return real; }
+  if (names.includes(base)) return real;
+  const want = ft.foldCase(base, "darwin");
+  const hits = names.filter((n) => ft.foldCase(n, "darwin") === want);
+  return hits.length === 1 ? path.join(dir, hits[0]) : real;
 }
 
 // Turns a path from the model into the file to write, after every check on the path and
@@ -514,8 +542,11 @@ async function resolveForWrite(input, ctx, exts) {
   if (/[\\/]$/.test(p) || /(^|[\\/])\.\.?$/.test(p)) {
     throw new ToolError(p + " ends with a folder separator or a dot name, so it names a folder. Give the file's name at the end.");
   }
-  const abs = await pickPath(p, ctx);
-  ft.checkShape(abs);
+  // On a Mac /System/Volumes/Data/Users/me is /Users/me: the rest reads the short spelling, as textBase does
+  // (else the three leading names shift the names counted below the chosen folder).
+  const picked = await pickPath(p, ctx);
+  const abs = ctx.platform === "darwin" ? ft.normalizeDataVolume(picked) : picked;
+  ft.checkShape(abs, ctx.platform);
   const base = ft.textBase(abs, ctx);
   if (!base) throw outsideError(ctx);
   // The app's own data by the text first, so that the answer is the same whatever is in it.
@@ -523,7 +554,7 @@ async function resolveForWrite(input, ctx, exts) {
   const names = ft.namesOf(abs).slice(ft.namesOf(base.text).length);
   if (!names.length) throw new ToolError(abs + (base.root.writable ? " is a folder you may write in, not a file." : " is a folder, not a file."));
   for (let i = 0; i < names.length; i++) {
-    if (ft.isPrivateName(names[i], i < names.length - 1, path.join(base.text, ...names.slice(0, i)))) throw new ToolError(ft.PRIVATE_MSG);
+    if (ft.isPrivateName(names[i], i < names.length - 1, path.join(base.text, ...names.slice(0, i)), ctx.platform)) throw new ToolError(ft.PRIVATE_MSG);
     if (IS_WIN && DEVICE_BASE.test(names[i])) {
       throw new ToolError("'" + names[i] + "' starts with a name Windows reserves for a device (CON, PRN, AUX, NUL, COM1-9, " +
         "LPT1-9), so it is not used for a file. Choose another name.");
@@ -531,14 +562,14 @@ async function resolveForWrite(input, ctx, exts) {
   }
   const typed = names[names.length - 1];
   // By the name as typed first, before anything about the file is looked at.
-  refuseAutorun(codeBearingOf(abs), abs);
-  const kind = ft.kindOf(typed);
+  refuseAutorun(codeBearingOf(ctx, abs), abs);
+  const kind = ft.kindOf(typed, ctx.platform);
   if (exts && !officeName(typed, exts)) {
     throw new ToolError(typed + " does not end in ." + exts[0] + ". Choose a name ending in ." + exts[0] + ".");
   }
   if (kind && !officeName(typed, exts)) throw kindError(typed, kind);
   let state;
-  try { state = await ft.walkLinks(abs, ctx); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")."); }
+  try { state = await ft.walkLinks(abs, ctx); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")." + hintFor(e, ctx)); }
   if (state === "outside") throw new ToolError(ft.OUTSIDE_MSG);
 
   // The folder by its real path, before anything about the file is looked at.
@@ -551,7 +582,7 @@ async function resolveForWrite(input, ctx, exts) {
     st = await fsp.lstat(abs);
   } catch (e) {
     if (state === "ok" || !e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) {
-      throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ").");
+      throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")." + hintFor(e, ctx));
     }
   }
   if (st && st.isSymbolicLink()) throw new ToolError(abs + " is a link or junction, and these tools do not write through links.");
@@ -560,20 +591,22 @@ async function resolveForWrite(input, ctx, exts) {
     // The file by its real path and real name: another name for it (an 8.3 short name, or
     // the name in another case) opens the same file.
     let real;
-    try { real = await fsp.realpath(abs); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")."); }
+    try { real = await fsp.realpath(abs); } catch (e) { throw new ToolError("Cannot open " + p + " (" + ft.codeOf(e) + ")." + hintFor(e, ctx)); }
+    if (ctx.platform === "darwin") real = await storedName(real);
     await checkRealFolder(path.dirname(real), ctx);
     if (ctx.denyDirs.some((d) => ft.isInside(real, d))) throw new ToolError(ft.APP_DATA_MSG);
-    if (ft.isPrivateName(path.basename(real), st.isDirectory(), path.dirname(real))) throw new ToolError(ft.PRIVATE_MSG);
+    if (ft.isPrivateName(path.basename(real), st.isDirectory(), path.dirname(real), ctx.platform)) throw new ToolError(ft.PRIVATE_MSG);
     if (st.isDirectory()) throw new ToolError(real + " is a folder, not a file.");
     if (!st.isFile()) throw new ToolError(real + " is not a regular file.");
-    const realKind = ft.kindOf(path.basename(real));
+    const realKind = ft.kindOf(path.basename(real), ctx.platform);
     if (realKind && !officeName(path.basename(real), exts)) throw kindError(path.basename(real), realKind);
     // An existing file that is not the kind this tool writes (a link's target, another name for it).
     if (exts && !officeName(path.basename(real), exts)) {
       throw new ToolError(path.basename(real) + " does not end in ." + exts[0] + ", so it is not replaced by this tool.");
     }
-    if (ft.isOnlineOnly(st)) {
-      throw new ToolError(real + " is online-only in OneDrive. The user can make it available offline first (right-click > Always keep on this device).");
+    if (ft.isOnlineOnly(st, ctx.platform, path.basename(real))) {
+      const off = ft.offlineHint(ctx.platform);
+      throw new ToolError(real + " is " + off.where + ". " + off.fix);
     }
     target = real;
   } else {
@@ -581,7 +614,7 @@ async function resolveForWrite(input, ctx, exts) {
   }
   // And by where the file really is: a folder that is a link to a hooks folder, another name for a file.
   // A Git folder with another name (a .git link file points at one) is known by what it holds.
-  const code = (await ft.gitDirCode(abs, target)) || codeBearingOf(abs, target);
+  const code = (await ft.gitDirCode(abs, target)) || codeBearingOf(ctx, abs, target);
   refuseAutorun(code, target);
   await checkWritable(target, ctx);
   return { target, name: path.basename(target), st, folder, code };
@@ -656,7 +689,7 @@ async function recordBackup(backupDir, copy, original) {
   try {
     const st = await fsp.stat(copy);
     const line = JSON.stringify({ t: Date.now(), backup: copy, original, size: st.size }) + "\n";
-    await fsp.appendFile(indexFile(backupDir), line, "utf8");
+    await fsp.appendFile(indexFile(backupDir), line, process.platform === "darwin" ? { encoding: "utf8", mode: 0o600 } : "utf8");
   } catch (e) { /* the copy is made; only the way back is lost */ }
 }
 
@@ -738,7 +771,9 @@ async function backup(file, backupDir, later) {
   if (!backupDir) return null;
   const s = stamp(new Date());
   const dir = path.join(backupDir, s.day);
-  await fsp.mkdir(dir, { recursive: true });
+  // On a Mac the folders of the copies are for their owner alone (a copy may be of a private file, and a
+  // Time Machine disk or a sync folder would show it to others); elsewhere nothing is asked of the system.
+  await fsp.mkdir(dir, process.platform === "darwin" ? { recursive: true, mode: 0o700 } : { recursive: true });
   const name = path.basename(file);
   for (let n = 0; n < 50; n++) {
     const dest = path.join(dir, s.time + (n ? "-" + n : "") + "-" + name);
@@ -759,15 +794,17 @@ async function backup(file, backupDir, later) {
 
 // Why a write failed, and what state it left the file in: "replace" (the old file is as it
 // was), "create" (no file was made) or "partial" (a new file that could not be removed again).
-function writeError(e, file, state, left) {
+function writeError(e, file, state, left, platform = process.platform) {
   const code = ft.codeOf(e);
   if (code === "EEXIST" && state === "create") {
     return new ToolError(file + " appeared while it was being written, so it was left alone. Call the tool again.");
   }
   let msg;
   if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
-    msg = (IS_WIN ? "Windows" : "The system") + " did not allow writing " + file + " (" + code + "). It may be open in another program, " +
-      "read-only, or in a protected folder.";
+    const who = platform === "win32" ? "Windows" : platform === "darwin" ? "macOS" : "The system";
+    msg = who + " did not allow writing " + file + " (" + code + "). It may be " + (platform === "darwin" ? "locked in Finder, " : "") +
+      "open in another program, read-only, or in a protected folder.";
+    if (platform === "darwin" && ft.errorHint(e, platform)) msg += " " + ft.errorHint(e, platform);
   } else if (code === "ENOSPC") {
     msg = "The disk is full, so " + file + " could not be written.";
   } else {
@@ -846,7 +883,9 @@ const tmpNameFor = (target) =>
 
 // On Windows: a copy of the old file, opened and emptied, to write the new bytes into, so that
 // the file keeps its attributes and alternate data streams; null when it cannot be made (the
-// file is read-only, or another program holds it).
+// file is read-only, or another program holds it). Not on macOS: there copyFile makes a plain
+// byte copy (no clone, no extended attributes, no ACL), so a copy would only cost a read and a
+// write of the whole old file before it is emptied.
 async function openCopy(target, tmp, ours) {
   let fh = null;
   try {
@@ -864,8 +903,9 @@ async function openCopy(target, tmp, ours) {
 
 // An existing file: the new bytes go to a temporary file next to it, which is then renamed
 // over it, so the file is never half written. When that fails, the temporary file is removed
-// and the old file is as it was.
-async function replaceFile(target, buf, st) {
+// and the old file is as it was. The platform is read when this is called (it words a failure for
+// the system it happened on).
+async function replaceFile(target, buf, st, platform = process.platform) {
   const ours = []; // temporary files of this write that exist
   let fh = null;
   let tmp = null;
@@ -878,6 +918,8 @@ async function replaceFile(target, buf, st) {
       if (!IS_WIN) await fh.chmod(st.mode & 0o777).catch(() => {});
     }
     await fh.writeFile(buf);
+    // (on macOS fsync does not ask the drive to empty its own cache, as F_FULLFSYNC would; the
+    // rename after it still keeps a power cut from leaving an empty or half written file)
     await fh.sync().catch(() => {});
     await fh.close();
     fh = null;
@@ -887,7 +929,7 @@ async function replaceFile(target, buf, st) {
     if (fh) await fh.close().catch(() => {});
     const left = [];
     for (const f of ours) if (!(await removeFile(f))) left.push(f);
-    throw writeError(e, target, "replace", left);
+    throw writeError(e, target, "replace", left, platform);
   }
 }
 
@@ -1650,4 +1692,4 @@ async function runWriteTool(name, args, opts) {
 // What officewrite.js builds on: the path checks, the card's comparison state and the writing.
 const INTERNALS = { resolveForWrite, checkTarget, saveBytes, expectOf, pick, textValue, KEYS, WRITE_LIMITS };
 
-module.exports = { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES, WRITE_LIMITS, runWriteTool, encode, encodingOf, eolOf, listBackups, restoreBackup, replaceDiff };
+module.exports = { WRITE_TOOL_DEFS, WRITE_TOOL_NAMES, WRITE_LIMITS, runWriteTool, encode, encodingOf, eolOf, listBackups, restoreBackup, replaceDiff, replaceFile, writeError, storedName };

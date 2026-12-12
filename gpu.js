@@ -7,6 +7,10 @@
 // The routing is the LLM Tray indicator's: while the model runs, new apps are sent to the Intel
 // GPU so that the card's memory is the model's; when it is stopped they may use the NVIDIA GPU
 // again. CUDA (llama-server) is not affected. Only programs started after a change are.
+//
+// None of it exists on a Mac (no NVIDIA driver, and the model lives in unified memory): there every
+// function here says so and starts nothing. The platform is process.platform, read when a function
+// is called; opts.platform replaces it for a test, as opts.spawn and deps.execFile replace the programs.
 
 const fs = require("fs");
 const path = require("path");
@@ -28,6 +32,7 @@ const off = () => !!process.env.LLMCHAT_NO_GPU;
 // to 32,767 characters; the script is a third of that (a test keeps it so).
 // Resolves { code, stdout, stderr }; never rejects.
 const MAX_ENCODED = 30000;
+const NOT_ON_MAC = "Graphics routing is for Windows with an NVIDIA card; on a Mac the model uses the unified memory.";
 function runScript(mode, opts) {
   const o = opts || {};
   return new Promise((resolve) => {
@@ -37,6 +42,7 @@ function runScript(mode, opts) {
     catch (e) { resolve({ code: -1, stdout: "", stderr: "gpu.ps1 could not be read: " + e.message }); return; }
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     if (encoded.length > MAX_ENCODED) { resolve({ code: -1, stdout: "", stderr: "gpu.ps1 is too long to pass to PowerShell." }); return; }
+    if ((o.platform || process.platform) === "darwin") { resolve({ code: -1, stdout: "", stderr: NOT_ON_MAC }); return; }
     let out = "";
     let err = "";
     let done = false;
@@ -53,7 +59,7 @@ function runScript(mode, opts) {
       finish(-1);
     }, o.timeoutMs || TIMEOUT_MS);
     try {
-      child = spawn(o.pwsh || findPwsh(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      child = (o.spawn || spawn)(o.pwsh || findPwsh(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
         windowsHide: true,
         env: Object.assign({}, process.env, { LLMCHAT_GPU_MODE: mode }),
         stdio: ["ignore", "pipe", "pipe"],
@@ -98,26 +104,27 @@ function createRouter(deps) {
 
 // ---------- nvidia-smi ----------
 
-function smi(query, timeoutMs) {
+function smi(query, timeoutMs, deps) {
+  const d = deps || {};
   return new Promise((resolve) => {
-    if (off()) { resolve(null); return; }
-    execFile("nvidia-smi", ["--query-gpu=" + query, "--format=csv,noheader,nounits"], { windowsHide: true, timeout: timeoutMs || 4000 }, (err, stdout) => {
+    if (off() || (d.platform || process.platform) === "darwin") { resolve(null); return; }
+    (d.execFile || execFile)("nvidia-smi", ["--query-gpu=" + query, "--format=csv,noheader,nounits"], { windowsHide: true, timeout: timeoutMs || 4000 }, (err, stdout) => {
       if (err) { resolve(null); return; }
       resolve(String(stdout).split(/\r?\n/)[0].trim() || null);
     });
   });
 }
 
-// Used memory in MiB, or -1 when it cannot be read (no NVIDIA card, no nvidia-smi).
-async function usedMiB() {
-  const v = await smi("memory.used");
+// Used memory in MiB, or -1 when it cannot be read (no NVIDIA card, no nvidia-smi, a Mac).
+async function usedMiB(deps) {
+  const v = await smi("memory.used", undefined, deps);
   const n = v === null ? NaN : parseInt(v, 10);
   return Number.isFinite(n) ? n : -1;
 }
 
 // "GPU memory 14.2 of 16.0 GB used", or "".
-async function memoryText() {
-  const v = await smi("memory.used,memory.total");
+async function memoryText(deps) {
+  const v = await smi("memory.used,memory.total", undefined, deps);
   if (!v) return "";
   const p = v.split(",").map((x) => parseFloat(x));
   return p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[1] > 0

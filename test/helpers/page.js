@@ -132,15 +132,27 @@ function defaultCheck(req) {
   }
 }
 
+// What the page's own navigator says on each system (fileaccess.js reads navigator.platform to name the shell).
+const NAVIGATORS = {
+  darwin: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" },
+  win32: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" },
+  linux: { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" },
+};
+
 // opts: { disk, backups, backupTexts, pick, saveFails (see STORAGE below),
 //   tools: the state tools:get returns, server, check(req), autoRun(req), storage,
-//         holdChecks: checks wait for finishCheck() or cancelTool, as a slow one does }
+//         holdChecks: checks wait for finishCheck() or cancelTool, as a slow one does,
+//   platform: "darwin" | "win32" | "linux": the page as index.html loads it on that system: window.api.platform
+//         is set, navigator says the same, and platform.js is the FIRST script (without this option it is not
+//         loaded at all, which is what every older test relies on: window.Platform is then undefined),
+//   setTheme / openUpdatePage: true gives the page that api call (recorded in log.themeSets and
+//         log.updatePageOpens); a "darwin" page has setTheme unless opts.setTheme is false }
 async function load(opts = {}) {
   const doc = new Document();
   buildPage(doc);
   const storage = new FakeStorage(opts.storage);
   const observers = []; // the callbacks of the page's MutationObservers; h.mutate() calls them, as the browser would
-  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [], remoteSets: [], remotePairs: [], remoteCancels: 0, remoteRevokes: [], remoteReady: 0, remotePublished: [], remoteReplies: [] };
+  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [], remoteSets: [], remotePairs: [], remoteCancels: 0, remoteRevokes: [], remoteReady: 0, remotePublished: [], remoteReplies: [], themeSets: [], updatePageOpens: 0 };
   const cbs = {};
   const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
   const pendingRuns = new Map();
@@ -210,6 +222,9 @@ async function load(opts = {}) {
       onCommand: (fn) => { cbs.remoteCommand = fn; },
       onClients: (fn) => { cbs.remoteClients = fn; },
     } : undefined,
+    // The two calls only a Mac's page makes (renderer.js: the look the page has now; updates-ui.js: the download page).
+    setTheme: opts.setTheme === true || (opts.setTheme !== false && opts.platform === "darwin") ? async (mode) => { log.themeSets.push(mode); return { ok: true }; } : undefined,
+    openUpdatePage: opts.openUpdatePage === true ? async () => { log.updatePageOpens++; return { ok: true }; } : undefined,
     setFileAccess: async (patch) => { Object.assign(tools, patch); return clone(tools); },
     addFileRoot: async () => ({ added: false, state: clone(tools) }),
     removeFileRoot: async () => clone(tools),
@@ -308,8 +323,15 @@ async function load(opts = {}) {
     api,
   };
   sandbox.window = sandbox;
+  // The page of a given system: platform.js comes first, as in index.html, and reads api.platform when it loads.
+  const files = ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "remote-bridge.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "hotkey-ui.js", "remote-ui.js", "projects-ui.js", "compare-ui.js", "findbar.js", "htmlexport.js"];
+  if (typeof opts.platform === "string" && opts.platform) {
+    api.platform = opts.platform;
+    sandbox.navigator = Object.assign({}, sandbox.navigator, NAVIGATORS[opts.platform] || NAVIGATORS.linux);
+    files.unshift("platform.js");
+  }
   vm.createContext(sandbox);
-  for (const f of ["mathml.js", "diagram.js", "markdown.js", "highlight.js", "dataio.js", "speed.js", "renderer.js", "fileaccess.js", "remote-bridge.js", "contextmeter.js", "data-ui.js", "sampling-ui.js", "launchers-ui.js", "indicator-ui.js", "hotkey-ui.js", "remote-ui.js", "projects-ui.js", "compare-ui.js", "findbar.js", "htmlexport.js"]) {
+  for (const f of files) {
     vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   }
   const run = (code) => vm.runInContext(code, sandbox);

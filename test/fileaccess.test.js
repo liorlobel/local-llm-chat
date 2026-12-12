@@ -528,6 +528,23 @@ test("the page's list of script extensions is the one filetools.js uses, and it 
   }
 });
 
+test("the page's copy of the extensions a Mac adds is the one filetools.js uses, and they count as scripts only for a Mac", () => {
+  assert.ok(Array.isArray(ft.SCRIPT_EXTS_MAC) && ft.SCRIPT_EXTS_MAC.length > 0, "filetools.js exports SCRIPT_EXTS_MAC");
+  assert.deepEqual([...fa.SCRIPT_EXTS_MAC].sort(), [...ft.SCRIPT_EXTS_MAC].sort());
+  for (const ext of ft.SCRIPT_EXTS_MAC) {
+    const p = "/Users/me/x." + ext.toUpperCase();
+    assert.equal(fa.isScriptPath(p, "darwin"), true, p);
+    assert.equal(ft.codeBearing(p, "darwin").kind, "script", p);
+    // Where it is not asked for a Mac, the old answer: not a script.
+    assert.equal(fa.isScriptPath(p, "win32"), false, p);
+    assert.equal(fa.isScriptPath(p), false, p);
+    assert.equal(ft.codeBearing(p, "win32"), null, p);
+  }
+  // None of them was a script before, and the old ones stay scripts on every system.
+  for (const ext of ft.SCRIPT_EXTS_MAC) assert.ok(!fa.SCRIPT_EXTS.has(ext), ext);
+  for (const platform of ["darwin", "win32", "linux", undefined]) assert.equal(fa.isScriptPath("a/b.PS1", platform), true, String(platform));
+});
+
 // What the main process writes for a path argument: filetools.js cleanPath reads it (any type of
 // value as String() makes it, white space cut, one pair of quotes off, a file: address as the path
 // it names), writetools.js refuses a name that ends in a separator or a dot name, and Windows drops

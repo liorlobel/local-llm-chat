@@ -5,6 +5,7 @@
 // system allows it.
 
 const test = require("node:test");
+const { pcTest } = require("./helpers/fake-platform");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
@@ -449,7 +450,7 @@ test("decodeWhole and splitLines", () => {
   assert.deepEqual(ft.splitLines("a"), ["a"]);
 });
 
-test("isPrivateName, isInside and isOnlineOnly", () => {
+pcTest("isPrivateName, isInside and isOnlineOnly", () => {
   assert.ok(ft.isPrivateName(".ssh", true));
   assert.ok(!ft.isPrivateName(".ssh", false));
   assert.ok(ft.isPrivateName("ID_RSA"));
@@ -960,7 +961,7 @@ test("a chosen folder the caller knows does not answer (lateFolders) is passed o
   } finally { restore(); }
 });
 
-test("find_files and search_text say when they could not open a folder, instead of reporting that nothing is there", async () => {
+pcTest("find_files and search_text say when they could not open a folder, instead of reporting that nothing is there", async () => {
   put("unopened/open/a.txt", "zebra-term here\n");
   put("unopened/locked/b.txt", "zebra-term there\n");
   put("unopened/locked/deeper/c.txt", "zebra-term too\n");

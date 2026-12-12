@@ -52,11 +52,17 @@
   // Delimiters must hug the text ("2 * 3 * 4" is not emphasis), and a single * does
   // not open or close inside a word ("a*b*c" is not emphasis either). The length cap
   // keeps a long line full of unmatched asterisks from costing quadratic time.
+  // On a Mac a "/" does not open a single * either: models give a Mac shell advice full of globs, and
+  // "ls ~/Documents/*.pdf and /tmp/*.txt" would read as italics from the first * to the second. Anywhere else
+  // that line renders as it always did, so the choice is made from the page's own platform.js when it is called
+  // (the web page of the phone, which has no platform.js, renders as before too).
+  const EM_ONE = /(?<![\w*])\*(?=[^\s*])(.{1,2000}?)(?<=[^\s*])\*(?![\w*])/g;
+  const EM_ONE_MAC = /(?<![\w*/])\*(?=[^\s*])(.{1,2000}?)(?<=[^\s*])\*(?![\w*])/g;
   function emphasis(s) {
     return s
       .replace(/\*\*\*(?=\S)(.{1,2000}?)(?<=\S)\*\*\*(?!\*)/g, "<strong><em>$1</em></strong>")
       .replace(/\*\*(?=\S)(.{1,2000}?)(?<=\S)\*\*(?!\*)/g, "<strong>$1</strong>")
-      .replace(/(?<![\w*])\*(?=[^\s*])(.{1,2000}?)(?<=[^\s*])\*(?![\w*])/g, "<em>$1</em>");
+      .replace(root.Platform && root.Platform.isMac ? EM_ONE_MAC : EM_ONE, "<em>$1</em>");
   }
 
   // Raw source text of one line (or table cell) -> HTML.

@@ -822,7 +822,7 @@ async function cpuWhileIdle(ms) {
 }
 
 test("a tool that runs too long is stopped, and Stop cancels a run", async (t) => {
-  const evil = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-slow-"));
+  const evil = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-slow-")));
   t.after(() => fs.rmSync(evil, { recursive: true, force: true }));
   // A regular expression that backtracks for seconds; a worker left running would end by
   // itself in the end rather than keep the test run alive.
@@ -2397,7 +2397,7 @@ test("parallel tool calls from a server that gives every call index 0 stay separ
 
 // A run that takes long: a search whose regular expression backtracks for seconds.
 function slowSearch(t, runId) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-slow-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-slow-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, "a.txt"), "a".repeat(30) + "!\n");
   setConfig({ enabled: true, ask: true, roots: [dir] });

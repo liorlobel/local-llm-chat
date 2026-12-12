@@ -457,17 +457,29 @@
   // equal). A write to one is asked about even where the chat allows writing.
   const SCRIPT_EXTS = new Set(["bat", "cmd", "com", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "jse", "wsf", "wsh", "hta",
     "reg", "scr", "pif", "lnk", "url", "msc", "cpl", "sh", "bash", "zsh", "fish", "csh", "command", "desktop"]);
+  // On a Mac these run when opened or called by name too: a copy of SCRIPT_EXTS_MAC in filetools.js
+  // (test/fileaccess.test.js keeps the two equal). Terminal's own settings files (terminal) count as
+  // well, as in filetools.js macCodeBearing. They are looked at only on a Mac.
+  const SCRIPT_EXTS_MAC = ["scpt", "scptd", "applescript", "tool", "workflow", "webloc", "inetloc", "fileloc"];
+  const MAC_SCRIPT_SET = new Set(SCRIPT_EXTS_MAC.concat("terminal"));
+  // The system this page runs on (platform.js), read when it is asked: "" where platform.js is not
+  // loaded (the helpers under Node), so that nothing of a Mac's is applied there unless it is asked for.
+  function pagePlatform() {
+    try { return typeof window !== "undefined" && window.Platform && typeof window.Platform.name === "string" ? window.Platform.name : ""; } catch (e) { return ""; }
+  }
   // Whether a name (lower case) is that of a script, as filetools.js codeBearing reads it (the text
   // after the last dot), and also where Windows would drop what follows the name: dots and spaces
   // at its end, and a stream name (run.bat:x, run.bat::$DATA). The ends are cut with a loop: a
   // regular expression over a long run of spaces (the model's text has no size limit here) is slow.
-  function nameIsScript(name) {
+  // platform is for the tests (default: this page's).
+  function nameIsScript(name, platform = pagePlatform()) {
     const bare = name.split(":")[0];
     let end = bare.length;
     while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
     for (const base of [name, bare.slice(0, end)]) {
       const dot = base.lastIndexOf(".");
       if (dot > 0 && SCRIPT_EXTS.has(base.slice(dot + 1))) return true;
+      if (platform === "darwin" && dot > 0 && MAC_SCRIPT_SET.has(base.slice(dot + 1))) return true;
     }
     return false;
   }
@@ -479,14 +491,14 @@
   // file: address as the path it names (the address parser also drops tabs, line breaks, a query
   // and a fragment). A card missing here lets a script be written unasked, so a value that
   // cannot be read as an address is looked at as it is.
-  function isScriptPath(p) {
+  function isScriptPath(p, platform) {
     let s;
     try { s = String(p).trim(); } catch (e) { return false; } // the main process cannot read it either
     if (s.length >= 2 && /^(["']).*\1$/.test(s)) s = s.slice(1, -1).trim();
     if (/^file:/i.test(s)) {
       try { s = decodeURIComponent(new URL(s).pathname); } catch (e) { /* refused there too */ }
     }
-    return nameIsScript(lastName(s));
+    return nameIsScript(lastName(s), platform);
   }
 
   // Whether a call waits for the user: asking is on for its kind, and the user has not allowed
@@ -499,7 +511,7 @@
     const a = allow || { web: {} };
     switch (kind) {
       case "read": return c.ask !== false && !a.read;
-      case "write": return c.askWrite !== false && (!a.write || [].concat(target || []).some(isScriptPath));
+      case "write": return c.askWrite !== false && (!a.write || [].concat(target || []).some((t) => isScriptPath(t)));
       case "web": return c.askWeb !== false && !(host && Object.prototype.hasOwnProperty.call(a.web, host) && a.web[host] === true);
       case "shell": return c.askShell !== false;
       // The user's Zotero library: turning it on in Settings is the permission; no card per call.
@@ -525,7 +537,7 @@
     parseArgs, describeCall, isLoopbackUrl, toolRoundsInTurn, serializeMessage, uniqueIds, allowOf, needsAsk,
     visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf, isScriptPath,
     roundsOf, cleanRounds, ROUNDS_MIN, ROUNDS_MAX,
-    SCRIPT_EXTS, NOTE_MARK, TOOL_NAMES, KIND, KINDS, KIND_TOOLS, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
+    SCRIPT_EXTS, SCRIPT_EXTS_MAC, NOTE_MARK, TOOL_NAMES, KIND, KINDS, KIND_TOOLS, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = helpers;
   if (typeof window === "undefined" || !window.api) return; // under Node: the helpers only
@@ -538,6 +550,7 @@
   const OFF = {
     enabled: false, auto: false, ask: true, roots: [], askWrite: true, web: false, askWeb: true, shell: false, askShell: true,
     library: false, libraryDir: "", shellName: "", shellCwd: "", backupDir: "", maxRounds: MAX_ROUNDS,
+    foreignRoots: [], libraryHint: "",
   };
   let cfg = Object.assign({}, OFF);
   // The turn whose tool calls are being handled:
@@ -564,7 +577,10 @@
         enabled: state.enabled === true,
         auto: state.auto === true,
         ask: state.ask !== false,
-        roots: Array.isArray(state.roots) ? state.roots.filter((r) => r && typeof r.path === "string") : [],
+        // The folders of another computer (a Mac keeps what a Windows settings file named) are listed in Settings
+        // but are not folders here: nothing is offered for them.
+        roots: Array.isArray(state.roots) ? state.roots.filter((r) => r && typeof r.path === "string" && r.foreign !== true) : [],
+        foreignRoots: Array.isArray(state.roots) ? state.roots.filter((r) => r && typeof r.path === "string" && r.foreign === true) : [],
         askWrite: state.askWrite !== false,
         web: state.web === true,
         askWeb: state.askWeb !== false,
@@ -573,6 +589,7 @@
         library: state.library === true,
         maxRounds: cleanRounds(state.maxRounds),
         libraryDir: str(state.libraryDir),
+        libraryHint: str(state.libraryHint),
         shellName: str(state.shellName),
         shellCwd: str(state.shellCwd),
         backupDir: str(state.backupDir),
@@ -1031,7 +1048,9 @@
   function warnings(kind, c) {
     const w = [];
     // The write tools' own warnings, such as a file that will be saved in another encoding.
-    if (kind === "write" && Array.isArray(c.warnings)) {
+    // On a Mac the main process also notes on a read or a command that macOS will ask the user for permission
+    // (a folder such as Documents or an external disk); nowhere else does a read or a command card carry warnings.
+    if ((kind === "write" || ((kind === "read" || kind === "shell") && pagePlatform() === "darwin")) && Array.isArray(c.warnings)) {
       for (const x of c.warnings.slice(0, 5)) if (typeof x === "string" && x) w.push(visible(x.slice(0, 500)));
     }
     if (kind === "shell") {
@@ -1047,6 +1066,13 @@
     return w;
   }
 
+  // What a command touches, in a few sentences (the main process: shellrisk.js, a Mac only), shown under the
+  // warnings of its card in the same style. A phone is shown the same lines (pendingAsk).
+  function riskLines(kind, c) {
+    if (kind !== "shell" || pagePlatform() !== "darwin" || !Array.isArray(c.risks)) return [];
+    return c.risks.slice(0, 4).filter((x) => typeof x === "string" && x).map((x) => visible(x.slice(0, 300)));
+  }
+
   function askCard(call, now) {
     const args = safeArgs(call.arguments);
     const c = now.card || {};
@@ -1055,6 +1081,7 @@
     card.appendChild(el("div", "fa-card-q", question(call.name, c)));
     cardBody(call.name, c, card);
     for (const text of warnings(kind, c)) card.appendChild(el("div", "fa-card-warn", text));
+    for (const text of riskLines(kind, c)) card.appendChild(el("div", "fa-card-warn fa-risk", text));
 
     const det = el("details", "fa-args");
     det.appendChild(el("summary", "", "Arguments as sent"));
@@ -1296,7 +1323,10 @@
     q("faLibraryHint").textContent = cfg.libraryDir
       ? "Reads your Zotero library in " + cfg.libraryDir + " (read-only, no network): titles, authors, abstracts and the text Zotero extracted from your PDFs. " +
         "What it finds goes to the model, with no card to allow each search."
-      : "No Zotero library was found (the app looks in your Zotero folder, or the one named by ZOTERO_DIR).";
+      : pagePlatform() === "darwin"
+        ? "No Zotero library was found (the app looks in ~/Zotero and in the data folder Zotero's profile names; ZOTERO_DIR, when set, is used instead)." +
+          (cfg.libraryHint ? " " + cfg.libraryHint : "")
+        : "No Zotero library was found (the app looks in your Zotero folder, or the one named by ZOTERO_DIR).";
     q("faAskShell").checked = cfg.askShell;
     q("faAskWeb").disabled = !cfg.web;
     q("faAskShell").disabled = !cfg.shell;
@@ -1312,7 +1342,7 @@
 
     const list = q("faRoots");
     list.innerHTML = "";
-    if (!cfg.roots.length) list.appendChild(el("div", "fa-none", "No folders yet."));
+    if (!cfg.roots.length && !cfg.foreignRoots.length) list.appendChild(el("div", "fa-none", "No folders yet."));
     for (const r of cfg.roots) {
       // exists: true, false (missing), or null: the folder did not answer in time (an offline
       // network folder, for one).
@@ -1336,6 +1366,19 @@
         window.api.removeFileRoot(r.path).then(setCfg, (e) => saveFailed("Could not remove the folder", e));
       });
       row.append(name, w, rm);
+      list.appendChild(row);
+    }
+    // A folder another computer's settings named (a Windows drive on a Mac): kept in the file, not used here.
+    for (const r of cfg.foreignRoots) {
+      const row = el("div", "fa-root missing");
+      const name = el("span", "fa-root-path", r.path + " (not on this computer)");
+      name.title = r.path + "\nThis folder was chosen on another computer (Windows). It is kept in the settings, and the file tools do not use it here. Remove it from the list when it is not needed.";
+      const rm = el("button", "fa-root-rm", "Remove");
+      rm.type = "button";
+      rm.addEventListener("click", () => {
+        window.api.removeFileRoot(r.path).then(setCfg, (e) => saveFailed("Could not remove the folder", e));
+      });
+      row.append(name, rm);
       list.appendChild(row);
     }
   }
@@ -1438,7 +1481,7 @@
       if (cap) blocks.push({ cap, text: "" });
       return {
         callId: String(callId), kind: now.kind, tool: call.name, question: question(call.name, c), rows, blocks,
-        warnings: warnings(now.kind, c), args: argsText(safeArgs(call.arguments)), askedAt: now.askedAt || 0,
+        warnings: warnings(now.kind, c).concat(riskLines(now.kind, c)), args: argsText(safeArgs(call.arguments)), askedAt: now.askedAt || 0,
         // A card that was forced by a phone's limit (see limitTurn) can be answered only on the PC, by any phone.
         pcOnly: limited(now.kind),
       };

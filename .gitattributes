@@ -1,0 +1,7 @@
+*.sh text eol=lf
+*.command text eol=lf
+*.plist text eol=lf
+*.png binary
+*.icns binary
+# This file too: a Windows checkout (core.autocrlf=true) would otherwise write it with CRLF.
+.gitattributes text eol=lf

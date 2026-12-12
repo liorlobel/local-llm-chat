@@ -4,6 +4,20 @@ if (!window.api) {
   throw new Error("renderer running outside Electron");
 }
 const $ = (id) => document.getElementById(id);
+// What the page knows about the computer comes from platform.js (index.html loads it first). It is read where
+// it is needed, never kept, and a page without it (the tests, an older index.html) is the Windows page this always was.
+const isMac = () => !!(window.Platform && window.Platform.isMac);
+// Whether a key press is the shortcut key: Ctrl or the Windows key off a Mac (what the handlers always tested), Command alone on one.
+const primary = (e) => (window.Platform ? window.Platform.primary(e) : (e.ctrlKey || e.metaKey));
+// A hint that names a shortcut is written for this computer: Ctrl+K reads as Command-K on a Mac, and as it is anywhere else.
+const shortcutText = (text) => (window.Platform ? window.Platform.shortcut(text) : text);
+// A Mac may turn a typed quote into a curly one, or correct a word, in a box that holds code, JSON or a command
+// (System Settings > Keyboard > Text Input): such a box asks it not to. Spell checking is left as it is.
+function plainText(el) {
+  if (!el || !isMac()) return;
+  el.setAttribute("autocorrect", "off");
+  el.setAttribute("autocapitalize", "off");
+}
 
 /* ---------------- state ---------------- */
 const LS = { convs: "llmchat.conversations.v1", settings: "llmchat.settings.v1", theme: "llmchat.theme", model: "llmchat.model" };
@@ -304,18 +318,40 @@ function saveSettings(quiet) {
 if (storedSettings.compress !== false) saveSettings(true);
 
 /* ---------------- theme ---------------- */
-function applyTheme(theme) {
+// auto: the theme is the system's own, not a choice of the person. On a Mac that is not remembered, so that the next
+// start and a change of the system's appearance (light by day, dark at night) follow the system again, and the main
+// process is told "system". Everywhere else it is stored as it always was. On a Mac the main process also sets the
+// theme of what the page does not draw (the menus, the pop-ups of the lists, the scroll bars: app:set-theme), so that
+// they agree with the page.
+function applyTheme(theme, auto) {
+  const mac = isMac();
   document.documentElement.setAttribute("data-theme", theme);
-  try { localStorage.setItem(LS.theme, theme); } catch (e) { /* the theme is still applied, only not remembered */ }
+  if (!(mac && auto)) {
+    try { localStorage.setItem(LS.theme, theme); } catch (e) { /* the theme is still applied, only not remembered */ }
+  }
   $("themeBtn").textContent = theme === "dark" ? "Dark" : "Light";
   $("themeBtn").title = theme === "dark" ? "Dark theme. Click for the light theme." : "Light theme. Click for the dark theme.";
+  if (mac && typeof window.api.setTheme === "function") {
+    try {
+      const told = window.api.setTheme(auto ? "system" : theme);
+      if (told && typeof told.catch === "function") told.catch(() => { /* the page is themed; the menus keep the system's look */ });
+    } catch (e) { /* the same */ }
+  }
 }
+const prefersLight = () => !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
 (function initTheme() {
   const saved = localStorage.getItem(LS.theme);
   if (saved === "dark" || saved === "light") { applyTheme(saved); return; }
-  const light = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
-  applyTheme(light ? "light" : "dark");
+  applyTheme(prefersLight() ? "light" : "dark", true);
 })();
+// A Mac on automatic appearance turns dark in the evening: until a choice is made, the page follows it.
+function followSystemTheme() {
+  if (!isMac()) return;
+  const saved = localStorage.getItem(LS.theme);
+  if (saved !== "dark" && saved !== "light") applyTheme(prefersLight() ? "light" : "dark", true);
+}
+const lightQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+if (lightQuery && typeof lightQuery.addEventListener === "function") lightQuery.addEventListener("change", followSystemTheme);
 $("themeBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light");
 });
@@ -464,7 +500,7 @@ function messageEl(msg, isStreaming) {
       sp.textContent = window.Speed.describe(msg.speed);
       wrap.appendChild(sp);
       const conv = currentConv();
-      const slow = conv ? window.Speed.slowdown(conv.messages, msg) : null;
+      const slow = conv ? window.Speed.slowdown(conv.messages, msg, window.Platform && window.Platform.name) : null;
       if (slow) {
         const warn = document.createElement("div");
         warn.className = "speed-warn";
@@ -884,6 +920,7 @@ function startEdit(el, i) {
   const box = document.createElement("div");
   box.className = "edit-box";
   const ta = document.createElement("textarea");
+  plainText(ta);
   ta.value = conv.messages[i].content || "";
   const acts = document.createElement("div");
   acts.className = "edit-actions";
@@ -930,8 +967,25 @@ function startEdit(el, i) {
     e.stopPropagation();
     if (e.isComposing || e.keyCode === 229) return; // a key of the input method, not the box's
     if (e.key === "Escape") cancel();
-    else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
+    else if (e.key === "Enter" && primary(e)) { e.preventDefault(); save(); }
   });
+}
+
+// The sentence the main process says about this computer (tools:get, systemNote: the system, the home folder, how a path
+// looks), asked for once. It goes behind the tool note, in its paragraph, so that the main process, which takes the note
+// off a request by finding its first line, takes this too. Empty until it is known, and where there is nothing to say:
+// only a Mac has a sentence (filetools.js systemNote is empty elsewhere), so only a Mac asks, and the one call that
+// Windows and Linux make at load stays the one of fileaccess.js.
+let hostNote = "";
+try {
+  const asked = isMac() && typeof window.api.getFileAccess === "function" ? window.api.getFileAccess() : null;
+  if (asked && typeof asked.then === "function") {
+    asked.then((s) => { if (s && typeof s.systemNote === "string") hostNote = s.systemNote.trim(); }, () => { /* the sentence is left out */ });
+  }
+} catch (e) { /* the sentence is left out */ }
+function toolNote() {
+  const note = window.FileAccess.systemNote();
+  return hostNote && !note.includes(hostNote) ? note + "\n" + hostNote : note;
 }
 
 // FILE-ACCESS: opts.keepToolHistory keeps the tool calls and results in a request that offers
@@ -949,7 +1003,7 @@ function buildApiMessages(conv, upTo, withTools, opts) {
   if (mark >= 0) sysText = [sysText, SUMMARY_INTRO + "\n" + conv.messages[mark].content].filter(Boolean).join("\n\n");
   // FILE-ACCESS: with the tools on, the system prompt also says what they can reach. This
   // stays last: the main process takes it off again by finding it there.
-  if (withTools && window.FileAccess) sysText = [sysText, window.FileAccess.systemNote()].filter(Boolean).join("\n\n");
+  if (withTools && window.FileAccess) sysText = [sysText, toolNote()].filter(Boolean).join("\n\n");
   if (sysText) out.push({ role: "system", content: sysText });
   // PINNED: what the user pinned above the summary is sent as it was written (text only).
   const pinned = [];
@@ -1728,7 +1782,7 @@ function setupSearchBox() {
   const sb = document.createElement("input");
   sb.className = "searchbox";
   sb.dir = "auto";
-  sb.placeholder = "Search chats (Ctrl+K)";
+  sb.placeholder = "Search chats (" + shortcutText("Ctrl+K") + ")";
   sb.addEventListener("input", () => { searchQuery = sb.value; renderConvList(); });
   sb.addEventListener("keydown", (e) => {
     e.stopPropagation();
@@ -1738,15 +1792,48 @@ function setupSearchBox() {
   const convList = $("convList");
   convList.parentNode.insertBefore(sb, convList);
 }
+// The menu's Settings (Cmd+,) and Check for Updates are within reach while the dialog is open, and its boxes hold what was
+// typed and is stored only when it closes: opening it again would put the stored values back over that.
+const settingsShown = () => !$("settingsOverlay").classList.contains("hidden");
+// Settings > Updates in view, with a check started (updates-ui.js offers window.checkUpdatesNow; without it the section is only shown).
+function openUpdates() {
+  if (!settingsShown()) openSettings();
+  const title = Array.from($("settingsCard").querySelectorAll(".upd-title")).find((t) => t.textContent.trim() === "Updates");
+  const section = title && title.parentNode;
+  if (section && typeof section.scrollIntoView === "function") section.scrollIntoView({ block: "start" });
+  if (typeof window.checkUpdatesNow === "function") window.checkUpdatesNow();
+}
+// The Models menu of the top bar (launchers-ui.js), when this computer has one and it is not open already.
+function openModelsMenu() {
+  const button = $("loadBtn");
+  const menu = $("loadMenu");
+  if (!button || button.classList.contains("hidden") || (menu && !menu.classList.contains("hidden"))) return;
+  button.click();
+}
+// The Mac menu has the keys for these commands (menu.js) and the page may hear the press too, so the same command
+// twice within this long is one press. Elsewhere the page's own handler below runs alone and nothing is dropped.
+const UI_REPEAT_MS = 300;
+let lastUI = { cmd: "", at: 0 };
 window.api.onUI((d) => {
   if (!d) return;
+  if (isMac()) {
+    const now = Date.now();
+    if (d.cmd === lastUI.cmd && now - lastUI.at < UI_REPEAT_MS) return;
+    lastUI = { cmd: d.cmd, at: now };
+  }
   if (d.cmd === "newChat") newChat();
   else if (d.cmd === "export") exportCurrentChat();
   else if (d.cmd === "search") focusSearch();
   else if (d.cmd === "find") { if (window.FindBar) window.FindBar.open(); }
-  else if (d.cmd === "focusInput") inputEl.focus(); // the global shortcut (hotkey.js) brought the window up
+  else if (d.cmd === "focusInput" || d.cmd === "prompt") inputEl.focus(); // the global shortcut (hotkey.js) brought the window up
+  else if (d.cmd === "settings") { if (!settingsShown()) openSettings(); }
+  else if (d.cmd === "checkUpdates") openUpdates();
+  else if (d.cmd === "models") openModelsMenu();
 });
 document.addEventListener("keydown", (e) => {
+  // On a Mac the application menu has these keys and the page leaves them to it: a press that reached both would start
+  // two chats or open two Save dialogs, and Control+K, N and E are text editing keys in a box there.
+  if (isMac()) return;
   if (!(e.ctrlKey || e.metaKey)) return;
   const k = (e.key || "").toLowerCase();
   if (k === "k") { e.preventDefault(); focusSearch(); }
@@ -2228,7 +2315,7 @@ function injectAttachUI() {
   // A paperclip, drawn as an inline SVG so it follows the text colour (currentColor)
   // and needs no image file.
   btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
-  btn.title = "Attach images, Office files or PDFs - or press Ctrl+V, or drop files here";
+  btn.title = "Attach images, Office files or PDFs - or press " + shortcutText("Ctrl+V") + ", or drop files here";
   btn.setAttribute("aria-label", "Attach images, Office files or PDFs");
   const picker = document.createElement("input");
   picker.type = "file";
@@ -2377,6 +2464,7 @@ function buildPromptModal() {
     "</div>" +
     "</div>";
   document.body.appendChild(ov);
+  plainText(ov.querySelector("#promptText"));
   ov.addEventListener("click", (e) => { if (e.target === ov) closePromptModal(); });
   ov.querySelector("#presetLoad").addEventListener("click", loadPreset);
   ov.querySelector("#presetSave").addEventListener("click", savePreset);
@@ -2427,3 +2515,9 @@ function injectPromptBtn() {
 // Esc closes the dialog too: see closeOverlay, next to Stop.
 
 injectPromptBtn();
+
+// Last, when every box and button of this file is there: a static label that carries a shortcut (data-shortcut) is
+// written for this computer, and the boxes that hold prompts and code ask a Mac not to correct them.
+if (window.Platform) window.Platform.apply(document);
+plainText(inputEl);
+plainText($("setSystem"));

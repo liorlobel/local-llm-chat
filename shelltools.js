@@ -4,7 +4,9 @@
 // approval card, and runCommand() only after a yes. Nothing in this file asks; it only runs.
 //
 // This runs in the Electron main process, so nothing here may block. The only synchronous
-// file-system work is a one-time, cached lookup of the shell (a few lookups). The
+// file-system work is a one-time, cached lookup of the shell (a few lookups), and on macOS a look
+// at a few usual local tool folders until the login shell has answered (shellenv.js: the folders of a
+// PATH themselves are never looked at). The
 // start folder is looked at without blocking: a folder that looks local can still be slow (a
 // mapped network drive, a junction to a share, a USB disk waking up), and a blocking look
 // froze the whole app. checkCommand() waits for the answer at most opts.folderWaitMs (2 s)
@@ -24,17 +26,26 @@
 //    PowerShell versions write errors as CLIXML and hold them back until the shell exits, so a
 //    command stopped at its time limit lost its errors; and PowerShell 7 reports an unclosed
 //    quote or bracket in an inline script with no message at all.
-//  - Linux and macOS: /bin/bash -c (or /bin/sh), in a new process group and session.
+//  - Linux: /bin/bash -c (or /bin/sh), in a new process group and session.
+//  - macOS: the same, with Apple's /bin/bash (3.2, always there), else /bin/zsh, else /bin/sh. It
+//    is not a login shell: the PATH comes from shellenv.js (see the environment below).
 //
 // Safety rules:
 //  - stdin is the null device, so anything that asks a question gets no answer and fails at
-//    once instead of waiting until the time limit. Without a terminal (the new session),
-//    sudo cannot ask for a password either.
+//    once instead of waiting until the time limit. That is no guard against sudo: where it needs
+//    no password (NOPASSWD, or Touch ID set up for it) it runs as administrator, and Stop cannot
+//    end what it started as root. The approval card is the only control; on macOS it also says
+//    what the command mentions (shellrisk.js).
 //  - The environment is the app's own without ELECTRON_RUN_AS_NODE and NODE_OPTIONS: they are
 //    meant for this app and would change any Electron app or Node program the command starts.
+//    On macOS, where the caller gave none, it has the PATH and a few tool variables of the user's
+//    login shell as well (an app started from Finder has launchd's bare PATH), and LANG and TERM
+//    when there were none.
 //  - Every run has a time limit. At the limit, or when the user presses Stop, the whole
-//    process tree is killed: taskkill /T on Windows, the process group elsewhere. On Windows
-//    a process whose parent had already exited is no longer in the tree and survives.
+//    process tree is ended: taskkill /T on Windows; on macOS SIGTERM to the process group, and
+//    SIGKILL once a grace period has passed (git, brew and pip remove their lock files on SIGTERM);
+//    SIGKILL to the process group on Linux. On Windows a process whose parent had already exited
+//    is no longer in the tree and survives.
 //  - Memory is bounded: while a command runs, only the first and the last 40,000 characters
 //    of its output are kept, and the model gets at most 20,000 of them.
 //  - The promise always settles and never rejects. Once the shell has exited, its output
@@ -61,6 +72,7 @@ const SHELL_LIMITS = Object.freeze({
   keepChars: 40000,       // output kept while a command runs: the first and the last this many characters
   drainMs: 500,           // after the shell exits, how long its output pipes may stay open
   killWaitMs: 5000,       // after a kill, how long to wait for the process to end before giving up on it
+  termGraceMs: 2500,      // macOS: after SIGTERM, how long the process group may take before SIGKILL
   folderWaitMs: 2000,     // how long checkCommand waits for the start folder to answer
   defaultTimeoutSec: 60,
   maxTimeoutSec: 600,
@@ -102,22 +114,36 @@ function findPwsh() {
   return isThere(std) ? std : null;
 }
 
-let shellCache = null;
+// The shell found for each platform asked about, so that the look (a few file checks) is made once.
+const shellCache = new Map();
 
-// The shell commands run in: { kind: "pwsh" | "powershell" | "bash" | "sh", exe }.
-function shellInfo() {
-  if (shellCache) return shellCache;
+// The shell commands run in: { kind: "pwsh" | "powershell" | "bash" | "zsh" | "sh", exe }.
+// opts is for the tests: platform (default: this computer's, read now) and exists(path) (default
+// fs.existsSync); with an exists given, nothing is cached.
+function shellInfo(opts) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const platform = o.platform || process.platform;
+  // Another platform's answer, found by looking at this computer's files, would be wrong and is not kept.
+  const own = typeof o.exists !== "function" && platform === process.platform;
+  if (own && shellCache.has(platform)) return shellCache.get(platform);
+  const exists = typeof o.exists === "function" ? o.exists : (p) => fs.existsSync(p);
   let info;
-  if (IS_WIN) {
+  if (platform === "win32") {
     const pwsh = findPwsh();
     info = pwsh
       ? { kind: "pwsh", exe: pwsh }
       : { kind: "powershell", exe: path.win32.join(systemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe") };
+  } else if (platform === "darwin") {
+    // Apple's bash 3.2 is on every Mac and is what models write for (zsh reads a command otherwise:
+    // unquoted variables are not split, arrays start at 1). zsh and sh are only for a Mac without it.
+    info = exists("/bin/bash") ? { kind: "bash", exe: "/bin/bash" }
+      : exists("/bin/zsh") ? { kind: "zsh", exe: "/bin/zsh" } : { kind: "sh", exe: "/bin/sh" };
   } else {
-    info = fs.existsSync("/bin/bash") ? { kind: "bash", exe: "/bin/bash" } : { kind: "sh", exe: "/bin/sh" };
+    info = exists("/bin/bash") ? { kind: "bash", exe: "/bin/bash" } : { kind: "sh", exe: "/bin/sh" };
   }
-  shellCache = Object.freeze(info);
-  return shellCache;
+  info = Object.freeze(info);
+  if (own) shellCache.set(platform, info);
+  return info;
 }
 
 const isPowerShell = (shell) => shell.kind === "pwsh" || shell.kind === "powershell";
@@ -222,9 +248,9 @@ function argsFor(shell, command) {
     return ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", PS_BOOTSTRAP];
   }
   if (isPowerShell(shell)) return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", PS_BOOTSTRAP];
-  // "--" ends bash's and sh's options: without it a command that starts with - or + was read
+  // "--" ends bash's, zsh's and sh's options: without it a command that starts with - or + was read
   // as more options, and nothing ran. Only for them: other programs would take "--" for the command.
-  if (shell.kind === "bash" || shell.kind === "sh") return ["-c", "--", command];
+  if (shell.kind === "bash" || shell.kind === "zsh" || shell.kind === "sh") return ["-c", "--", command];
   return ["-c", command];
 }
 
@@ -241,25 +267,57 @@ const fn = (name, description, properties, required) => ({
 const PS51_FILES = " Its file commands read and write UTF-8 with a byte order mark (-Encoding Default reads an ANSI file); " +
   "for a script or JSON file that another program reads, use -Encoding ASCII or [IO.File]::WriteAllText with a full path.";
 
-function shellSentence(kind) {
-  switch (kind || shellInfo().kind) {
+// What the model is told about a Mac's userland: Apple ships bash 3.2 and BSD tools, which are not
+// what models know best (bash 5 and GNU). The Homebrew sentence is true because of shellenv.js.
+// (readlink -f is not in the list: macOS 12.3 added it, and the oldest macOS here is 13.)
+const MAC_BSD = "BSD tools: no GNU sed -i without an extension, no grep -P";
+const MAC_BREW = "Homebrew tools are on PATH when installed.";
+
+function shellSentence(kind, platform = process.platform) {
+  switch (kind || shellInfo({ platform }).kind) {
     case "pwsh": return "It runs in PowerShell 7 on Windows, so use PowerShell syntax.";
     case "powershell": return "It runs in Windows PowerShell 5.1, so use PowerShell syntax; && and || do not work there, use ; instead." + PS51_FILES;
-    case "bash": return "It runs in bash on " + (process.platform === "darwin" ? "macOS." : "Linux.");
+    case "bash":
+      return platform === "darwin"
+        ? "It runs in bash 3.2 on macOS (" + MAC_BSD + ", no declare -A, no mapfile). " + MAC_BREW
+        : "It runs in bash on Linux.";
+    case "zsh": return "It runs in zsh on macOS (" + MAC_BSD + "). " + MAC_BREW;
     default: return "It runs in sh (a POSIX shell).";
   }
 }
 
-const NO_INPUT_FLAGS = IS_WIN ? "-Force, -Confirm:$false or a program's -y" : "-y or --yes";
+const noInputFlags = (platform) => (platform === "win32" ? "-Force, -Confirm:$false or a program's -y" : "-y or --yes");
 // Programs that write in the system's code page, whatever the console is set to (see ShellOutput).
-const OEM_NOTE = IS_WIN ? " Old console tools (tree, attrib, robocopy, findstr) garble non-ASCII names: use Get-ChildItem." : "";
+const oemNote = (platform) => (platform === "win32"
+  ? " Old console tools (tree, attrib, robocopy, findstr) garble non-ASCII names: use Get-ChildItem." : "");
+
+// The shell a platform's commands usually run in, for asking about a platform other than this
+// computer's, whose files cannot be looked at (only the tests do that).
+const USUAL_KIND = { win32: "pwsh", darwin: "bash" };
+
+// The text the model gets for run_command, for a platform (default: this computer's, read now).
+function toolDescription(platform = process.platform) {
+  const kind = platform === process.platform ? shellInfo().kind : USUAL_KIND[platform] || "bash";
+  return "Run a command on the user's computer and get its output (stdout and stderr together) and exit code. " +
+    shellSentence(kind, platform) + " The user must approve each command before it runs. Nothing can be typed into a " +
+    "running command, so it must not wait for input: use flags such as " + noInputFlags(platform) + ". " +
+    "Long output is cut in the middle." + oemNote(platform);
+}
+
+// The shell as the approval card, Settings and the note to the model name it. shell: what
+// shellInfo() returns (default: this computer's).
+function shellName(shell, platform = process.platform) {
+  const kind = (shell || shellInfo()).kind;
+  if (platform === "darwin") {
+    const mac = { bash: "bash 3.2 on macOS", zsh: "zsh on macOS", sh: "sh on macOS" }[kind];
+    if (mac) return mac;
+  }
+  return { pwsh: "PowerShell 7", powershell: "Windows PowerShell", bash: "bash", sh: "sh" }[kind] || kind;
+}
 
 const SHELL_TOOL_DEFS = [
   fn("run_command",
-    "Run a command on the user's computer and get its output (stdout and stderr together) and exit code. " +
-      shellSentence() + " The user must approve each command before it runs. Nothing can be typed into a " +
-      "running command, so it must not wait for input: use flags such as " + NO_INPUT_FLAGS + ". " +
-      "Long output is cut in the middle." + OEM_NOTE,
+    toolDescription(),
     {
       command: str("The command to run. Several lines are allowed."),
       cwd: str("Folder to run it in: a full path, or a path relative to the default folder."),
@@ -326,6 +384,10 @@ function expandHome(p) {
 // read as a missing shell.
 const MAX_WIN_CWD = 258;
 
+// A macOS path holds at most 1023 bytes (PATH_MAX is 1024, with the closing NUL): past that no
+// program can be started in the folder, and spawn does not say why.
+const MAX_MAC_CWD = 1023;
+
 // \\?\C:\x and \\.\C:\x are C:\x spelled for the Win32 API. cmd.exe takes them for network
 // paths ("UNC paths are not supported") and runs in C:\Windows instead, so they become C:\x.
 function localForm(p) {
@@ -381,7 +443,7 @@ function lookAtFolderSoon(p, waitMs) {
 
 // The folder a command would start in, from the arguments alone: nothing on the disk is
 // looked at here.
-function cwdArg(args, defaultCwd) {
+function cwdArg(args, defaultCwd, platform = process.platform) {
   const raw = pick(args, "cwd", true);
   let p = "";
   if (raw !== undefined) {
@@ -394,6 +456,10 @@ function cwdArg(args, defaultCwd) {
     }
   }
   const full = localForm(path.resolve(defaultCwd, expandHome(p)));
+  if (platform === "darwin" && Buffer.byteLength(full) > MAX_MAC_CWD) {
+    throw new ShellError("The folder " + full + " is too long for macOS to run a command in (" + fmtNum(Buffer.byteLength(full)) +
+      " bytes, limit " + MAX_MAC_CWD + "). Use a shorter path, or change to this folder inside the command.", "Folder path too long");
+  }
   if (IS_WIN && full.length > MAX_WIN_CWD) {
     throw new ShellError("The folder " + full + " is too long for Windows to run a command in (" + fmtNum(full.length) +
       " characters, limit " + MAX_WIN_CWD + "). Use a shorter path, or change to this folder inside the command.", "Folder path too long");
@@ -453,7 +519,7 @@ function jobFor(args, o) {
   if (typeof o.defaultCwd !== "string" || !o.defaultCwd) throw new ShellError("No default folder is set for commands.", "No default folder");
   const shell = shellFrom(o);
   const command = commandArg(a);
-  return { command, cwd: cwdArg(a, o.defaultCwd), timeoutSec: timeoutArg(a, o), shell };
+  return { command, cwd: cwdArg(a, o.defaultCwd, o.platform || process.platform), timeoutSec: timeoutArg(a, o), shell };
 }
 
 // How long checkCommand waits for the start folder: opts.folderWaitMs when it is a number of
@@ -629,12 +695,14 @@ class ShellOutput {
 // ---------- running ----------
 
 // The environment for the command: the app's own, without the variables meant for it (and
-// without a stray copy of the one that carries the command).
-function cleanEnv(src) {
+// without a stray copy of the one that carries the command). platform is for the tests (default:
+// this computer's, read now).
+function cleanEnv(src, platform = process.platform) {
+  const win = platform === "win32";
   const env = {};
   for (const [k, v] of Object.entries(src || {})) {
     if (v === undefined || v === null) continue;
-    const name = IS_WIN ? k.toUpperCase() : k;
+    const name = win ? k.toUpperCase() : k;
     if (name === "ELECTRON_RUN_AS_NODE" || name === "NODE_OPTIONS" || name === COMMAND_VAR) continue;
     env[k] = String(v);
   }
@@ -642,15 +710,54 @@ function cleanEnv(src) {
   // arrives as a replacement character, and Hebrew is a UnicodeEncodeError), not in the
   // console's UTF-8, which is all this app reads.
   // Its UTF-8 mode fixes that; a user who set PYTHONUTF8 (to 0, say) keeps their own.
-  if (!Object.keys(env).some((k) => (IS_WIN ? k.toUpperCase() : k) === "PYTHONUTF8")) env.PYTHONUTF8 = "1";
+  if (!Object.keys(env).some((k) => (win ? k.toUpperCase() : k) === "PYTHONUTF8")) env.PYTHONUTF8 = "1";
+  // An app started from Finder has no LANG (the C locale: tools read bytes, not UTF-8 text, and
+  // garble Hebrew names) and no TERM (clear, less and tput complain). Terminal sets both; a value
+  // that is there stays.
+  if (platform === "darwin") {
+    if (!env.LANG && !env.LC_ALL) env.LANG = "en_US.UTF-8";
+    if (!env.TERM) env.TERM = "dumb";
+  }
   return env;
 }
 
-// Kills the process and everything it started, then calls done. On Windows, taskkill runs
+// macOS: SIGTERM to the process group first, so that what the command started (git, brew, pip,
+// hdiutil) can remove its lock files and half-written downloads, then SIGKILL to the group when
+// SHELL_LIMITS.termGraceMs have passed and some of it is still there. done is called as soon as
+// the group is gone, or after the SIGKILL. kill and setTimeout are for the tests.
+const TERM_POLL_MS = 100;
+
+function endGroup(child, done, o) {
+  const kill = o.kill || ((pid, signal) => process.kill(pid, signal));
+  const wait = o.setTimeout || setTimeout;
+  // Signal 0 only asks: ESRCH means nobody is left in the group, EPERM that somebody is but is not ours to signal.
+  const alive = () => {
+    try { kill(-child.pid, 0); return true; } catch (e) { return !!e && e.code === "EPERM"; }
+  };
+  try { kill(-child.pid, "SIGTERM"); } catch (e) { /* the group is gone */ }
+  let waited = 0;
+  const poll = () => {
+    if (!alive()) { done(); return; }
+    if (waited >= SHELL_LIMITS.termGraceMs) {
+      try { kill(-child.pid, "SIGKILL"); } catch (e) { /* gone, or not ours to signal */ }
+      try { child.kill("SIGKILL"); } catch (e) { /* already gone */ }
+      done();
+      return;
+    }
+    waited += TERM_POLL_MS;
+    wait(poll, TERM_POLL_MS);
+  };
+  poll();
+}
+
+// Ends the process and everything it started, then calls done. On Windows, taskkill runs
 // first and child.kill() only after it: killing the shell first would leave its children
 // with no parent, and taskkill /T finds a tree only through a live parent.
-function killTree(child, done) {
-  if (IS_WIN) {
+// opts is for the tests: platform (default: this computer's, read now), execFile, kill, setTimeout.
+function killTree(child, done, opts) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const platform = o.platform || process.platform;
+  if (platform === "win32") {
     let called = false;
     const after = () => {
       if (called) return;
@@ -660,15 +767,20 @@ function killTree(child, done) {
     };
     try {
       const taskkill = path.win32.join(systemRoot(), "System32", "taskkill.exe");
-      execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 4000 }, after);
+      (o.execFile || execFile)(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 4000 }, after);
     } catch (e) {
       after();
     }
     return;
   }
+  if (platform === "darwin") {
+    endGroup(child, done, o);
+    return;
+  }
   // The shell was started in its own process group (detached), so this reaches everything
   // in it, background jobs included, unless something moved itself to a new group.
-  try { process.kill(-child.pid, "SIGKILL"); } catch (e) { /* the group is gone */ }
+  const kill = o.kill || ((pid, signal) => process.kill(pid, signal));
+  try { kill(-child.pid, "SIGKILL"); } catch (e) { /* the group is gone */ }
   try { child.kill("SIGKILL"); } catch (e) { /* already gone */ }
   done();
 }
@@ -684,8 +796,100 @@ function finalResult(r) {
 // is -1073741819 (0xC0000005), the number the model will find explained.
 const exitCodeOf = (code) => (IS_WIN && typeof code === "number" && code > 0x7fffffff ? code - 0x100000000 : code);
 
-// Starts the run and returns the function that stops it.
+// ---------- macOS: how a run's failures are explained ----------
+
+// What the model is told, after the output, when macOS is the likely reason for what it saw.
+const MAC_PRIVACY_HINT = "macOS may be waiting for a permission prompt on the Mac itself, or access was refused " +
+  "(Privacy & Security > Files and Folders, or Full Disk Access). Ask the user to look for the prompt, or to allow " +
+  "Local LLM Chat there, then run the command again; do not look for another way around it.";
+// "Operation not permitted" with no guarded folder in sight: it can as well be a system protection (SIP)
+// or a file owned by root, which no setting changes, so this says so and does not forbid anything.
+const MAC_REFUSED_HINT = "macOS may be waiting for a permission prompt on the Mac itself, or refused access: a privacy " +
+  "setting (Privacy & Security > Files and Folders, or Full Disk Access) can be allowed there for Local LLM Chat, but a " +
+  "system protection or a file owned by another user cannot be changed by any setting.";
+const MAC_XCODE_HINT = "The Xcode command line tools are not installed: ask the user to run xcode-select --install " +
+  "in Terminal (macOS may have opened an install window), and do not retry git, python3, make or clang until that is done.";
+const MAC_NOT_FOUND_HINT = "command not found: it may not be on the PATH that an app started from Finder gives its " +
+  "commands. Look in /opt/homebrew/bin and /usr/local/bin before taking it as not installed.";
+
+const XCODE_MISSING = /xcode-select: (?:note|error): [^\n]*developer tools|xcrun: error: invalid active developer path/i;
+// A path in the command that macOS guards with a permission prompt: Desktop, Documents, Downloads
+// (also as ~ or $HOME), iCloud Drive, a drive.
+const PRIVACY_MENTION = /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s]+)\/(?:Desktop|Documents|Downloads|Library\/Mobile Documents)(?![\w.-])|\/Volumes\//i;
+
+// Whether p is in a folder macOS guards with a permission prompt (a name macOS compares without
+// regard to case).
+function inPrivacyFolder(p, home) {
+  const lower = String(p).toLowerCase();
+  if (lower === "/volumes" || lower.startsWith("/volumes/")) return true;
+  return !!home && ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].some((name) => {
+    const dir = (home + "/" + name).toLowerCase();
+    return lower === dir || lower.startsWith(dir + "/");
+  });
+}
+
+// The notes to add to the result r of a command on macOS, as a list of texts (none elsewhere).
+// job: { cwd, command }, for where it ran and what it mentioned.
+function macosHints(r, platform, job) {
+  if (platform !== "darwin") return [];
+  const hints = [];
+  let home = "";
+  try { home = os.homedir(); } catch (e) { /* no home folder to compare with */ }
+  const where = job && (inPrivacyFolder(job.cwd, home) || PRIVACY_MENTION.test(job.command));
+  if (/Operation not permitted/.test(r.text)) hints.push(where || PRIVACY_MENTION.test(r.text) ? MAC_PRIVACY_HINT : MAC_REFUSED_HINT);
+  else if (r.timedOut && where) hints.push(MAC_PRIVACY_HINT);
+  if (XCODE_MISSING.test(r.text)) hints.push(MAC_XCODE_HINT);
+  if (r.exitCode === 127) hints.push(MAC_NOT_FOUND_HINT);
+  return hints;
+}
+
+// A start that failed on macOS, in words for the model, when the error code says more than
+// "the shell could not be started": { text, summary }, or null for the other errors.
+function macSpawnFailure(e, job) {
+  switch (e && e.code) {
+    case "ENAMETOOLONG":
+      return { text: "Error: the folder " + job.cwd + " is too long for macOS to run a command in. Use a shorter path, or change to this folder inside the command.", summary: "Folder path too long" };
+    case "EACCES":
+    case "EPERM":
+      return {
+        text: "Error: macOS did not let the app start the shell " + job.shell.exe + " in " + job.cwd +
+          " (permissions or privacy protection: see Privacy & Security > Files and Folders, or Full Disk Access).",
+        summary: "macOS refused to start it",
+      };
+    case "E2BIG":
+      return { text: "Error: the command and its environment are too large for the system to start.", summary: "Command too large" };
+    case "EMFILE":
+      return { text: "Error: the app has too many files open to start a command. Try again in a moment.", summary: "Too many open files" };
+    case "ENOENT":
+      // Node says the program is missing when it is the folder that went since it was looked at.
+      return fs.existsSync(job.shell.exe)
+        ? { text: "Error: the folder " + job.cwd + " is gone, so no command was started in it.", summary: "Folder not found" }
+        : null;
+    default:
+      return null;
+  }
+}
+
+const shellenvOf = (o) => o.shellenv || require("./shellenv");
+
+// The environment of a run on macOS when the caller gave none: the app's own with the PATH (and
+// a few variables) of the user's login shell. The first run waits for that, at most as long as the
+// look takes (a few seconds), and it is the app's own environment when it cannot be had.
+async function loginEnv(o) {
+  try {
+    const shellenv = shellenvOf(o);
+    await shellenv.userPath();
+    return shellenv.envFor(process.env);
+  } catch (e) {
+    return process.env;
+  }
+}
+
+// Starts the run and returns the function that stops it. o.platform, o.shellenv: for the tests.
 function startRun(job, o, resolve) {
+  const platform = o.platform || process.platform;
+  // On macOS a run with no environment of the caller's gets the login shell's PATH (loginEnv).
+  const hydrate = platform === "darwin" && !o.env;
   const out = new ShellOutput(SHELL_LIMITS.keepChars);
   const writers = [];
   const timers = new Set();
@@ -709,6 +913,8 @@ function startRun(job, o, resolve) {
     const body = out.render();
     if (folderError) return { ok: false, text: "Error: " + folderError.message, summary: folderError.summary };
     if (spawnError) {
+      const mac = platform === "darwin" ? macSpawnFailure(spawnError, job) : null;
+      if (mac) return { ok: false, text: mac.text, summary: mac.summary };
       return {
         ok: false,
         text: "Error: the shell " + job.shell.exe + " could not be started (" + (spawnError.message || spawnError.code || "error") + ").",
@@ -745,6 +951,12 @@ function startRun(job, o, resolve) {
     return { ok: false, text: "Ended by signal " + signal + " after " + secs + " s\n\n" + body, summary: "Ended by " + signal + " (" + secs + " s)" };
   };
 
+  // On macOS the notes of macosHints come after the output, outside the cut that keeps it short.
+  const withHints = (r) => {
+    const hints = macosHints(r, platform, job);
+    return hints.length ? Object.assign({}, r, { text: r.text + hints.map((h) => "\n[" + h + "]").join("") }) : r;
+  };
+
   const settle = () => {
     if (settled) return;
     settled = true;
@@ -756,7 +968,7 @@ function startRun(job, o, resolve) {
     if (child) {
       for (const p of [child.stdout, child.stderr]) if (p && !p.destroyed) p.destroy();
     }
-    resolve(finalResult(result()));
+    resolve(finalResult(withHints(result())));
   };
 
   // The run is over, unless taskkill is still at work: then it ends when taskkill does.
@@ -777,17 +989,20 @@ function startRun(job, o, resolve) {
     stopReason = reason;
     if (!child || !child.pid) { settle(); return; }
     later(SHELL_LIMITS.killWaitMs, settle);
-    killing = IS_WIN;
+    // On macOS too the run waits for the kill: SIGTERM gives the group a grace period, and the
+    // result must not come before what it started is really gone.
+    killing = platform === "win32" || platform === "darwin";
     killTree(child, () => {
       killing = false;
       if (finishWhenKilled) settle();
-    });
+    }, { platform });
   };
 
-  const launch = () => {
+  // base: the environment to start from, when the caller gave none and macOS has made one.
+  const launch = (base) => {
     try {
       // Inside the try, as launch can run in a promise callback, where a throw would be lost.
-      const env = cleanEnv(o.env || process.env);
+      const env = cleanEnv(base || o.env || process.env, platform);
       if (isPowerShell(job.shell) && typeof job.shell.args !== "function") env[COMMAND_VAR] = job.command;
       child = spawn(job.shell.exe, argsFor(job.shell, job.command), {
         cwd: job.cwd,
@@ -821,6 +1036,10 @@ function startRun(job, o, resolve) {
     child.on("exit", (code, signal) => {
       if (exit) return;
       exit = { code: exitCodeOf(code), signal, at: Date.now() };
+      // Not found: the tool may have been installed since the login shell was asked for the PATH.
+      if (hydrate && exit.code === 127) {
+        try { shellenvOf(o).note127(); } catch (e) { /* the PATH stays as it is */ }
+      }
       // 'close' follows once both pipes are closed, which a background process holding them
       // can put off indefinitely, so the run ends after a short drain at the latest.
       if (!settled) later(SHELL_LIMITS.drainMs, finish);
@@ -836,7 +1055,9 @@ function startRun(job, o, resolve) {
   lookAtFolder(job.cwd).then(() => {
     if (settled) return;
     looked = true;
-    launch();
+    if (!hydrate) { launch(); return; }
+    // The time limit and Stop run meanwhile, and a run that has ended by then starts nothing.
+    return loginEnv(o).then((env) => { if (!settled) launch(env); });
   }, (e) => {
     if (settled) return;
     folderError = e;
@@ -874,6 +1095,9 @@ function runCommand(args, opts) {
 module.exports = {
   SHELL_TOOL_DEFS, SHELL_TOOL_NAMES, SHELL_LIMITS,
   runCommand, shellInfo, checkCommand,
+  toolDescription, // the text the model gets for run_command, for a platform
+  shellName, // the shell as the approval card and Settings name it
   shellSentence, // for the tests: the sentence about the shell, for any kind of shell
   ShellOutput, // for the tests: the output buffer on its own
+  argsFor, cleanEnv, killTree, macosHints, macSpawnFailure, // for the tests: the parts a platform decides
 };

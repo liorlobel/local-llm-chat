@@ -26,7 +26,9 @@ function refsOf(rel) {
   };
   if (rel.endsWith(".js")) {
     for (const m of text.matchAll(/require\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)/g)) add(m[1]);
-    for (const m of text.matchAll(/__dirname\s*,\s*["']([\w.-]+\.(?:js|html|css|ps1))["']/g)) add(m[1]);
+    // (png, icns, json, plist and sh too: the Dock icon of a run from source is icon.png next to __dirname, and a script
+    // or a property list that is read from the app's own folder must be packed as well.)
+    for (const m of text.matchAll(/__dirname\s*,\s*["']([\w.-]+\.(?:js|html|css|ps1|png|icns|json|plist|sh))["']/g)) add(m[1]);
     for (const m of text.matchAll(/loadFile\(\s*["']([\w.-]+\.html)["']/g)) add(m[1]);
   } else if (rel.endsWith(".html")) {
     for (const m of text.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) add(m[1]);
@@ -45,7 +47,10 @@ test("every file the app loads is in build.files", () => {
     assert.ok(fs.existsSync(path.join(ROOT, f)), f + " is loaded but does not exist");
     for (const r of refsOf(f)) if (!seen.has(r)) todo.push(r);
   }
-  const missing = [...seen].filter((f) => !listed.has(f));
+  // icon.png is the Dock icon of a copy run from source (main.js, only while app.isPackaged is false); an installed app
+  // has its icon from the Info.plist that electron-builder writes from build.mac.icon, so nothing in the package reads it.
+  const sourceRunOnly = new Set(["icon.png"]);
+  const missing = [...seen].filter((f) => !listed.has(f) && !sourceRunOnly.has(f));
   assert.deepEqual(missing, [], "loaded by the app but not packed: " + missing.join(", "));
   // The walk reached the tool modules, so it really follows the lazy requires.
   for (const f of ["preload.js", "index.html", "renderer.js", "filetools-worker.js", "filetools.js", "writetools.js"]) {
@@ -83,6 +88,8 @@ test("each release carries what the app needs to update itself", () => {
 // ---------- the workflows ----------
 
 const workflowText = (name) => fs.readFileSync(path.join(ROOT, ".github", "workflows", name), "utf8");
+// Every workflow file there is, so that a new one cannot escape the checks that name no file.
+const workflowFiles = () => fs.readdirSync(path.join(ROOT, ".github", "workflows")).filter((f) => /\.ya?ml$/.test(f)).sort();
 
 // The text of one job: from its "  name:" line to the next job, or the end.
 function jobOf(text, name) {
@@ -97,7 +104,8 @@ function jobOf(text, name) {
 }
 
 test("every action the workflows use is pinned to a commit, not to a tag that can be moved", () => {
-  for (const file of ["ci.yml", "release.yml"]) {
+  assert.deepEqual(workflowFiles(), ["ci.yml", "release-mac.yml", "release.yml"], "a new workflow is one more file to look at here");
+  for (const file of workflowFiles()) {
     const uses = [...workflowText(file).matchAll(/^\s*(?:- )?uses:\s*(\S+)/gm)].map((m) => m[1]);
     assert.ok(uses.length > 0, file + " uses no action?");
     for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, file + ": " + u);
@@ -111,6 +119,18 @@ test("CI runs on Windows too, where the Windows-only tests are not skipped", () 
   assert.match(ci, /runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}/);
   assert.match(ci, /fail-fast:\s*false/, "a failure on one system does not hide the other");
   assert.match(ci, /persist-credentials:\s*false/);
+});
+
+test("CI also runs on a Mac with Apple silicon, and on no other Mac image", () => {
+  const ci = workflowText("ci.yml");
+  assert.match(ci, /os:\s*\[[^\]]*macos-15[^\]]*\]/);
+  // macos-14 is retired (2 November 2026); "latest" moves to a newer image under us; "-intel" and "-large" are x64 machines,
+  // which would hide what only arm64 shows. Every label in every workflow is macos-15.
+  for (const file of workflowFiles()) {
+    const labels = [...workflowText(file).matchAll(/\bmacos-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g)].map((m) => m[0]);
+    for (const label of labels) assert.equal(label, "macos-15", file + ": " + label);
+  }
+  assert.match(jobOf(ci, "test"), /npm run test:serial/, "the tests that measure time run one file at a time on the Mac");
 });
 
 test("the release build has a read-only token that is not kept, and only the publish job, which runs no npm, can write", () => {
@@ -135,6 +155,40 @@ test("a release is built only when its tag is the version in package.json", () =
   assert.match(build.slice(guard - 300, guard + 300), /package\.json/);
   assert.match(build.slice(guard, guard + 300), /exit 1/);
   assert.match(build.slice(guard - 400, guard), /shell:\s*bash/, "the same shell on every runner");
+});
+
+// ---------- the Mac ----------
+
+const readText = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
+
+test("platform.js is the first script of the page and is packed; the phone's page has none", () => {
+  const srcs = [...readText("index.html").matchAll(/<script[^>]*\ssrc="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(srcs[0], "platform.js", "before everything that asks it");
+  assert.ok(listed.has("platform.js"));
+  assert.ok(!/platform\.js|window\.Platform/.test(readText("phone.html") + readText("phone.js")), "the phone's browser has no platform.js, and its page never reads one");
+});
+
+test("the files the Mac port added to the program are packed", () => {
+  for (const f of ["platform.js", "shellenv.js", "shellrisk.js", "menu.js", "keepawake.js", "loginitem.js"]) {
+    assert.ok(listed.has(f), f + " is not in build.files");
+    assert.ok(fs.existsSync(path.join(ROOT, f)), f);
+  }
+  // Nothing of the tests, the fixtures or the build folder is packed.
+  const notPacked = [...listed].filter((f) => /^(test|build|\.github)\b|fixtures|\.test\.js$/.test(f));
+  assert.deepEqual(notPacked, []);
+});
+
+test("every test file is in the test list, and the one-file-at-a-time list holds the same files", () => {
+  const files = fs.readdirSync(__dirname).filter((f) => f.endsWith(".test.js")).map((f) => "test/" + f).sort();
+  const listOf = (script) => pkg.scripts[script].split(/\s+/).filter((x) => /^test\/.*\.test\.js$/.test(x)).sort();
+  assert.deepEqual(listOf("test"), files, "a test file that is not in package.json's test script never runs in CI");
+  assert.deepEqual(listOf("test:serial"), files);
+});
+
+test("no secret in the pull-request workflow or in the Windows release", () => {
+  // Secrets only in the steps that sign (release-mac.yml), by name, never in the pull-request build.
+  assert.ok(!/secrets\./.test(workflowText("ci.yml")), "ci.yml runs for pull requests: no secret in it");
+  assert.ok(!/secrets\./.test(workflowText("release.yml")), "the Windows release uses the token and nothing else");
 });
 
 // ---------- the README ----------
@@ -175,4 +229,19 @@ test("the README states the limits the code has, and none of the claims that sto
     "no runtime dependencies",
     "Node.js](https://nodejs.org) 22.12",
   ]) assert.ok(!readme.includes(stale), "the README still says: " + stale);
+});
+
+// What a Mac user must be able to find in the README: the system it needs, how an app that is not notarized is let in,
+// and where the data is.
+test("the README tells a Mac user what is needed, how to open the app, and where the data is", () => {
+  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8").replace(/\s+/g, " ");
+  const says = (text) => assert.ok(readme.includes(text), "the README does not say: " + text);
+  says("macOS 13");
+  says("Apple silicon");
+  says("Open Anyway");
+  says("xattr -dr com.apple.quarantine");
+  says("Application Support/local-llm-chat");
+  // The build is what the README says it is.
+  assert.equal(pkg.build.mac.minimumSystemVersion, "13.0");
+  assert.deepEqual(pkg.build.mac.target.map((t) => t.target + ":" + t.arch.join(",")), ["dmg:arm64", "zip:arm64"]);
 });

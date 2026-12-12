@@ -5,13 +5,15 @@
 // remembered by one export is visible to the next.
 
 const test = require("node:test");
+const { withPlatform, PC_PLATFORM } = require("./helpers/fake-platform");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 
 const { loadMain } = require("./helpers/electron-stub");
 
-const main = loadMain();
+// (The menu is built when main.js loads, so it is loaded as a PC: on a Mac host the Mac menu has tests of its own.)
+const main = withPlatform(PC_PLATFORM, () => loadMain());
 const lastAsked = () => main.saveDialog.calls[main.saveDialog.calls.length - 1];
 const exportsDir = path.join(main.paths.home, "exports");
 fs.mkdirSync(exportsDir);
