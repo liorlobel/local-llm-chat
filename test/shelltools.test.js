@@ -13,6 +13,7 @@ const fs = require("fs");
 const http = require("http");
 const os = require("os");
 const path = require("path");
+const { execFileSync } = require("child_process");
 const { pathToFileURL } = require("url");
 
 const st = require("../shelltools");
@@ -71,12 +72,20 @@ function readPid(file) {
 }
 
 // kill(pid, 0) succeeds for a zombie too (dead, but not yet reaped by its new parent), so on
-// Linux the process state decides.
+// Linux and macOS the process state decides (macOS has no /proc: ps tells).
 function isAlive(pid) {
   try {
     process.kill(pid, 0);
   } catch (e) {
     return e.code === "EPERM";
+  }
+  if (process.platform === "darwin") {
+    try {
+      const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
+      return state !== "" && state[0] !== "Z";
+    } catch (e) {
+      return false; // ps exits 1 when there is no such process
+    }
   }
   if (process.platform !== "linux") return true;
   try {
@@ -84,6 +93,18 @@ function isAlive(pid) {
     return stat[stat.lastIndexOf(")") + 2] !== "Z";
   } catch (e) {
     return false;
+  }
+}
+
+// What a process runs: its command line on Linux (/proc), its executable through ps on macOS (no
+// /proc there). "" when that cannot be told, and the caller then leaves the process alone: a
+// PID may have been reused by something that is not ours to kill.
+function commOf(pid) {
+  try {
+    if (process.platform === "linux") return fs.readFileSync("/proc/" + pid + "/cmdline", "utf8");
+    return execFileSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).trim();
+  } catch (e) {
+    return "";
   }
 }
 
@@ -95,6 +116,11 @@ async function waitFor(cond, ms) {
   }
   return cond();
 }
+
+// On macOS the first run that has no environment of its own waits for the PATH of the login shell
+// (shellenv.js, up to 5 s): asked here, so that none of the timed tests pays for it. Elsewhere it
+// does nothing.
+test.before(() => require("../shellenv").prime());
 
 test.after(async () => {
   if (WIN && pingAddrs.length) {
@@ -111,11 +137,7 @@ test.after(async () => {
       const pid = readPid(file);
       if (!pid || !isAlive(pid)) continue;
       // Only a sleep the tests started: a PID can be reused.
-      try {
-        if (!fs.readFileSync("/proc/" + pid + "/cmdline", "utf8").startsWith("sleep")) continue;
-      } catch (e) {
-        if (process.platform === "linux") continue;
-      }
+      if (!path.basename(commOf(pid)).startsWith("sleep")) continue;
       try { process.kill(pid, "SIGKILL"); } catch (e) { /* already gone */ }
     }
   }
@@ -192,6 +214,9 @@ test("the tool definition is a short function in OpenAI format", () => {
   assert.match(def.function.description, /must not wait for input/);
   assert.ok(def.function.description.length < 600, def.function.description.length + " characters");
   assert.deepEqual(JSON.parse(JSON.stringify(st.SHELL_TOOL_DEFS)), st.SHELL_TOOL_DEFS);
+  // The text for a Mac, which says more about the shell, is as short.
+  assert.ok(st.toolDescription("darwin").length < 600, st.toolDescription("darwin").length + " characters");
+  assert.equal(def.function.description, st.toolDescription());
 });
 
 test("SHELL_LIMITS", () => {
@@ -1393,6 +1418,11 @@ test("the command's environment has Python's UTF-8 mode on, unless the user's ow
 test("Python prints non-ASCII text through a pipe as UTF-8", { timeout: 60000 }, async (t) => {
   const { spawnSync } = require("child_process");
   const py = WIN ? "python" : "python3";
+  // On a Mac without the command line tools, python3 is a stub that opens an install window: not asked.
+  if (process.platform === "darwin" && spawnSync("xcode-select", ["-p"]).status !== 0) {
+    t.skip("the Xcode command line tools are not installed");
+    return;
+  }
   const probe = spawnSync(py, ["-c", "print(1)"], { encoding: "utf8" });
   if (probe.error || probe.status !== 0) { t.skip("no Python on PATH"); return; }
   const r = await run({ command: py + " -c \"print('caf' + chr(0xe9) + ' ' + chr(0x5e9) + chr(0x5dc))\"" });

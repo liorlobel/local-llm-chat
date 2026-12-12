@@ -35,7 +35,9 @@ async function make(t, o = {}) {
     clients(n) { this.clientLog.push(n); },
   };
   const changes = [];
-  const remote = createRemote(Object.assign({ file, dir: APP, version: "1.2.3", bridge, onChange: (s) => changes.push(s), now: () => clock.t }, o.opts));
+  // These tests are the Windows reference (what state(), the session and the messages say, to the letter), so the platform is
+  // pinned and the answers are the same on every machine the tests run on; what a Mac says is in mac-remote.test.js.
+  const remote = createRemote(Object.assign({ file, dir: APP, version: "1.2.3", bridge, onChange: (s) => changes.push(s), now: () => clock.t, platform: "win32" }, o.opts));
   const port = o.port || (await freePort());
   t.after(() => remote.dispose());
   await remote.start();

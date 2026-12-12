@@ -17,6 +17,11 @@
 // Local models). The separate LLM Tray program does the same job; while it runs, this icon stays
 // off so that there are not two.
 //
+// On a Mac it is an item in the menu bar, with a menu of its own (menuMac). There is no graphics
+// routing there (no NVIDIA driver, and the model lives in unified memory), so gpu.js is not used at
+// all, and nothing about the card is shown. The newest notice is also the first line of the menu,
+// because a notification needs a signed app and the menu is the place that always works.
+//
 // Everything that touches the system is in `sys` and `gpu`, and the Electron classes are passed
 // in, so the logic is tested with fakes (test/indicator.test.js).
 
@@ -24,7 +29,13 @@ const fs = require("fs");
 const path = require("path");
 const { execFile } = require("child_process");
 const trayicons = require("./trayicons");
-const { loadedLauncher, defaultSys: launcherSys } = require("./launchers");
+const { loadedLauncher, defaultSys: launcherSys, imageMatches } = require("./launchers");
+
+// Where the status icon exists: the tray on Windows, the menu bar on a Mac.
+const isSupportedPlatform = (platform) => platform === "win32" || platform === "darwin";
+
+// What stands in for gpu.js on a Mac: it says there is no card and does nothing.
+const NO_GPU = Object.freeze({ router: null, usedMiB: async () => -1, memoryText: async () => "", holders: async () => [] });
 
 const DEFAULTS = Object.freeze({
   tray: true,           // show the icon (only when launchers.json has a model)
@@ -121,7 +132,10 @@ function tailLines(file, n) {
 function createIndicator(deps) {
   const { electron, launchers, host } = deps;
   const sys = deps.sys || defaultSys();
-  const gpu = deps.gpu || defaultGpu();
+  // A fake sys that names no platform is the Windows one the tests were written for.
+  const platform = deps.platform || (host && host.platform) || sys.platform || "win32";
+  const mac = platform === "darwin";
+  const gpu = mac ? NO_GPU : deps.gpu || defaultGpu();
   const settingsFile = deps.settingsFile;
   const logDir = deps.logDir;
   const autoPoll = deps.autoPoll !== false;
@@ -162,6 +176,8 @@ function createIndicator(deps) {
 
   const notes = new Set();                 // notices stay referenced until they close
   let lastNote = { title: "", body: "", click: null };
+  let noticeFailed = false;                // macOS: the system refused a notice, and that was logged (once)
+  let lastPaint = "";                      // macOS: the icon and tooltip last set
   let disposed = false;
 
   // ----- settings -----
@@ -200,12 +216,35 @@ function createIndicator(deps) {
 
   function iconFor(kind) {
     if (!images) images = {};
-    if (!images[kind]) images[kind] = trayicons.icon(electron.nativeImage, kind);
+    if (!images[kind]) images[kind] = mac ? trayicons.icon(electron.nativeImage, kind, { platform }) : trayicons.icon(electron.nativeImage, kind);
     return images[kind];
+  }
+
+  // The newest notice in one line, for the menu and the settings page.
+  function noticeText() {
+    if (!lastNote.title) return "";
+    const first = String(lastNote.body).split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
+    const s = lastNote.title + (first ? ": " + first : "");
+    return s.length > 120 ? s.slice(0, 117) + "..." : s;
+  }
+
+  // The menu bar item is set only when what it shows has changed: the poll runs every few seconds.
+  function paintMac() {
+    const b = state === "ready" && busy;
+    const kind = b ? "busy" : ICON[state];
+    try {
+      const tip = "Local LLM: " + (modelName && isUp(state) ? modelName + ", " : "") + text() + (b ? ", answering" : "");
+      const key = kind + "|" + tip;
+      if (key === lastPaint) return;
+      tray.setImage(iconFor(kind));
+      tray.setToolTip(tip.length > 120 ? tip.slice(0, 119) : tip);
+      lastPaint = key;
+    } catch (e) { log("icon failed: " + e.message); }
   }
 
   function paint() {
     if (!tray) return;
+    if (mac) { paintMac(); return; }
     const b = state === "ready" && busy;
     try {
       tray.setImage(iconFor(b ? "busy" : ICON[state]));
@@ -227,6 +266,17 @@ function createIndicator(deps) {
       const n = new electron.Notification({ title: String(title).slice(0, 60), body: String(body).slice(0, 250), silent: kind !== "warn" });
       notes.add(n);
       const done = () => notes.delete(n);
+      if (mac) {
+        // A Mac may never say "close" (or show the notice at all: it needs a signed app and the user's
+        // permission), so the list is capped, and a refusal is logged once, not once a notice.
+        if (notes.size > 20) notes.delete(notes.values().next().value);
+        n.on("failed", (e, why) => {
+          done();
+          if (noticeFailed) return;
+          noticeFailed = true;
+          log("notices cannot be shown by macOS (" + String(typeof why === "string" ? why : (e && e.message) || "no reason given") + "); the newest one is the first line of the menu");
+        });
+      }
       n.on("close", done);
       n.on("click", () => { done(); if (click2) { try { click2(); } catch (e) { log("notice click failed: " + e.message); } } });
       n.show();
@@ -256,7 +306,7 @@ function createIndicator(deps) {
 
   // ----- polling -----
 
-  const isServer = (cfg, image) => String(image).toLowerCase().replace(/\.exe$/, "") === cfg.serverProcess.toLowerCase().replace(/\.exe$/, "");
+  const isServer = (cfg, image) => imageMatches(cfg.serverProcess, image);
 
   async function take() {
     const cfg = launchers.getConfig();
@@ -478,14 +528,9 @@ function createIndicator(deps) {
 
   // ----- the menu -----
 
-  function menuTemplate() {
-    const cfg = launchers.getConfig();
-    const up = state === "starting" || isUp(state);
-    const switching = phase === "stopping" || phase === "starting" || phase === "loading";
-    const head = (modelName && up ? modelName + ": " : "Local LLM: ") + text();
-    const t = [{ label: head, enabled: false }];
-    if (gpuMemText) t.push({ label: gpuMemText, enabled: false });
-    t.push({ label: gpuText(), enabled: false }, { type: "separator" });
+  // One entry for each model of launchers.json (Start, Switch to, is loaded), then the one that stops the server.
+  function modelItems(cfg, up, switching) {
+    const t = [];
     for (const l of cfg.launchers) {
       let label = "Start " + l.name;
       let enabled = !switching && state === "stopped";
@@ -495,7 +540,48 @@ function createIndicator(deps) {
       else if (isUp(state)) { label = "Switch to " + l.name; enabled = !switching; }
       t.push({ label, type: checked ? "checkbox" : "normal", checked, enabled, click: () => pick(l.id) });
     }
-    t.push({ label: "Stop the server (unload the model)", enabled: up && !switching, click: () => stopServer({}) }, { type: "separator" });
+    t.push({ label: "Stop the server (unload the model)", enabled: up && !switching, click: () => stopServer({}) });
+    return t;
+  }
+
+  // What the system says about the login item ('enabled', 'requires-approval', 'not-registered',
+  // 'not-found'), "" when the host does not tell.
+  function loginStatus() {
+    try { return host.loginItemStatus ? String(host.loginItemStatus() || "") : ""; } catch (e) { return ""; }
+  }
+
+  // The folder of the server log: the logs of the launcher in use (the server's and the start's).
+  function openLogFolder() {
+    const file = serverLogPath();
+    const dir = file ? path.dirname(file) : logDir;
+    if (dir && fs.existsSync(dir)) host.openPath(dir);
+    else note("Log", "There is no log yet.", "info", null, true);
+  }
+
+  // The menu on a Mac: the newest notice, the state, the window, the models, then what is set, then the files.
+  function menuMac(cfg, up, switching, head) {
+    const t = [];
+    if (noticeText()) t.push({ label: "Last: " + noticeText(), enabled: false });
+    t.push({ label: head, enabled: false }, { type: "separator" });
+    t.push({ label: "Open Local LLM Chat", click: () => host.showWindow() }, { type: "separator" });
+    t.push(...modelItems(cfg, up, switching), { type: "separator" });
+    t.push({ label: "Open at login", type: "checkbox", checked: !!(host.loginItem && host.loginItem()), enabled: !!host.packaged, click: (item) => host.setLoginItem(!!item.checked) });
+    if (loginStatus() === "requires-approval") t.push({ label: "Approve it in System Settings > General > Login Items", enabled: false });
+    t.push({ type: "separator" }, { label: "Open log folder", click: () => openLogFolder() }, { label: "Edit launchers.json", click: editFile });
+    t.push({ type: "separator" }, { label: "Quit Local LLM Chat (the model keeps running)", click: () => host.quit() });
+    return t;
+  }
+
+  function menuTemplate() {
+    const cfg = launchers.getConfig();
+    const up = state === "starting" || isUp(state);
+    const switching = phase === "stopping" || phase === "starting" || phase === "loading";
+    const head = (modelName && up ? modelName + ": " : "Local LLM: ") + text();
+    if (mac) return menuMac(cfg, up, switching, head);
+    const t = [{ label: head, enabled: false }];
+    if (gpuMemText) t.push({ label: gpuMemText, enabled: false });
+    t.push({ label: gpuText(), enabled: false }, { type: "separator" });
+    t.push(...modelItems(cfg, up, switching), { type: "separator" });
     t.push({ label: "Move new apps to the Intel GPU while the model runs", type: "checkbox", checked: settings.gpuRouting, enabled: process.platform === "win32", click: (item) => setSettings({ gpuRouting: !!item.checked }) });
     t.push({ label: "Keep running in the tray when the window is closed", type: "checkbox", checked: settings.keepRunning, click: (item) => setSettings({ keepRunning: !!item.checked }) });
     t.push({ label: "Start with Windows (hidden, in the tray)", type: "checkbox", checked: !!(host.loginItem && host.loginItem()), enabled: !!host.packaged, click: (item) => host.setLoginItem(!!item.checked) });
@@ -551,10 +637,13 @@ function createIndicator(deps) {
     if (!LAUNCH_PHASES.has(phase)) { state = "stopped"; busy = false; modelName = ""; currentId = ""; expectedStop = false; vramBase = 0; vramWarned = false; }
     try {
       const t = new electron.Tray(iconFor(ICON[state]));
+      // A click on a menu bar item opens the menu at once; a double click is two clicks, not a gesture.
+      if (mac && typeof t.setIgnoreDoubleClickEvents === "function") t.setIgnoreDoubleClickEvents(true);
       t.on("click", popMenu);
       t.on("right-click", popMenu);
       tray = t;
       known = false;
+      lastPaint = "";
     } catch (e) {
       // No notification area to put it in (Explorer is not running): no icon, and so no keeping running.
       log("the icon could not be made: " + e.message);
@@ -568,6 +657,7 @@ function createIndicator(deps) {
     if (!tray) return;
     try { tray.destroy(); } catch (e) { /* gone */ }
     tray = null;
+    lastPaint = "";
     log("indicator hidden");
   }
 
@@ -598,6 +688,7 @@ function createIndicator(deps) {
       supported, shown: shown(), blockedBy, hasLaunchers,
       state, text: text(),
       loginItem: !!(host.loginItem && host.loginItem()), packaged: !!host.packaged,
+      platform, gpuSupported: platform === "win32", loginItemStatus: loginStatus(), lastNotice: noticeText(),
     };
   }
 
@@ -625,14 +716,14 @@ function createIndicator(deps) {
 
   // Said once, the first time a closed window leaves the app in the tray.
   function hiddenToTray() {
-    if (settings.hintShown) return;
+    if (mac || settings.hintShown) return;                         // a Mac keeps the app in the Dock: nothing to explain
     settings.hintShown = true;
     save();
     note("Still running", "Local LLM Chat is in the system tray. Click the icon to open the chat, load a model, or quit.", "info", () => host.showWindow(), true);
   }
 
   async function start() {
-    log("started (" + (supported ? "windows" : "unsupported platform") + ")");
+    log("started (" + (supported ? (mac ? "macos" : "windows") : "unsupported platform") + ")");
     await refreshActive();
     if (autoPoll && !exeTimer) {
       exeTimer = setInterval(() => { if (settings.tray) refreshActive().catch(() => {}); }, EXE_CHECK_MS);
@@ -657,4 +748,4 @@ function createIndicator(deps) {
   };
 }
 
-module.exports = { createIndicator, cleanSettings, DEFAULTS, defaultSys, tailLines };
+module.exports = { createIndicator, isSupportedPlatform, cleanSettings, DEFAULTS, defaultSys, tailLines };

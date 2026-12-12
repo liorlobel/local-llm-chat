@@ -19,8 +19,9 @@ const T = { timeout: 30000 };
 // paper in the trash, a book, and two collections.
 function makeLibrary(t) {
   const { DatabaseSync } = require("node:sqlite");
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-zot-"));
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-zot-copies-"));
+  // The real path of the temp folder: on a Mac os.tmpdir() is a link (/var is /private/var).
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-zot-")));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-zot-copies-")));
   t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(tmp, { recursive: true, force: true }); });
   const db = new DatabaseSync(path.join(dir, "zotero.sqlite"));
   db.exec(`

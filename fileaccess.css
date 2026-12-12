@@ -17,11 +17,11 @@
 .fa-step.fa-ask .fa-dot, .fa-run .fa-dot, .fa-wait .fa-dot { background: var(--wait); }
 .fa-step.fa-ask .fa-dot, .fa-run .fa-dot { animation: pulse 1.2s infinite alternate; }
 .fa-off { opacity: .75; }
-.fa-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; }
+.fa-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Code", Menlo, monospace; font-size: 12px; }
 .fa-sum { flex-shrink: 1; max-width: 50%; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fa-out { margin-top: 4px; }
 .fa-out summary, .fa-args summary { cursor: pointer; color: var(--text-muted); font-size: 12px; }
-.fa-out pre, .fa-pre { margin: 6px 0 2px; max-height: 320px; overflow: auto; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fa-out pre, .fa-pre { margin: 6px 0 2px; max-height: 320px; overflow: auto; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: Consolas, "Cascadia Code", Menlo, monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* The approval card */
 .fa-card { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 8px; background: var(--bg); }
@@ -29,7 +29,7 @@
 .fa-card-q { font-weight: 600; font-size: 13px; margin-bottom: 8px; }
 .fa-rows { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; margin-bottom: 8px; font-size: 12.5px; }
 .fa-k { color: var(--text-muted); }
-.fa-v { font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.fa-v { font-family: Consolas, "Cascadia Code", Menlo, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .fa-cap { color: var(--text-muted); font-size: 12px; margin-top: 4px; }
 .fa-card .fa-pre { max-height: 260px; margin-bottom: 8px; }
 .fa-command { border-color: var(--danger); }
@@ -39,6 +39,7 @@
 .fa-ctx { color: var(--text-muted); }
 .fa-args { margin: 0 0 8px; }
 .fa-card-warn { color: var(--danger); font-size: 12.5px; margin-bottom: 8px; }
+.fa-card-warn.fa-risk { margin-top: -4px; padding-left: 10px; }
 .fa-card-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .fa-card-btns button { padding: 6px 14px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text); font-size: 12.5px; cursor: pointer; }
 .fa-card-btns button:hover { background: var(--bg-hover); }
@@ -55,7 +56,7 @@
 .fa-check input { accent-color: var(--accent); margin: 0; }
 .fa-roots { display: flex; flex-direction: column; gap: 4px; margin: 0 0 10px; }
 .fa-root { display: flex; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 4px 6px 4px 10px; }
-.fa-root-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; }
+.fa-root-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Code", Menlo, monospace; font-size: 12px; }
 .fa-root.missing .fa-root-path { color: var(--danger); }
 .fa-root.silent .fa-root-path { color: var(--wait); }
 #settingsCard label.fa-root-write { display: flex; align-items: center; gap: 4px; margin: 0; font-size: 12px; color: var(--text-muted); white-space: nowrap; cursor: pointer; }

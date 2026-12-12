@@ -21,6 +21,10 @@
   bar.append(note, btn, menu);
 
   let st = null;                       // the last status from the main process
+  // Whether this is a Mac, where the model sits in memory and not on a graphics card: the page's
+  // Platform when there is one (read now: a test sets it after the load), else what the status says.
+  const isMac = () => { const P = window.Platform || null; return P ? !!P.isMac : !!(st && st.platform === "darwin"); };
+  let settingsText = null;             // the two paragraphs of Settings > Local models whose words differ on a Mac
   const startedAt = Date.now();        // idle time counts from here until the first chat
   let checking = false;                // an idle check is under way
 
@@ -83,6 +87,14 @@
     const busy = !!st && busyPhase(st.phase);
     btn.disabled = busy;
     btn.textContent = busy ? st.message : "Models ▾";
+    paintSettingsText();
+  }
+
+  // The Settings text is built with the Windows words; a Mac gets its own: the kinds of script it runs, and memory where Windows says graphics card.
+  function paintSettingsText() {
+    if (!settingsText || !isMac()) return;
+    settingsText.intro.textContent = "The Models button in the top bar loads, switches and unloads a model by running the launcher scripts listed in launchers.json. On a Mac a launcher is a shell script (.sh, .zsh or .command), a PowerShell script (.ps1, needs PowerShell 7), a Python script (.py) or any program that is marked as executable (chmod +x); ~/ means your home folder.";
+    settingsText.idle.textContent = "Frees the memory by itself, for another app for example. Only a model this app can load again is unloaded, and never while a reply is being written. Chatting with the same server from another program does not count as activity here; a model started outside this app (by a script or in Terminal) counts from the moment it appears.";
   }
 
   let seenPid;                         // pid of the server last reported running (0: none; undefined: no status yet)
@@ -142,8 +154,8 @@
       menu.appendChild(row(l.name, loaded ? "loaded" : (run ? "switch" : "load"), () => pick(l.id), loaded || writing, loaded ? "on" : ""));
     }
     if (run && run.ours) {
-      const free = row("Free the GPU: unload " + (run.name || "the loaded model"), "", unload, writing);
-      free.title = "Takes the model off the graphics card, for a game for example. It comes back from this menu with one click.";
+      const free = row((isMac() ? "Free the memory: unload " : "Free the GPU: unload ") + (run.name || "the loaded model"), "", unload, writing);
+      free.title = (isMac() ? "Takes the model out of memory, for another app for example." : "Takes the model off the graphics card, for a game for example.") + " It comes back from this menu with one click.";
       menu.appendChild(free);
     } else if (run) {
       const p = document.createElement("div");
@@ -239,11 +251,12 @@
     sec.className = "upd-section";
     sec.innerHTML =
       '<div class="upd-title">Local models</div>' +
-      '<p class="upd-text">The Models button in the top bar loads, switches and unloads a model by running the launcher scripts listed in launchers.json.</p>' +
+      '<p class="upd-text" id="launchIntro">The Models button in the top bar loads, switches and unloads a model by running the launcher scripts listed in launchers.json.</p>' +
       '<label class="idle-row">Unload the model after <input type="number" id="idleMin" min="0" max="1440" step="5" /> minutes without chatting (0 = never)</label>' +
-      '<p class="upd-text">Frees the graphics card by itself, for a game for example. Only a model this app can load again is unloaded, and never while a reply is being written. Chatting with the same server from another program does not count as activity here; a model started outside this app (by the tray or a script) counts from the moment it appears.</p>' +
+      '<p class="upd-text" id="launchIdle">Frees the graphics card by itself, for a game for example. Only a model this app can load again is unloaded, and never while a reply is being written. Chatting with the same server from another program does not count as activity here; a model started outside this app (by the tray or a script) counts from the moment it appears.</p>' +
       '<div class="btnrow"><button type="button" id="launchEdit">Edit launchers.json</button></div>';
     card.insertBefore(sec, doneRow);
+    settingsText = { intro: sec.querySelector("#launchIntro"), idle: sec.querySelector("#launchIdle") };
     const idleBox = sec.querySelector("#idleMin");
     idleBox.value = String(idleMinutes());
     idleBox.addEventListener("change", () => {

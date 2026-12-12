@@ -1,6 +1,9 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("api", {
+  // The system the app runs on ("win32", "darwin", "linux"), so that the page can word and key itself
+  // for it (platform.js). A page that does not find it is a Windows page.
+  platform: process.platform,
   detect: (preferredUrl) => ipcRenderer.invoke("app:detect", preferredUrl || ""),
   probe: (url) => ipcRenderer.invoke("app:probe", url || ""),
   // CONTEXT: the window, in tokens, the server gives a model (0 when it does not say).
@@ -12,6 +15,8 @@ contextBridge.exposeInMainWorld("api", {
   onError: (cb) => ipcRenderer.on("chat-error", (_e, d) => cb(d)),
   exportChat: (payload) => ipcRenderer.invoke("export:chat", payload),
   onUI: (cb) => ipcRenderer.on("ui:event", (e, d) => cb(d)),
+  // The look the page has now ("light", "dark" or "system"), for the native parts of the window to follow on a Mac.
+  setTheme: (mode) => ipcRenderer.invoke("app:set-theme", mode),
   // FILE-ACCESS: the model's tools (fileaccess-main.js): settings, the approval card's
   // look-ahead, runs and Stop. Folders are added only through the native picker that
   // addFileRoot opens in the main process.
@@ -36,6 +41,8 @@ contextBridge.exposeInMainWorld("api", {
   checkUpdate: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
   installUpdate: () => ipcRenderer.invoke("update:install"),
+  // A Mac does not install an update itself: this opens the release page in the browser (the page cannot name another).
+  openUpdatePage: () => ipcRenderer.invoke("update:open-page"),
   onUpdate: (cb) => ipcRenderer.on("update:state", (_e, d) => cb(d)),
   // Settings > Your chats, the files the tools replaced (copies made before each change) and
   // the Office files attached to messages. The page names a copy by the id the list gave it.

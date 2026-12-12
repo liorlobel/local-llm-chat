@@ -29,12 +29,20 @@
 //     (whatever NODE_TLS_REJECT_UNAUTHORIZED says) and no proxy; one deadline covers the
 //     whole fetch, and at most 5 MB of decompressed body is read, so a small compressed
 //     "zip bomb" stops there too.
+//
+// On a Mac (opts.platform "darwin", else process.platform: only a test gives another) these also
+// apply, and nothing else about a fetch differs: a file path is not taken for a web address; names
+// that only a local network answers (.local and the like) are refused without a lookup, because
+// macOS would ask the whole network for them; the VPN "fake IP" range is explained when it is the
+// reason for a refusal; https also trusts the roots in the system Keychain (and the ones that
+// NODE_EXTRA_CA_CERTS names, as everywhere); and the request says it comes from a Mac.
 
 const http = require("http");
 const https = require("https");
 const net = require("net");
 const dns = require("dns");
 const os = require("os");
+const tls = require("tls");
 const zlib = require("zlib");
 
 const WEB_LIMITS = {
@@ -133,6 +141,10 @@ for (const [a, p] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127
   ["224.0.0.0", 4], ["240.0.0.0", 4]]) { // 240/4 includes 255.255.255.255
   V4_BLOCKED.addSubnet(a, p, "ipv4");
 }
+// 198.18.0.0/15, which VPN and proxy tools (Surge, Clash, sing-box and the like) answer every name with in "fake IP" mode.
+const FAKE_IP = new net.BlockList();
+FAKE_IP.addSubnet("198.18.0.0", 15, "ipv4");
+const isFakeIp = (ip) => typeof ip === "string" && net.isIP(bareIp(ip)) === 4 && FAKE_IP.check(bareIp(ip), "ipv4");
 const V6_BLOCKED = new net.BlockList();
 for (const [a, p] of [["::", 96], ["100::", 64], ["2001::", 23], ["2001:db8::", 32], ["3fff::", 20],
   ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]]) {
@@ -294,27 +306,40 @@ function headOf(s, n) {
 }
 const clip = (s, n) => (s.length > n ? headOf(s, n - 3) + "..." : s);
 
-function refused(host) {
+// fakeIp: the address a name was answered with when it is one of the "fake IP" kind (a Mac only says so).
+function refused(host, fakeIp) {
+  const why = fakeIp ? " " + host + " was answered with " + fakeIp + ", an address that a VPN or proxy in fake-IP mode (Surge, Clash and" +
+    " similar) hands out for every name; fetch_url cannot tell where it leads. Turn that mode off or exclude this app, then try again." : "";
   return new ToolError("Refused: " + host + " is on this computer or a private network; " +
-    "fetch_url only reaches public web sites.", "Refused " + clip(host, 50) + " (private address)");
+    "fetch_url only reaches public web sites." + why, "Refused " + clip(host, 50) + " (private address)");
 }
+
+// Names that only a local network answers. On a Mac a lookup of one is sent to the whole network (mDNS) and waits for
+// answers, and the result would be refused anyway.
+const LOCAL_NAME_ENDINGS = ["local", "lan", "home.arpa", "internal", "localdomain", "corp", "intranet"];
+const isLocalName = (name) => LOCAL_NAME_ENDINGS.some((e) => name === e || name.endsWith("." + e));
+// A file path written where a web address belongs (a Mac or Linux path, or one under ~; "//host/x" is a web address).
+const isPosixPath = (s) => s === "~" || s.startsWith("~/") || (s.startsWith("/") && !s.startsWith("//"));
+
+const platformOf = (o) => (o && typeof o.platform === "string" && o.platform ? o.platform : process.platform);
 
 // The syntactic checks (rule 1, plus "localhost" names and IP literals from rule 2), with
 // no DNS. Returns { url } or throws an Error whose message is meant for the model.
-// opts.allowPrivate as for fetchUrl (tests only).
+// opts.allowPrivate as for fetchUrl (tests only); opts.platform too.
 function checkUrl(raw, opts) {
-  return checkUrlWith(raw, opts ? opts.allowPrivate : undefined, ownNetworksOnce());
+  return checkUrlWith(raw, opts ? opts.allowPrivate : undefined, ownNetworksOnce(), platformOf(opts));
 }
 
 // checkUrl, with the adapters' networks read through own (see ownNetworksOnce), so that a
 // fetch reads them once for all its redirects.
-function checkUrlWith(raw, allowPrivate, own) {
+function checkUrlWith(raw, allowPrivate, own, platform) {
   let s = raw === undefined || raw === null ? "" : String(raw).trim();
   if (s.length >= 2 && /^(?:<.*>|".*"|'.*')$/s.test(s)) s = s.slice(1, -1).trim();
   if (!s) throw new ToolError("A URL is needed, such as https://example.com/page.", "No URL given");
   if (s.length > WEB_LIMITS.urlChars) {
     throw new ToolError("The URL is too long (" + s.length + " characters; the limit is " + WEB_LIMITS.urlChars + ").", "URL too long");
   }
+  if (platform === "darwin" && isPosixPath(s)) throw new ToolError("That is a file path, not a web address; use read_file.", "Not a web address");
   const m = /^([a-z][a-z0-9+.-]*):/i.exec(s);
   if (s.startsWith("//")) {
     s = "https:" + s;
@@ -354,6 +379,7 @@ function checkUrlWith(raw, allowPrivate, own) {
   let name = host.toLowerCase();
   while (name.endsWith(".")) name = name.slice(0, -1);
   if (allowPrivate !== true && (name === "localhost" || name.endsWith(".localhost"))) throw refused(url.hostname);
+  if (platform === "darwin" && allowPrivate !== true && isLocalName(name)) throw refused(url.hostname);
   if (net.isIP(host) && refusedAddress(host, allowFn(allowPrivate), own)) throw refused(url.hostname);
   return { url };
 }
@@ -1306,6 +1332,9 @@ const REQUEST_HEADERS = {
   "Accept-Language": "en-US,en;q=0.8",
   "Accept-Encoding": "gzip, deflate, br",
 };
+// What a Mac sends in place of the Windows token (the same shape; the frozen "10_15_7" is what every macOS version and chip reports).
+const MAC_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) LocalLLMChat/1.0";
+const requestHeaders = (platform) => Object.assign({}, REQUEST_HEADERS, platform === "darwin" ? { "User-Agent": MAC_USER_AGENT } : null);
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 // Node gives a header value one character per byte (latin1), and the URL parser would
@@ -1364,7 +1393,7 @@ async function checkedAddresses(url, ctx) {
     throw e;
   }
   for (const a of list) {
-    if (!a.family || refusedAddress(a.address, ctx.allow, ctx.own)) throw refused(url.hostname);
+    if (!a.family || refusedAddress(a.address, ctx.allow, ctx.own)) throw refused(url.hostname, ctx.platform === "darwin" && isFakeIp(a.address) ? bareIp(a.address) : "");
   }
   return list;
 }
@@ -1390,24 +1419,43 @@ function pinnedLookup(list) {
   };
 }
 
-function send(url, list, signal) {
+// The roots https trusts when this is not Node's own list. A Mac keeps the roots that a company proxy or a developer added
+// in its Keychain, which Node does not read: the system roots are added to Node's own default list when this Node can list
+// them (22.15 and later), and kept for the redirects of one fetch. null: Node's own list, as everywhere else and when anything
+// goes wrong. (A list given to https.request replaces Node's default list instead of adding to it, so the default list itself
+// is the base: it holds the bundled roots and the ones NODE_EXTRA_CA_CERTS names, as it does on every other platform.)
+function trustStore(ctx) {
+  if (ctx.platform !== "darwin" || typeof ctx.tls.getCACertificates !== "function") return null;
+  if (ctx.ca === undefined) {
+    // (An empty list is not given on: an https.request with ca: [] trusts nothing at all, which no list from a failed read should cause.)
+    try {
+      // (A Node started with the system store on already has those roots in its default list: each one is kept once.)
+      const all = [...new Set(ctx.tls.getCACertificates("default").concat(ctx.tls.getCACertificates("system")))];
+      ctx.ca = all.length ? all : null;
+    } catch (e) { ctx.ca = null; }
+  }
+  return ctx.ca;
+}
+
+function send(url, list, ctx) {
   return new Promise((resolve, reject) => {
     const secure = url.protocol === "https:";
-    const req = (secure ? https : http).request({
+    const ca = secure ? trustStore(ctx) : null;
+    const req = (secure ? https : http).request(Object.assign({
       method: "GET",
       protocol: url.protocol,
       hostname: bareHost(url.hostname),
       port: url.port || (secure ? 443 : 80),
       path: url.pathname + url.search,
-      headers: Object.assign({}, REQUEST_HEADERS),
+      headers: requestHeaders(ctx.platform),
       agent: false, // a fresh connection: no pooled socket, no proxy settings, nothing shared
       lookup: pinnedLookup(list),
       maxHeaderSize: WEB_LIMITS.headerBytes,
       // Stated, so that NODE_TLS_REJECT_UNAUTHORIZED=0 in the environment cannot turn the
       // certificate check off.
       rejectUnauthorized: true,
-      signal,
-    });
+      signal: ctx.signal,
+    }, ca ? { ca } : null));
     req.on("response", resolve);
     req.on("error", reject);
     // A "101 Switching Protocols" answer (a WebSocket, say) is not a page: without this
@@ -1659,7 +1707,7 @@ function fromRedirect(e, from, to) {
 async function fetchOnce(a, ctx) {
   const args = fetchArgs(a); // read the way the approval check reads them
   const start = args.start;
-  let url = checkUrlWith(args.url, ctx.allowPrivate, ctx.own).url;
+  let url = checkUrlWith(args.url, ctx.allowPrivate, ctx.own, ctx.platform).url;
   const first = url.href;
   const approved = siteOf(url.hostname); // the site the card named; redirects stay on it
   ctx.host = url.hostname;
@@ -1672,7 +1720,7 @@ async function fetchOnce(a, ctx) {
     } catch (e) {
       throw fromRedirect(e, redirectedFrom, url.href);
     }
-    res = await send(url, list, ctx.signal);
+    res = await send(url, list, ctx);
     const loc = escapeHighBytes(res.headers.location);
     if (!REDIRECTS.has(res.statusCode) || !loc) break;
     res.destroy();
@@ -1693,7 +1741,7 @@ async function fetchOnce(a, ctx) {
         const scheme = next.protocol.slice(0, -1);
         throw new ToolError("Only http:// and https:// web addresses can be fetched, not " + scheme + ": addresses.", "Not a web address (" + clip(scheme, 20) + ":)");
       }
-      url = checkUrlWith(next.href, ctx.allowPrivate, ctx.own).url;
+      url = checkUrlWith(next.href, ctx.allowPrivate, ctx.own, ctx.platform).url;
     } catch (e) {
       throw fromRedirect(e, redirectedFrom, next.href);
     }
@@ -1790,7 +1838,7 @@ async function fetchOnce(a, ctx) {
 }
 
 // fetch_url. args: { url, start }; opts (all optional): { timeoutMs, maxBytes, signal,
-// allowPrivate and lookup (tests only) }. Never rejects: a failure is a result with
+// allowPrivate, lookup, platform and tls (tests only) }. Never rejects: a failure is a result with
 // ok:false and a message for the model.
 async function fetchUrl(args, opts) {
   const o = opts && typeof opts === "object" ? opts : {};
@@ -1803,6 +1851,8 @@ async function fetchUrl(args, opts) {
     allowPrivate: o.allowPrivate,
     allow: allowFn(o.allowPrivate),
     own: ownNetworksOnce(),
+    platform: platformOf(o),
+    tls: o.tls && typeof o.tls === "object" ? o.tls : tls,
     // setTimeout turns a delay over 2^31-1 ms into 1 ms, which would time out every fetch.
     timeoutMs: o.timeoutMs > 0 ? Math.min(o.timeoutMs, 0x7fffffff) : WEB_LIMITS.timeoutMs,
     maxBytes: o.maxBytes > 0 ? Math.floor(o.maxBytes) : WEB_LIMITS.maxBytes,
@@ -1843,5 +1893,5 @@ async function fetchUrl(args, opts) {
 
 module.exports = {
   WEB_TOOL_DEFS, WEB_TOOL_NAMES, WEB_LIMITS,
-  fetchUrl, fetchArgs, htmlToText, isBlockedAddress, checkUrl,
+  fetchUrl, fetchArgs, htmlToText, isBlockedAddress, checkUrl, requestHeaders, failure,
 };

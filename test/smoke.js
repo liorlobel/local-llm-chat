@@ -12,6 +12,13 @@
 //   npm run smoke                 screenshots go to a folder under the system temp folder
 //   npm run smoke -- --out DIR    ... or to DIR
 //   npm run smoke -- --keep       leave the throwaway profile folder in place
+//   npm run smoke -- --app PATH   start a built app (the program inside the .app, or the .app itself) and not the
+//                                 source; the environment variable SMOKE_APP does the same
+//   SMOKE_START_MS=90000          how long the window may take to open (default 30000; a slow runner needs more)
+//
+// On a Mac the page's shortcuts use Command, and a Mac's menu bar keeps Cmd+F, so the find bar is opened with
+// Cmd+G (the page's own key); the app is stopped with a SIGTERM to its whole process group, and a SIGKILL after
+// 3 seconds. On Windows and Linux nothing of this changes.
 //
 // It does not touch the installed app or its chats: its profile is its own (LLMCHAT_USER_DATA), and
 // the only process it stops is the one it started. Chat requests go to its own fake server only. (As
@@ -32,11 +39,73 @@ const root = path.join(__dirname, "..");
 const args = process.argv.slice(2);
 const argValue = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : ""; };
 const keep = args.includes("--keep");
-const outDir = path.resolve(argValue("--out") || fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-shots-")));
-fs.mkdirSync(outDir, { recursive: true });
+let outDir = ""; // the screenshots' folder, made in main()
 let profile = ""; // the throwaway profile folder, made in main() and removed there when it ends
 let filesDir = ""; // a folder with one text file, which the model is allowed to read (file-access.json of the profile)
 let toolCalls = 0;
+
+// ---------- what differs by system (pure: test/mac-smoke.test.js tests each of these) ----------
+
+// The bit of a key event's modifiers that the page's "Ctrl" is: Control (2) everywhere but on a Mac, where the
+// page's shortcuts are Command (4, Meta).
+function primaryModifier(platform) { return platform === "darwin" ? 4 : 2; }
+function keyModifiers(opt, platform) { return opt && opt.ctrl ? primaryModifier(platform) : 0; }
+
+// The key that opens the find bar. A Mac's menu bar owns Cmd+F, and a key event sent through the DevTools
+// protocol does not pass through the menu, so the page's own Cmd+G (which opens it when it is shut) is the one tested there.
+function findKey(platform) {
+  return platform === "darwin"
+    ? { key: "g", label: "Cmd+G", checkName: "Cmd+G opens the find bar" }
+    : { key: "f", label: "Ctrl+F", checkName: "Ctrl+F opens the find bar" };
+}
+
+// How long the window may take to open: SMOKE_START_MS, 1 second to 10 minutes, else 30 seconds.
+function startTimeoutMs(env) {
+  const n = Number(env && env.SMOKE_START_MS);
+  return Number.isFinite(n) && n >= 1000 && n <= 600000 ? Math.floor(n) : 30000;
+}
+// The run's own time limit: four minutes, and as much more as the window may take to open.
+function watchdogMs(startMs) { return 240000 + Math.max(0, startMs - 30000); }
+
+// The program of a built app: a path to the program itself stays as it is; a path to the .app is resolved to the program
+// in Contents/MacOS (the one named like the .app, else the first).
+function resolveApp(given, fsApi) {
+  if (!given) return "";
+  const full = path.resolve(given);
+  if (!/\.app$/i.test(full)) return full;
+  const dir = path.join(full, "Contents", "MacOS");
+  let names = [];
+  try { names = (fsApi || fs).readdirSync(dir); } catch (e) { return full; }
+  const base = path.basename(full).replace(/\.app$/i, "");
+  return names.length ? path.join(dir, names.includes(base) ? base : names[0]) : full;
+}
+
+// How the app is started: the electron program with the source folder, or a built app's program with nothing else.
+// On a Mac it gets its own process group (so that it can be ended with everything it started), and the flags that keep a
+// window of a session nobody looks at painting.
+function launchPlan(o) {
+  const mac = o.platform === "darwin";
+  const flags = ["--remote-debugging-port=" + o.debugPort];
+  if (mac) flags.push("--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows");
+  const built = !!o.appPath;
+  return {
+    command: built ? o.appPath : o.electron,
+    args: built ? flags : [o.root, ...flags],
+    options: Object.assign({ env: o.env, stdio: ["ignore", "ignore", "pipe"], windowsHide: false }, mac ? { detached: true } : {}),
+  };
+}
+
+// How the app that this run started is ended, in order: Windows ends the program and what it started; a Mac asks the
+// whole process group to end (SIGTERM, negative id), waits 3 seconds, then kills it; Linux kills the program, as before.
+// hard = no asking: the run's own time limit has been reached.
+function killSteps(platform, pid, hard) {
+  if (platform === "win32") return [{ op: "taskkill", pid }];
+  if (platform === "darwin") {
+    const kill = { op: "kill", pid: -pid, signal: "SIGKILL" };
+    return hard ? [kill] : [{ op: "kill", pid: -pid, signal: "SIGTERM", waitMs: 3000 }, kill];
+  }
+  return [{ op: "kill", pid, signal: "SIGKILL" }];
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -223,7 +292,7 @@ function connect(wsUrl) {
   const key = async (k, o) => {
     const opt = o || {};
     const code = opt.code || (k.length === 1 ? "Key" + k.toUpperCase() : k);
-    const base = { key: k, code, modifiers: opt.ctrl ? 2 : 0, windowsVirtualKeyCode: opt.vk || (k.length === 1 ? k.toUpperCase().charCodeAt(0) : 0) };
+    const base = { key: k, code, modifiers: keyModifiers(opt, process.platform), windowsVirtualKeyCode: opt.vk || (k.length === 1 ? k.toUpperCase().charCodeAt(0) : 0) };
     await send("Input.dispatchKeyEvent", Object.assign({ type: "rawKeyDown" }, base));
     await send("Input.dispatchKeyEvent", Object.assign({ type: "keyUp" }, base));
   };
@@ -259,8 +328,14 @@ function removeProfile() {
 }
 
 async function main() {
-  const electron = require("electron"); // the path of the binary, when required from Node
+  outDir = path.resolve(argValue("--out") || fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-shots-")));
+  fs.mkdirSync(outDir, { recursive: true });
+  const appPath = resolveApp(argValue("--app") || process.env.SMOKE_APP || "");
+  const electron = appPath ? "" : require("electron"); // the path of the binary, when required from Node
   profile = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-profile-"));
+  // A Mac's temp folder is behind a link (/var -> /private/var), and the app compares real paths (the file tools keep out of
+  // the profile folder), so the app is given the real one. Elsewhere it is the folder as it was made.
+  if (process.platform === "darwin") profile = fs.realpathSync.native(profile);
   // The model may read this one folder (asking each time), so that a tool card can be answered from the phone.
   filesDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-smoke-files-")));
   fs.writeFileSync(path.join(filesDir, "note.txt"), "hello from the smoke file\n");
@@ -271,24 +346,39 @@ async function main() {
   const model = await fakeServer(modelPort);
   const env = Object.assign({}, process.env, { LLMCHAT_USER_DATA: profile, LLMCHAT_NO_GPU: "1" });
   delete env.ELECTRON_RUN_AS_NODE;
-  const app = spawn(electron, [root, "--remote-debugging-port=" + debugPort], { env, stdio: ["ignore", "ignore", "pipe"], windowsHide: false });
+  const plan = launchPlan({ platform: process.platform, electron, appPath, root, debugPort, env });
+  const app = spawn(plan.command, plan.args, plan.options);
   let stderr = "";
   app.stderr.on("data", (c) => { stderr += c; });
   let exited = false;
   app.on("exit", () => { exited = true; });
-  const stop = () => {
-    if (exited || !app.pid) return;
-    // Only the process this run started (and what it started), by its id.
-    if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(app.pid), "/T", "/F"], { stdio: "ignore" });
-    else { try { process.kill(app.pid, "SIGKILL"); } catch (e) { /* already gone */ } }
+  // Only the process this run started (and what it started), by its id.
+  const doStep = (step) => {
+    if (step.op === "taskkill") spawnSync("taskkill", ["/PID", String(step.pid), "/T", "/F"], { stdio: "ignore" });
+    else { try { process.kill(step.pid, step.signal); } catch (e) { /* already gone */ } }
   };
+  // The normal end waits for the program to say it is gone between a Mac's steps; the time limit cannot wait.
+  const stop = async () => {
+    if (exited || !app.pid) return;
+    for (const step of killSteps(process.platform, app.pid)) {
+      doStep(step);
+      if (step.waitMs) {
+        const end = Date.now() + step.waitMs;
+        while (!exited && Date.now() < end) await sleep(50);
+        if (exited) return;
+      }
+    }
+  };
+  const stopNow = () => { if (!exited && app.pid) for (const step of killSteps(process.platform, app.pid, true)) doStep(step); };
   let c = null;
+  const startMs = startTimeoutMs(process.env);
   // A run that is stuck for good (a window that never answers) is ended, with the app it started.
-  const watchdog = setTimeout(() => { console.log("\nThe smoke test took longer than four minutes and was stopped. Screenshots so far: " + outDir); stop(); removeProfile(); process.exit(1); }, 240000);
+  const limit = watchdogMs(startMs);
+  const watchdog = setTimeout(() => { console.log("\nThe smoke test took longer than " + (limit === 240000 ? "four" : String(Math.round(limit / 60000))) + " minutes and was stopped. Screenshots so far: " + outDir); stopNow(); removeProfile(); process.exit(1); }, limit);
   try {
     // The window's page, once DevTools lists it.
     let target = null;
-    for (let i = 0; i < 150 && !target; i++) {
+    for (const deadline = Date.now() + startMs; !target && Date.now() < deadline;) {
       await sleep(200);
       if (exited) throw new Error("the app ended before its window opened:\n" + stderr.slice(-800));
       try {
@@ -296,7 +386,7 @@ async function main() {
         target = list.find((t) => t.type === "page" && /index\.html/.test(t.url)) || null;
       } catch (e) { /* not up yet */ }
     }
-    if (!target) throw new Error("the window did not open in 30 s");
+    if (!target) throw new Error("the window did not open in " + Math.round(startMs / 1000) + " s");
     c = connect(target.webSocketDebuggerUrl);
     await c.ready;
     await c.send("Runtime.enable");
@@ -336,9 +426,10 @@ async function main() {
 
     // Find in chat.
     await c.ev("document.getElementById('input').focus()");
-    await c.key("f", { ctrl: true });
+    const FIND = findKey(process.platform);
+    await c.key(FIND.key, { ctrl: true });
     await c.waitFor("document.getElementById('findBar') && !document.getElementById('findBar').classList.contains('hidden')", "the find bar");
-    check("Ctrl+F opens the find bar", true);
+    check(FIND.checkName, true);
     await c.ev("(() => { const i = document.getElementById('findInput'); i.value = 'point'; i.dispatchEvent(new Event('input', { bubbles: true })); })()");
     await sleep(500);
     const marks = await c.ev("FindBar.state().count");
@@ -359,7 +450,7 @@ async function main() {
     await sleep(250);
     await c.ev("document.getElementById('messages').scrollTop = 0");
     await c.ev("document.getElementById('input').focus()");
-    await c.key("f", { ctrl: true });
+    await c.key(FIND.key, { ctrl: true });
     await c.waitFor("!document.getElementById('findBar').classList.contains('hidden')", "the find bar again");
     await c.ev("(() => { const i = document.getElementById('findInput'); i.value = 'needle-at-the-bottom'; i.dispatchEvent(new Event('input', { bubbles: true })); })()");
     await sleep(500);
@@ -554,7 +645,7 @@ async function main() {
     check("no script errors during the run", c.problems.length === 0, c.problems);
   } finally {
     if (c) c.close();
-    stop();
+    await stop();
     await sleep(500);
     model.close();
     clearTimeout(watchdog);
@@ -562,13 +653,18 @@ async function main() {
   }
 }
 
-main().then(() => {
-  const failed = results.filter((r) => !r.ok);
-  console.log("\n" + (results.length - failed.length) + " of " + results.length + " checks passed. Screenshots: " + outDir);
-  process.exit(failed.length ? 1 : 0);
-}, (e) => {
-  removeProfile();
-  console.log("\nThe smoke test stopped: " + (e && e.stack || e));
-  console.log("Screenshots so far: " + outDir);
-  process.exit(1);
-});
+// Run directly (npm run smoke); a test that requires this file gets the helpers and nothing starts.
+if (require.main === module) {
+  main().then(() => {
+    const failed = results.filter((r) => !r.ok);
+    console.log("\n" + (results.length - failed.length) + " of " + results.length + " checks passed. Screenshots: " + outDir);
+    process.exit(failed.length ? 1 : 0);
+  }, (e) => {
+    removeProfile();
+    console.log("\nThe smoke test stopped: " + (e && e.stack || e));
+    console.log("Screenshots so far: " + outDir);
+    process.exit(1);
+  });
+}
+
+module.exports = { primaryModifier, keyModifiers, findKey, startTimeoutMs, watchdogMs, resolveApp, launchPlan, killSteps };

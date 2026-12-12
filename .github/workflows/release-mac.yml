@@ -1,0 +1,234 @@
+# Release (macOS): on any v* tag, check the tag against package.json, lint + test, build the Mac app
+# (dmg and zip, Apple silicon), and attach it to (or create) the GitHub Release for that tag.
+#
+# This is a workflow of its own, and not a job of release.yml, on purpose: the Windows installer
+# is what every installed copy updates itself from, and a failure on a Mac (the first runs of a new
+# pipeline, a download that fails, a signing problem) must never be able to hold it back. Both
+# workflows attach their files to the same release by its tag. The Windows one brings
+# latest.yml, this one brings latest-mac.yml, so the two update feeds do not meet.
+#
+# The release is made by whichever workflow gets there first, and nothing here waits for the other
+# one (the job that can write runs no commands of ours, see below). So when the Mac files are ready
+# first, or when the Windows build fails, the release has no latest.yml: until the Windows files
+# arrive (run the failed Windows workflow again), an installed Windows copy that checks for an
+# update is told that the newest release has no update information yet (updates.js).
+#
+# Signing. Without an Apple Developer ID the app is ad hoc signed (npm run dist:mac), which a Mac
+# needs to start an arm64 program at all, and Gatekeeper makes the user allow it once (README).
+# When the repository has a Developer ID certificate and an Apple account in its secrets (all five of
+# CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD and APPLE_TEAM_ID), the signed and
+# notarized build (npm run dist:mac:signed) is made instead. A missing secret never fails the
+# release: with fewer than the five, the ad hoc build is made and the log names what was missing
+# (a certificate without the Apple account would give an app that is signed but not notarized, which
+# the Gatekeeper check below refuses).
+#
+# Updates on a Mac are done by hand for now (updates.js says so in the app): the app looks at
+# latest-mac.yml, tells the user a new version exists, and opens the download page. The files that
+# only an in-app installer would read (the blockmaps) are not published.
+#
+# The runner is macos-15 and not the macOS 14 one: GitHub retired that image on 2 November 2026,
+# and the label that follows the newest image moves under us.
+#
+# The same rules as release.yml:
+# - "build-mac" has a read-only token. The install scripts, the tests and the build all run there,
+#   and the token is not kept in the checkout (persist-credentials: false). It hands the files over
+#   as an artifact. Secret values reach only the steps that need them, as their own environment.
+# - "publish-mac" has the token that can write, and runs no program of the project and no
+#   package manager: only the release action, on what "build-mac" made.
+# - Every action is pinned to a commit (the version is in the comment), not to a tag that can
+#   be moved. Update them on purpose.
+name: Release (macOS)
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      # The files are named after package.json's version, whatever the tag says: a tag on a commit
+      # whose version was not raised would publish the old version under the new tag, and no
+      # installed copy would see an update.
+      - name: Check that the tag is the version in package.json
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag $GITHUB_REF_NAME is not the version in package.json (v$version). Nothing was built." >&2
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run lint
+      # One test file at a time: some tests measure time (see ci.yml).
+      - run: npm run test:serial
+      # Only a yes or no leaves this step: the five secrets are in its environment and nowhere else.
+      # All five are needed. A secret that is not set arrives as an empty string.
+      - name: Is there a Developer ID to sign with
+        id: signing
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=""
+          [ -n "$CSC_LINK" ] || missing="$missing CSC_LINK"
+          [ -n "$CSC_KEY_PASSWORD" ] || missing="$missing CSC_KEY_PASSWORD"
+          [ -n "$APPLE_ID" ] || missing="$missing APPLE_ID"
+          [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] || missing="$missing APPLE_APP_SPECIFIC_PASSWORD"
+          [ -n "$APPLE_TEAM_ID" ] || missing="$missing APPLE_TEAM_ID"
+          if [ -z "$missing" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Not all five signing secrets are set (missing:$missing): the app is ad hoc signed." >&2
+          fi
+      # electron-builder signs with a certificate it finds in the environment, and notarizes whenever the
+      # Apple variables are there. This step has none of them, so it can do neither.
+      - name: Build the app (ad hoc signed)
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          for attempt in 1 2 3; do
+            if npm run dist:mac; then exit 0; fi
+            echo "The build failed (try $attempt of 3)." >&2
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          exit 1
+      - name: Build the app (Developer ID signed and notarized)
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npm run dist:mac:signed
+      - name: Check the app bundle
+        run: |
+          set -euo pipefail
+          uname -m
+          app="dist/mac-arm64/Local LLM Chat.app"
+          test -d "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dvv "$app" 2>&1 | grep -E 'Identifier=|Signature=|flags=' || true
+          test "$(lipo -archs "$app/Contents/MacOS/Local LLM Chat")" = "arm64"
+          test "$(lipo -archs "$app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework")" = "arm64"
+          plist="$app/Contents/Info.plist"
+          plutil -lint "$plist"
+          test "$(plutil -extract CFBundleName raw -o - "$plist")" = "Local LLM Chat"
+          echo "LSMinimumSystemVersion: $(plutil -extract LSMinimumSystemVersion raw -o - "$plist")"
+          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")" = "13.0"
+          plutil -extract NSLocalNetworkUsageDescription raw -o - "$plist" > /dev/null
+      - name: Check the update file
+        run: |
+          set -euo pipefail
+          ls -l dist
+          test -f dist/latest-mac.yml
+          grep -q -- '-mac-arm64\.zip' dist/latest-mac.yml
+      - name: Check the signature inside the dmg
+        run: |
+          set -euo pipefail
+          mnt="$RUNNER_TEMP/llmchat-dmg"
+          mkdir -p "$mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$(ls dist/*.dmg)"
+          codesign --verify --deep --strict --verbose=2 "$mnt/Local LLM Chat.app"
+      - name: Let go of the dmg
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/llmchat-dmg" -force || true
+      - name: Check the signature after unpacking the zip
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/llmchat-zip"
+          rm -rf "$out"
+          mkdir -p "$out"
+          ditto -x -k "$(ls dist/*.zip)" "$out"
+          codesign --verify --deep --strict --verbose=2 "$out/Local LLM Chat.app"
+      # An ad hoc signed app is written to the log, and is checked only where the runner enforces Gatekeeper.
+      - name: Gatekeeper (ad hoc signed)
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          app="dist/mac-arm64/Local LLM Chat.app"
+          spctl --status || true
+          if spctl --assess --type execute -vv "$app"; then accepted=1; else accepted=0; fi
+          if spctl --status 2>&1 | grep -q 'assessments enabled' && [ "$accepted" = 1 ]; then
+            echo "Gatekeeper accepted an app that is only ad hoc signed." >&2
+            exit 1
+          fi
+      # A signed and notarized app is accepted by Gatekeeper, and carries its notarization ticket.
+      - name: Gatekeeper and notarization (Developer ID)
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          app="dist/mac-arm64/Local LLM Chat.app"
+          spctl --assess --type execute -vv "$app"
+          xcrun stapler validate "$app"
+      # Computed here and not in publish-mac, which runs no commands. The names in the file are the bare
+      # file names, so that "shasum -a 256 -c SHA256SUMS-mac.txt" works in the folder of the download.
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          shasum -a 256 *.dmg *.zip > SHA256SUMS-mac.txt
+          cat SHA256SUMS-mac.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-mac
+          if-no-files-found: error
+          # latest-mac.yml lets the installed app see that a version is out (updates.js). The blockmaps
+          # are not published: nothing reads them while a Mac is updated by hand.
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/latest-mac.yml
+            dist/SHA256SUMS-mac.txt
+
+  publish-mac:
+    needs: build-mac
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One release at a time per tag, and a run that has begun is never cancelled half way.
+    concurrency:
+      group: release-assets-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: installer-mac
+          path: dist-mac
+      - name: Attach the Mac files to the release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            dist-mac/*.dmg
+            dist-mac/*.zip
+            dist-mac/latest-mac.yml
+            dist-mac/SHA256SUMS-mac.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+      # The Windows workflow makes the release too, when it is the first at it. If both arrive at the same
+      # moment one of them is told that the release exists already, and the second try finds it.
+      - name: Attach the Mac files to the release (again, if the first try failed)
+        if: failure()
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            dist-mac/*.dmg
+            dist-mac/*.zip
+            dist-mac/latest-mac.yml
+            dist-mac/SHA256SUMS-mac.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true

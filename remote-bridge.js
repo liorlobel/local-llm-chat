@@ -34,8 +34,13 @@
   const str = (v) => (typeof v === "string" ? v : v === undefined || v === null ? "" : String(v));
   const clip = (s, n) => (s.length > n ? s.slice(0, n) : s);
   const guard = (fn, fallback) => { try { return fn(); } catch (e) { return fallback; } };
+  // What this computer is called in what a phone is told ("Mac" on a Mac, else "PC"). Read when a message is made, not when this
+  // file loads, because platform.js may set it after (and a page without platform.js says PC, as ever).
+  const host = () => { const P = window.Platform; return P && typeof P.host === "function" ? P.host() : "PC"; };
+  const say = (s) => (host() === "PC" ? s : s.replace(/\bPC\b/g, host()));
   const ok = () => ({ ok: true });
-  const no = (error) => ({ ok: false, error });
+  // Every refusal goes out through here, so every one of them names the computer the way the person at it knows it.
+  const no = (error) => ({ ok: false, error: say(error) });
 
   // A short signature of a text: 32-bit FNV-1a.
   function hash(s) {
@@ -315,7 +320,9 @@
     },
     answer(m) {
       if (!window.FileAccess || typeof window.FileAccess.answerAsk !== "function") return no("Tools are not available.");
-      return window.FileAccess.answerAsk(m.callId, m.choice, m.kind);
+      // answerAsk speaks in the page's own words ("Answer it on the PC"): the phone is told the name of this computer.
+      const r = window.FileAccess.answerAsk(m.callId, m.choice, m.kind);
+      return r && r.error ? Object.assign({}, r, { error: say(String(r.error)) }) : r;
     },
   };
 

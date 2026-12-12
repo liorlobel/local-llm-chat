@@ -4,8 +4,12 @@
     "main": "main.js",
     "scripts": {
         "start": "electron .",
-        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js test/filetools.test.js test/writetools.test.js test/webtools.test.js test/shelltools.test.js test/tools-stream.test.js test/fileaccess.test.js test/page-tools.test.js test/packaging.test.js test/updates.test.js test/single-instance.test.js test/compress.test.js test/zip.test.js test/xml.test.js test/xlsx.test.js test/pptx.test.js test/docx.test.js test/officetools.test.js test/launchers.test.js test/store.test.js test/dataio.test.js test/page-storage.test.js test/page-files.test.js test/filebackups.test.js test/page-context-extras.test.js test/sampling.test.js test/page-model-settings.test.js test/library.test.js test/page-idle.test.js test/page-projects.test.js test/page-compare.test.js test/math-diagram.test.js test/page-ui-modules.test.js test/trayicons.test.js test/gpu.test.js test/indicator.test.js test/page-indicator.test.js test/tray-window.test.js test/pdf.test.js test/main-extras.test.js test/page-extras.test.js test/page-promptline.test.js test/remote.test.js test/remote-main.test.js test/page-remote.test.js test/phone.test.js",
+        "test": "node --test test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js test/filetools.test.js test/writetools.test.js test/webtools.test.js test/shelltools.test.js test/tools-stream.test.js test/fileaccess.test.js test/page-tools.test.js test/packaging.test.js test/updates.test.js test/single-instance.test.js test/compress.test.js test/zip.test.js test/xml.test.js test/xlsx.test.js test/pptx.test.js test/docx.test.js test/officetools.test.js test/launchers.test.js test/store.test.js test/dataio.test.js test/page-storage.test.js test/page-files.test.js test/filebackups.test.js test/page-context-extras.test.js test/sampling.test.js test/page-model-settings.test.js test/library.test.js test/page-idle.test.js test/page-projects.test.js test/page-compare.test.js test/math-diagram.test.js test/page-ui-modules.test.js test/trayicons.test.js test/gpu.test.js test/indicator.test.js test/page-indicator.test.js test/tray-window.test.js test/pdf.test.js test/main-extras.test.js test/page-extras.test.js test/page-promptline.test.js test/remote.test.js test/remote-main.test.js test/page-remote.test.js test/phone.test.js test/shellenv.test.js test/shellrisk.test.js test/mac-shelltools.test.js test/platform.test.js test/menu.test.js test/keepawake.test.js test/loginitem.test.js test/mac-main.test.js test/mac-updates.test.js test/mac-hotkey-zoom.test.js test/mac-filetools.test.js test/mac-writetools.test.js test/mac-fileaccess.test.js test/mac-store.test.js test/mac-launchers.test.js test/mac-launchers-posix.test.js test/mac-indicator.test.js test/mac-trayicons.test.js test/mac-indicator-page.test.js test/mac-page.test.js test/mac-remote.test.js test/mac-webtools.test.js test/mac-remote-page.test.js test/mac-main-wiring.test.js test/mac-packaging.test.js test/mac-smoke.test.js",
+        "test:serial": "node --test --test-concurrency=1 test/stream.test.js test/detect.test.js test/export.test.js test/markdown.test.js test/highlight.test.js test/filetools.test.js test/writetools.test.js test/webtools.test.js test/shelltools.test.js test/tools-stream.test.js test/fileaccess.test.js test/page-tools.test.js test/packaging.test.js test/updates.test.js test/single-instance.test.js test/compress.test.js test/zip.test.js test/xml.test.js test/xlsx.test.js test/pptx.test.js test/docx.test.js test/officetools.test.js test/launchers.test.js test/store.test.js test/dataio.test.js test/page-storage.test.js test/page-files.test.js test/filebackups.test.js test/page-context-extras.test.js test/sampling.test.js test/page-model-settings.test.js test/library.test.js test/page-idle.test.js test/page-projects.test.js test/page-compare.test.js test/math-diagram.test.js test/page-ui-modules.test.js test/trayicons.test.js test/gpu.test.js test/indicator.test.js test/page-indicator.test.js test/tray-window.test.js test/pdf.test.js test/main-extras.test.js test/page-extras.test.js test/page-promptline.test.js test/remote.test.js test/remote-main.test.js test/page-remote.test.js test/phone.test.js test/shellenv.test.js test/shellrisk.test.js test/mac-shelltools.test.js test/platform.test.js test/menu.test.js test/keepawake.test.js test/loginitem.test.js test/mac-main.test.js test/mac-updates.test.js test/mac-hotkey-zoom.test.js test/mac-filetools.test.js test/mac-writetools.test.js test/mac-fileaccess.test.js test/mac-store.test.js test/mac-launchers.test.js test/mac-launchers-posix.test.js test/mac-indicator.test.js test/mac-trayicons.test.js test/mac-indicator-page.test.js test/mac-page.test.js test/mac-remote.test.js test/mac-webtools.test.js test/mac-remote-page.test.js test/mac-main-wiring.test.js test/mac-packaging.test.js test/mac-smoke.test.js",
         "dist": "electron-builder --win nsis --publish never",
+        "dist:mac": "electron-builder --mac dmg zip --arm64 --publish never -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false",
+        "dist:mac:signed": "electron-builder --mac dmg zip --arm64 --publish never -c.forceCodeSigning=true -c.mac.hardenedRuntime=true",
+        "pack:mac": "electron-builder --mac --dir --arm64 --publish never -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false",
         "lint": "eslint .",
         "smoke": "node test/smoke.js"
     },
@@ -83,7 +87,13 @@
             "pptx.js",
             "pdf.js",
             "zip.js",
-            "xml.js"
+            "xml.js",
+            "platform.js",
+            "shellenv.js",
+            "shellrisk.js",
+            "menu.js",
+            "keepawake.js",
+            "loginitem.js"
         ],
         "win": {
             "target": "nsis",
@@ -96,6 +106,43 @@
             "createStartMenuShortcut": true,
             "shortcutName": "Local LLM Chat",
             "artifactName": "Local-LLM-Chat-Setup-${version}.${ext}"
+        },
+        "mac": {
+            "target": [
+                {
+                    "target": "dmg",
+                    "arch": [
+                        "arm64"
+                    ]
+                },
+                {
+                    "target": "zip",
+                    "arch": [
+                        "arm64"
+                    ]
+                }
+            ],
+            "category": "public.app-category.productivity",
+            "minimumSystemVersion": "13.0",
+            "icon": "icon.png",
+            "artifactName": "Local-LLM-Chat-${version}-mac-${arch}.${ext}",
+            "entitlements": "build/entitlements.mac.plist",
+            "entitlementsInherit": "build/entitlements.mac.inherit.plist",
+            "hardenedRuntime": false,
+            "gatekeeperAssess": false,
+            "extendInfo": {
+                "NSLocalNetworkUsageDescription": "Local LLM Chat connects to model servers (Ollama, LM Studio, llama.cpp, Jan) on your network.",
+                "NSDocumentsFolderUsageDescription": "Local LLM Chat reads and writes files in the folders you choose in Settings, so the model can work on them.",
+                "NSDesktopFolderUsageDescription": "Local LLM Chat reads and writes files in the folders you choose in Settings, so the model can work on them.",
+                "NSDownloadsFolderUsageDescription": "Local LLM Chat reads and writes files in the folders you choose in Settings, so the model can work on them.",
+                "NSRemovableVolumesUsageDescription": "Local LLM Chat reads and writes files in the folders you choose in Settings, so the model can work on them.",
+                "NSNetworkVolumesUsageDescription": "Local LLM Chat reads and writes files in the folders you choose in Settings, so the model can work on them.",
+                "NSHumanReadableCopyright": "Copyright (c) 2026 Lior Lobel"
+            }
+        },
+        "dmg": {
+            "title": "Local LLM Chat ${version}",
+            "sign": false
         },
         "publish": [
             {

@@ -38,6 +38,19 @@ const web = () => require("./webtools");
 const library = () => require("./librarytools");
 const shell = () => require("./shelltools");
 
+// The sentences about what a command touches, for its approval card (shellrisk.js; macOS only).
+// Advice never stops a card: a module that cannot be loaded, or fails, gives no lines.
+function shellRisks(command) {
+  if (process.platform !== "darwin") return [];
+  try {
+    const m = require("./shellrisk");
+    const lines = typeof m.describeRisks === "function" ? m.describeRisks(command, process.platform) : [];
+    return Array.isArray(lines) ? lines.filter((x) => typeof x === "string" && x) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
 const TIMEOUT_MS = 30000;        // a file tool still running then is stopped (find and search stop themselves at 20 s)
 const WEB_TIMEOUT_MS = 20000;    // fetch_url's own deadline; its worker gets a little longer
 const CHECK_TIMEOUT_MS = 10000;  // the look-ahead for the approval card
@@ -71,6 +84,11 @@ function kindOf(name) {
 const configPath = () => path.join(app.getPath("userData"), "file-access.json");
 const backupDir = () => path.join(app.getPath("userData"), "backups");
 
+// A folder written the way another system writes it: a Windows drive letter or share. A settings file
+// can come to a Mac that way (a copy of a backup, a migration); load() keeps these for the file, and the
+// tools never use them (they are not absolute here, so absStrings and prepareContext leave them out).
+const FOREIGN_ROOT = /^(?:[a-z]:[\\/]|\\\\)/i;
+
 // The settings, with defaults for what is missing. A file that is not there (the first run) gives
 // the defaults. So does a file that could not be used, and then the result says why in c.unreadable
 // (not listed in what it holds): "io" when it could not be read (a scanner holds it: it may be
@@ -100,6 +118,23 @@ function load() {
     // Only folders in the list can be writable, and they are kept in the list's order (the
     // order the model is shown them in), whatever order their boxes were ticked in.
     if (Array.isArray(raw.writable)) c.writable = c.roots.filter((r) => raw.writable.includes(r));
+    if (process.platform === "darwin") {
+      // On a Mac: the folders of another computer stay in the file (saving must not delete what the
+      // user chose on Windows), apart from the folders that are used; and the folder of the Zotero
+      // library, when the file names one (there is no box for it in Settings).
+      c.foreign = [];
+      c.foreignWritable = [];
+      if (Array.isArray(raw.roots)) {
+        for (const r of raw.roots) {
+          if (typeof r === "string" && FOREIGN_ROOT.test(r) && !c.foreign.includes(r)) c.foreign.push(r);
+        }
+      }
+      // (A drive-letter path is absolute only to a Windows path module: on a Mac it is not a folder here.)
+      c.roots = c.roots.filter((r) => !c.foreign.includes(r));
+      c.writable = c.writable.filter((r) => !c.foreign.includes(r));
+      if (Array.isArray(raw.writable)) c.foreignWritable = c.foreign.filter((r) => raw.writable.includes(r));
+      if (typeof raw.libraryDir === "string" && raw.libraryDir.startsWith("/")) c.libraryDir = raw.libraryDir;
+    }
   }
   return c;
 }
@@ -124,9 +159,15 @@ function save(c) {
     askWrite: c.askWrite, web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell, library: c.library,
     maxRounds: c.maxRounds,
   };
+  if (c.foreign && c.foreign.length) {
+    keep.roots = c.roots.concat(c.foreign);
+    keep.writable = keep.writable.concat((c.foreignWritable || []).filter((r) => c.foreign.includes(r)));
+  }
+  if (c.libraryDir) keep.libraryDir = c.libraryDir;
   // Flushed to disk before the rename, so that a power cut cannot leave the settings name on an
-  // empty file (the same as store.js).
-  const fd = fs.openSync(tmp, "w");
+  // empty file (the same as store.js). On macOS the file is for its owner alone, and fsync leaves
+  // the drive's own cache alone (F_FULLFSYNC would not): flushed as far as the system allows.
+  const fd = process.platform === "darwin" ? fs.openSync(tmp, "w", 0o600) : fs.openSync(tmp, "w");
   try { fs.writeFileSync(fd, JSON.stringify(keep, null, 2), "utf8"); fs.fsyncSync(fd); }
   finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
@@ -134,12 +175,22 @@ function save(c) {
 
 function shellName() {
   try {
-    const k = shell().shellInfo().kind;
+    const st = shell();
+    // On a Mac the name says which shell it is and which version (the bash there is 3.2).
+    if (process.platform === "darwin" && typeof st.shellName === "function") return st.shellName(st.shellInfo(), "darwin");
+    const k = st.shellInfo().kind;
     return { pwsh: "PowerShell 7", powershell: "Windows PowerShell", bash: "bash", sh: "sh" }[k] || k;
   } catch (e) {
     return process.platform === "win32" ? "PowerShell" : "sh";
   }
 }
+
+// Where the Zotero library is (librarytools.js findLibrary); on a Mac also the folder the settings
+// file names, and why it may be hidden when macOS refused the look.
+const findZotero = (c) => library().findLibrary(process.env, os.homedir(),
+  process.platform === "darwin" && c && c.libraryDir ? { libraryDir: c.libraryDir } : {});
+const zoteroHint = (c) => (process.platform === "darwin"
+  ? library().libraryHint(process.env, os.homedir(), c && c.libraryDir ? { libraryDir: c.libraryDir } : {}) : "");
 
 async function publicState(c) {
   const [there, opts] = await Promise.all([
@@ -157,17 +208,27 @@ async function publicState(c) {
     if (priv) r.private = priv;
     return r;
   });
-  return {
+  // A Mac: the folders another computer's settings named, shown as not on this computer.
+  for (const p of c.foreign || []) roots.push({ path: p, exists: false, writable: (c.foreignWritable || []).includes(p), foreign: true });
+  const state = {
     enabled: c.enabled, auto: c.auto, ask: c.ask, roots, askWrite: c.askWrite,
     web: c.web, askWeb: c.askWeb, shell: c.shell, askShell: c.askShell,
     // The Zotero library: on or off, and where it was found (null: nowhere, so it cannot be turned on).
-    library: c.library, libraryDir: library().findLibrary(),
+    library: c.library, libraryDir: findZotero(c),
     // The most rounds of tool calls (replies that call tools) in one turn, 1 to 100.
     maxRounds: c.maxRounds,
     // For the system prompt and Settings: the shell, where commands start, and where the
     // copies of changed files go.
     shellName: shellName(), shellCwd: opts ? opts.defaultCwd : "", backupDir: backupDir(),
+    // One sentence about the computer for the system prompt (renderer.js adds it behind the tool note);
+    // empty where there is nothing to say.
+    systemNote: ft.systemNote(),
   };
+  if (!state.libraryDir) {
+    const hint = zoteroHint(c);
+    if (hint) state.libraryHint = hint;
+  }
+  return state;
 }
 
 // Whether p is a folder. Looked at without blocking the main process, and at most one look
@@ -216,7 +277,8 @@ const denyDirs = () => [app.getPath("userData")];
 function broadReason(real) {
   if (path.resolve(real) === path.parse(real).root) return "This is a whole drive";
   if (ft.isInside(os.homedir(), real)) return "This folder holds your whole user profile";
-  return null;
+  // A Mac's folders to be careful with: /Volumes/<disk>, /Users, /System, /Library, /Applications...
+  return process.platform === "darwin" ? ft.broadReason(real, "darwin", os.homedir()) : null;
 }
 
 ipcMain.handle("tools:get", async () => publicState(load()));
@@ -243,7 +305,11 @@ ipcMain.handle("tools:set", async (_e, patch) => {
 
 ipcMain.handle("tools:add-root", async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  const pick = { title: "Choose a folder the model may use", properties: ["openDirectory", "dontAddToRecent"] };
+  // On a Mac the picker can make a folder, says in its message what the folder is for (a Mac's open
+  // panel shows the message, not the title) and starts in the home folder.
+  const pick = process.platform === "darwin"
+    ? { title: "Choose a folder the model may use", message: "Choose a folder the model may read", defaultPath: os.homedir(), properties: ["openDirectory", "createDirectory", "dontAddToRecent"] }
+    : { title: "Choose a folder the model may use", properties: ["openDirectory", "dontAddToRecent"] };
   const res = win ? await dialog.showOpenDialog(win, pick) : await dialog.showOpenDialog(pick);
   const unchanged = async (error) => ({ added: false, error, state: await publicState(load()) });
   if (!res || res.canceled || !Array.isArray(res.filePaths) || !res.filePaths.length) return unchanged();
@@ -305,6 +371,10 @@ ipcMain.handle("tools:remove-root", async (_e, target) => {
   const c = load();
   c.roots = c.roots.filter((p) => p !== String(target));
   c.writable = c.writable.filter((p) => p !== String(target));
+  if (c.foreign) {
+    c.foreign = c.foreign.filter((p) => p !== String(target));
+    c.foreignWritable = (c.foreignWritable || []).filter((p) => p !== String(target));
+  }
   save(c);
   return publicState(c);
 });
@@ -422,10 +492,28 @@ function cleanResult(r) {
   return out;
 }
 
+// On a Mac the first look into Desktop, Documents, Downloads, iCloud Drive or an external disk makes macOS
+// ask the user for permission, on the Mac itself, behind this window: the card says so. Added here, in the
+// main process, to the card the tool made (ft.tccWarning has the rule); nothing off macOS.
+function addMacWarning(card) {
+  if (process.platform !== "darwin") return;
+  const where = [card.path, card.cwd].concat(Array.isArray(card.folders) ? card.folders : []);
+  for (const p of where) {
+    const w = typeof p === "string" && p ? ft.tccWarning(p, "darwin", os.homedir()) : null;
+    if (w) {
+      card.warnings = (Array.isArray(card.warnings) ? card.warnings : []).concat(w);
+      return;
+    }
+  }
+}
+
 // A check's answer: the result fields, and the card and file state when it passed.
 function cleanCheck(r) {
   const out = cleanResult(r);
-  if (out.ok && r.card && typeof r.card === "object") out.card = r.card;
+  if (out.ok && r.card && typeof r.card === "object") {
+    out.card = r.card;
+    addMacWarning(out.card);
+  }
   if (out.ok && r.expect && typeof r.expect === "object") out.expect = r.expect;
   return out;
 }
@@ -679,6 +767,9 @@ async function folderMoved(args, opts, expect) {
 function samePath(a, b) {
   const x = path.resolve(a);
   const y = path.resolve(b);
+  // On a Mac a name differs from itself in letter case, and in how an accent is written (a Finder name is
+  // decomposed): the same folder is the same folder.
+  if (process.platform === "darwin") return ft.foldCase(x, "darwin") === ft.foldCase(y, "darwin");
   return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
@@ -766,7 +857,7 @@ function offMessage(kind, c) {
       if (!c.enabled || !c.roots.length) return "file access is turned off in Settings.";
       return c.writable.length ? null : "no folder is writable. The user can allow writing in a folder in Settings.";
     case "web": return c.web ? null : "fetching web pages is turned off in Settings.";
-    case "library": return !c.library ? "the Zotero library is turned off in Settings." : library().findLibrary() ? null : "no Zotero library was found on this computer.";
+    case "library": return !c.library ? "the Zotero library is turned off in Settings." : findZotero(c) ? null : "no Zotero library was found on this computer." + (zoteroHint(c) ? " " + zoteroHint(c) : "");
     case "shell": return c.shell ? null : "running commands is turned off in Settings.";
     default: return "there is no such tool.";
   }
@@ -780,7 +871,8 @@ function parseArgs(raw) {
 
 // The attachments folder (where attached Office files are copied) is the one folder inside
 // the app's data the read tools may open: the user put those files there to be read.
-function readOpts(c) { return { roots: c.roots, denyDirs: denyDirs(), allowDirs: [attachmentsDir()] }; }
+// platform: the worker thread has the same one as this process, and a test that sets another here passes it on.
+function readOpts(c) { return { roots: c.roots, denyDirs: denyDirs(), allowDirs: [attachmentsDir()], platform: process.platform }; }
 
 // The write tools get every chosen folder, in the list's order, and the ones ticked "Can
 // write", in the same order: a relative path is looked up the way the read tools do it, and the
@@ -791,6 +883,7 @@ function writeOpts(c) {
     writable: c.roots.filter((r) => c.writable.includes(r)),
     denyDirs: denyDirs(),
     backupDir: backupDir(),
+    platform: process.platform,
   };
 }
 
@@ -847,9 +940,13 @@ async function checkCall(req) {
   }
   try {
     const x = await shell().checkCommand(args, await shellOpts(c));
+    const card = { tool: "run_command", command: x.command, cwd: x.cwd, timeoutSec: x.timeoutSec, shell: shellName() };
+    // On a Mac, a few sentences about what the command reaches (sudo, osascript, the keychain...).
+    const risks = shellRisks(x.command);
+    if (risks.length) card.risks = risks;
     return cleanCheck({
       ok: true, text: "", summary: "",
-      card: { tool: "run_command", command: x.command, cwd: x.cwd, timeoutSec: x.timeoutSec, shell: shellName() },
+      card,
       // The run starts only in this folder (see folderMoved).
       expect: { cwd: x.cwd },
     });
@@ -892,7 +989,7 @@ async function runCall(req) {
   }
   if (kind === "library") {
     // Copying a big database the first time (and after Zotero changes it) takes a while.
-    return cleanResult(await runInWorker(runId, name, args, { libraryDir: library().findLibrary() }, LIBRARY_TIMEOUT_MS));
+    return cleanResult(await runInWorker(runId, name, args, { libraryDir: findZotero(c) }, LIBRARY_TIMEOUT_MS));
   }
   return cleanResult(await runShell(runId, args, c, expect));
 }
@@ -922,6 +1019,23 @@ const attachmentsDir = () => path.join(app.getPath("userData"), "attachments");
 // hides nothing). The name is at most IMPORT_NAME_MAX characters, and it is the stem that is
 // shortened, so a long name keeps the extension that says what the file is.
 const IMPORT_NAME_MAX = 120;
+
+// On a Mac a source is refused when it is already one of the attached files (a copy of a copy would pile up
+// in the folder, and the page would name the wrong file), or lies in a folder of keys or credentials, which the
+// file tools do not open for the model either. Returns the sentence, or "".
+async function importRefusal(file) {
+  let real = path.resolve(file);
+  try { real = await fs.promises.realpath(real); } catch (e) { /* stat found it a moment ago */ }
+  const dir = attachmentsDir();
+  let dirReal = dir;
+  try { dirReal = await fs.promises.realpath(dir); } catch (e) { /* not made yet */ }
+  if (ft.isInside(real, dir) || ft.isInside(real, dirReal)) {
+    return "that file is already one of the attached files (it is in this app's attachments folder), so it was not copied again.";
+  }
+  const priv = ft.privateRootName(real);
+  if (priv) return "that file is in " + priv + ", a folder of keys or credentials, which is not handed to the model.";
+  return "";
+}
 function importName(name) {
   const base = String(name || "").split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f<>:"|?*]/g, "_");
   const ext = path.extname(base).slice(1).toLowerCase();
@@ -944,6 +1058,10 @@ ipcMain.handle("tools:import-file", async (_e, req) => {
   try { st = await fs.promises.stat(file); } catch (e) { return { ok: false, text: "Error: cannot read the file (" + (e.code || e.message) + ")." }; }
   if (!st.isFile()) return { ok: false, text: "Error: that is not a file." };
   if (st.size > IMPORT_MAX_BYTES) return { ok: false, text: "Error: the file is too large (the limit is 200 MB)." };
+  if (process.platform === "darwin") {
+    const why = await importRefusal(file);
+    if (why) return { ok: false, text: "Error: " + why };
+  }
   let buf;
   try { buf = await fs.promises.readFile(file); } catch (e) { return { ok: false, text: "Error: cannot read the file (" + (e.code || e.message) + ")." }; }
   // An Office file is a ZIP of XML parts and a PDF starts with %PDF; the check catches a renamed image or program.
@@ -1136,7 +1254,7 @@ function defsFor(c) {
   if (c.enabled && c.roots.length) defs.push(...ft.TOOL_DEFS);
   if (c.enabled && c.roots.length && c.writable.length) defs.push(...WRITE_TOOL_DEFS);
   if (c.web) defs.push(...web().WEB_TOOL_DEFS);
-  if (c.library && library().findLibrary()) defs.push(...library().LIBRARY_TOOL_DEFS);
+  if (c.library && findZotero(c)) defs.push(...library().LIBRARY_TOOL_DEFS);
   if (c.shell) defs.push(...shell().SHELL_TOOL_DEFS);
   return defs;
 }
@@ -1307,4 +1425,6 @@ module.exports = {
   addOpenAICallDeltas, addOllamaCalls, finishCalls,
   runInWorker, runRead, stopAll, closeAll, anyRunning, cutMiddle, load, kindOf, INTERRUPTED_TEXT,
   importName, attachmentsDir,
+  // for the tests: the parts a platform decides
+  addMacWarning, shellRisks, importRefusal, FOREIGN_ROOT,
 };

@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, screen, Tray, Menu, nativeImage, Notification, globalShortcut } = require("electron");
+const electron = require("electron");
+const { app, BrowserWindow, ipcMain, shell, dialog, screen, Tray, Menu, nativeImage, Notification, globalShortcut, powerSaveBlocker, nativeTheme, clipboard } = electron;
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -6,9 +7,22 @@ const https = require("https");
 const zlib = require("zlib");
 const { Readable, pipeline } = require("stream");
 
+// The system the app runs on. It is asked where a decision is made and never kept (a test starts the app as another system).
+const plat = () => process.platform;
+const APP_NAME = "Local LLM Chat";
+
 // For tests and development: keep this run's chats and settings in another folder.
 if (process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") {
   app.setPath("userData", process.env.LLMCHAT_USER_DATA);
+}
+
+// macOS: the menu bar, the About panel and the Dock show app.name, which is "local-llm-chat" (package.json has no
+// productName, and must not get one: that would move the data folder on Windows). The name is changed for the
+// display, and the data folder is pinned first, so that no name can ever move it: it is
+// ~/Library/Application Support/local-llm-chat, as the folder of the same name on the other systems.
+if (plat() === "darwin") {
+  if (!process.env.LLMCHAT_USER_DATA && typeof app.setPath === "function") app.setPath("userData", path.join(app.getPath("appData"), "local-llm-chat"));
+  if (typeof app.setName === "function") app.setName(APP_NAME);
 }
 
 // The installed app has one window: starting it again brings that window forward. Two copies
@@ -34,6 +48,10 @@ const zoom = require("./zoom");
 const { createHotkey } = require("./hotkey");
 // Remote control: a paired phone watches and drives this window (remote.js; remote-bridge.js is the page's end).
 const { createRemote } = require("./remote");
+// The application menu of each system (menu.js), keeping a Mac awake while it has work (keepawake.js) and the login item (loginitem.js).
+const { buildMenuTemplate, contextMenuTemplate } = require("./menu");
+const { createKeepAwake } = require("./keepawake");
+const login = require("./loginitem");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
@@ -48,9 +66,21 @@ let zoomFactor = 1;
 // The window was hidden by this app (closing to the tray). A minimized window that is hidden reports the same
 // as one that is only minimized, so this is remembered instead of worked out.
 let hiddenByApp = false;
-// "Start with Windows" starts the app with this argument: it comes up in the tray, without a window.
+// The login item of Windows (and Linux) starts the app with this argument: it comes up in the tray, without a window.
+// A Mac's login item takes no argument, and the app opens its window (loginitem.js).
 const START_HIDDEN = process.argv.includes("--hidden");
 let indicator = null;
+// macOS: a Mac that sleeps, or an app that is napped, stalls a reply, a tool run or a phone's connection. keepawake.js
+// holds a power-save blocker while one of them is going on, and asks for what the app is doing.
+let remoteClients = 0;
+const keepAwake = createKeepAwake({
+  powerSaveBlocker,
+  sample: () => ({ chat: activeStreams.size > 0, tool: fileAccess.anyRunning(), remote: remoteClients > 0 }),
+});
+// macOS: the system is logging out, restarting or shutting down (powerMonitor): the quit must not be held back.
+let systemShutdown = false;
+// macOS: menu commands that came while the page was still loading (a command brings a hidden or closed window back first).
+let pendingUI = [];
 
 // ---------- window state (remembers size/position) ----------
 
@@ -76,12 +106,15 @@ function saveState() {
   try {
     // The restored size and place, not the window's own now: maximized, it covers the screen (and
     // minimized, Windows puts it at -32000), and that is not where "restore down" should go.
-    const b = (mainWindow.getNormalBounds || mainWindow.getBounds).call(mainWindow);
+    // macOS native full screen is not kept (the next start is a normal window): the window is then the whole display, so
+    // what was kept before stays as it is (the size and place, maximized or not) and only the text size follows.
+    const kept = plat() === "darwin" && typeof mainWindow.isFullScreen === "function" && mainWindow.isFullScreen() ? loadState() : null;
+    const b = kept || (mainWindow.getNormalBounds || mainWindow.getBounds).call(mainWindow);
     fs.writeFileSync(
       stateFile(),
       JSON.stringify({
         x: b.x, y: b.y, width: b.width, height: b.height,
-        maximized: mainWindow.isMaximized() || pendingMaximize,
+        maximized: kept ? kept.maximized === true : mainWindow.isMaximized() || pendingMaximize,
         // Only a text size that was changed is written: at 100 % the file is what it always was.
         ...(zoomFactor !== 1 ? { zoom: zoomFactor } : {}),
       })
@@ -212,19 +245,35 @@ function createWindow() {
   zoomFactor = zoom.clamp(saved.zoom === undefined ? 1 : saved.zoom);
   wc.on("did-finish-load", () => { if (zoomFactor !== 1 && !wc.isDestroyed()) wc.setZoomFactor(zoomFactor); });
   wc.on("before-input-event", (e, input) => {
+    // macOS: the View menu has these accelerators (menu.js), and the menu and this must not both step the size. The
+    // menu's "Bigger Text" is Command+Shift+= (Electron reads "Plus" as that), so the usual key, Command+= with no
+    // Shift (and the numpad plus), is not the menu's: only a bigger-text key with no Shift is taken here, and it is
+    // prevented, which keeps it from the menu as well. Smaller, normal size and Command+Shift+= stay the menu's.
+    if (plat() === "darwin") {
+      if (input.shift || zoom.direction(input, "darwin") !== 1) return;
+      e.preventDefault();
+      changeZoom(1);
+      return;
+    }
     const dir = zoom.direction(input);
     if (dir === null) return;
     e.preventDefault();
     changeZoom(dir);
   });
+  // macOS: the menu commands that came while this page was loading.
+  wc.on("did-finish-load", () => {
+    for (const cmd of pendingUI.splice(0)) if (!wc.isDestroyed()) wc.send("ui:event", { cmd });
+  });
+  if (plat() === "darwin") wc.on("context-menu", macContextMenu);
 
   firstWindow = false;
   mainWindow.loadFile("index.html");
   // With "keep running in the tray" on, closing the window hides it: what a closed window ends
   // (replies, tool actions) is stopped as before, the app and its icon stay. Quitting, and a
-  // Windows shutdown or sign-out, are not turned into a hide.
+  // system shutdown or sign-out, are not turned into a hide. On a Mac a close always hides.
   mainWindow.on("close", (e) => {
     saveState();
+    if (!reallyQuitting && plat() === "darwin") { hideForMac(e); return; }
     if (!reallyQuitting && indicator && indicator.keepsRunning()) {
       e.preventDefault();
       stopEverything();
@@ -235,6 +284,7 @@ function createWindow() {
   });
   // Windows ends the process right after this (no "close"), so it is only a safeguard: nothing that runs
   // then is turned into a hide. (The graphics setting is not put back on a shutdown: README, "Quitting".)
+  // A Mac does not send it: its shutdown arrives as powerMonitor's "shutdown" (macSetup).
   mainWindow.on("session-end", () => { reallyQuitting = true; });
   mainWindow.on("maximize", saveState);
   mainWindow.on("unmaximize", saveState);
@@ -243,6 +293,30 @@ function createWindow() {
     remoteGone();
     stopEverything();
   });
+}
+
+// macOS: the red button and Cmd+W hide the window and leave the app in the Dock, as in Mail and Messages; Quit (Cmd+Q)
+// is the way out. As with the tray on Windows, what the window started is stopped first (a reply, a tool run, an
+// approval card that nobody could answer from a hidden window).
+function hideForMac(e) {
+  e.preventDefault();
+  stopEverything();
+  const win = mainWindow;
+  // A window in native full screen leaves it first: hiding it at once leaves a black Space behind.
+  if (typeof win.isFullScreen === "function" && win.isFullScreen()) {
+    win.once("leave-full-screen", () => { if (!win.isDestroyed()) win.hide(); });
+    win.setFullScreen(false);
+  } else win.hide();
+  hiddenByApp = true;
+  if (indicator) indicator.hiddenToTray();
+}
+
+// macOS: the right-click menu (menu.js says what is in it).
+function macContextMenu(_e, params) {
+  const items = contextMenuTemplate(params, { copyText: (text) => { if (clipboard) clipboard.writeText(text); } });
+  if (!items.length || !mainWindow || mainWindow.isDestroyed()) return;
+  const menu = Menu.buildFromTemplate(items);
+  if (typeof menu.popup === "function") menu.popup({ window: mainWindow });
 }
 
 // dir: 1 bigger, -1 smaller, 0 back to 100 % (zoom.js).
@@ -495,11 +569,23 @@ function refuseRedirect(res) {
 
 // The text of an error for the user. A refused connection can have an empty message (an
 // AggregateError, when localhost has two addresses), and a timeout only a code.
-function describeError(err) {
+function describeError(err, baseUrl) {
   const msg = String((err && err.message) || "");
   const code = err && (err.code || (err.cause && err.cause.code) || (Array.isArray(err.errors) && err.errors[0] && err.errors[0].code));
-  if (!code || msg.includes(code)) return msg || String(err);
-  return msg ? msg + " (" + code + ")" : "Could not connect to the server (" + code + ").";
+  let text;
+  if (!code || msg.includes(code)) text = msg || String(err);
+  else text = msg ? msg + " (" + code + ")" : "Could not connect to the server (" + code + ").";
+  // macOS answers "no route to host" while the Local Network permission of the app is off. Only a chat with a model
+  // server on a Mac, and not on this computer, gets the sentence; fetch_url does not, because it refuses private
+  // addresses (the ones that permission is for) and so never needs the permission.
+  return plat() === "darwin" && code === "EHOSTUNREACH" && !isLoopbackUrl(baseUrl) ? text + LOCAL_NETWORK_HINT : text;
+}
+const LOCAL_NETWORK_HINT = " macOS may be blocking local network access for this app (System Settings > Privacy & Security > Local Network).";
+// True for a server address on this computer (localhost, 127.x.x.x, ::1), which the Local Network permission is not for.
+function isLoopbackUrl(baseUrl) {
+  let host;
+  try { host = new URL(String(baseUrl || "")).hostname.toLowerCase(); } catch (e) { return false; }
+  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127(\.[0-9]{1,3}){3}$/.test(host);
 }
 
 // The message of the error object a server sends (a string, or { message }).
@@ -521,6 +607,7 @@ async function streamChat(payload) {
   let useExtras = true;
   const controller = new AbortController();
   activeStreams.set(id, controller);
+  keepAwake.poll();
 
   const send = (channel, data) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, data);
@@ -784,7 +871,7 @@ async function streamChat(payload) {
       // User pressed Stop - the finally block sends chat-done.
       aborted = true;
     } else {
-      send("chat-error", { id, error: describeError(err) });
+      send("chat-error", { id, error: describeError(err, baseUrl) });
       errorSent = true;
     }
   } finally {
@@ -872,6 +959,14 @@ const updates = createUpdates({
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("update:state", state);
   },
   isBusy: () => activeStreams.size > 0 || fileAccess.anyRunning(),
+  // macOS: electron-updater closes the windows before it quits, and a close that is turned into a hide would stop the install.
+  beforeInstall: () => { if (plat() === "darwin") reallyQuitting = true; },
+});
+// A Mac does not install an update itself (updates.js): the page asks for the release page, and the address is not its to choose.
+const RELEASES_PAGE = "https://github.com/liorlobel/local-llm-chat/releases/latest";
+ipcMain.handle("update:open-page", () => {
+  Promise.resolve(shell.openExternal(RELEASES_PAGE)).catch(() => {});
+  return { ok: true };
 });
 ipcMain.handle("update:get", () => updates.state());
 ipcMain.handle("update:check", () => updates.check());
@@ -902,36 +997,98 @@ ipcMain.handle("launchers:open-file", () => launchers.openFile());
 
 // ---------- the status icon in the tray ----------
 
-// True while the window is hidden in the tray. A minimized window is not: Electron's isVisible() is false for
-// that too, but it is on the taskbar for the user to restore.
+// True while the window is hidden in the tray (on a Mac: hidden by its close button). A minimized window is not:
+// Electron's isVisible() is false for that too, but it is on the taskbar (the Dock) for the user to restore.
 function hiddenInTray() {
   return !!(mainWindow && !mainWindow.isDestroyed() && (hiddenByApp || (!mainWindow.isVisible() && !mainWindow.isMinimized())));
 }
 
-// Brings the window forward, from the tray, from a second start, or from a hidden state.
-function showMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) { createWindow(); return; }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+// Brings the window forward, from the tray, from a second start, or from a hidden state. opts.steal is for a call
+// that the user made (the Dock icon, the menu bar item, the key combination, a second start): on a Mac a window
+// is shown in front only when the app is active too, which app.focus makes it (never for a call the app made itself).
+function showMainWindow(opts) {
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  else {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  if (opts && opts.steal && plat() === "darwin" && typeof app.focus === "function") app.focus({ steal: true });
 }
-// The login item starts the app with --hidden, in the installed app only.
-const LOGIN_ARGS = ["--hidden"];
+
+// macOS: a menu command goes to the app's own window, which is made or shown first when there is none (Cmd+N with
+// the window closed or hidden) and is sent the command when it has loaded. Windows sends it to the focused window.
+function sendUIMac(cmd) {
+  if (quitStage) return;
+  const made = !mainWindow || mainWindow.isDestroyed();
+  if (made || hiddenInTray() || mainWindow.isMinimized()) showMainWindow({ steal: true });
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  // A window that was only just made has not started to load for isLoading() to say so: its command waits for the load.
+  if (made || mainWindow.webContents.isLoading()) { if (pendingUI[pendingUI.length - 1] !== cmd) pendingUI.push(cmd); }
+  else mainWindow.webContents.send("ui:event", { cmd });
+}
+
+// The login item, through loginitem.js: with --hidden on Windows and Linux, and on a Mac without (the system registers
+// the app, and answers with a status).
+function readLoginItem() {
+  return login.readLogin(plat(), app.getLoginItemSettings(login.loginQueryFor(plat())));
+}
+// macOS: turns the login item on or off. Answers the sentence for the page when it was not done as asked or the system
+// waits for the user's approval, and "" when it is done. The login item is for the copy in Applications.
+function setLoginMac(on) {
+  const want = on === true;
+  let inApplications;
+  try { if (typeof app.isInApplicationsFolder === "function") inApplications = !!app.isInApplicationsFolder(); } catch (err) { /* not known: not a reason to refuse */ }
+  const wait = login.moveFirst(plat(), want, inApplications);
+  if (wait) return wait;
+  try {
+    app.setLoginItemSettings(login.loginSettingsFor("darwin", want));
+    return login.approvalText("darwin", readLoginItem().status);
+  } catch (err) {
+    return "The login item could not be changed: " + String((err && err.message) || err).slice(0, 200);
+  }
+}
+// macOS: the switch in the menu bar item has no page to answer into, so a refusal (a copy that is not in Applications,
+// or an error of the system) is shown in a message box, as Settings shows it as a sentence. The wait for the user's approval
+// is already a line of that menu. A box is used because a notice may not be shown at all by an app that is not signed.
+function loginRefusedMac(text) {
+  if (!text || text === login.APPROVE) return;
+  const win = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+  const options = { type: "info", title: APP_NAME, message: text };
+  try { dialog.showMessageBox.apply(dialog, win ? [win, options] : [options]).catch(() => {}); } catch (e) { /* no box: the menu shows what is set */ }
+}
+// The folder of the log. A Mac keeps its logs in ~/Library/Logs (Console and Finder look there).
+function logFolder() {
+  if (plat() === "darwin") {
+    try { return app.getPath("logs"); } catch (err) { /* no such folder name here: the data folder has one */ }
+  }
+  return path.join(app.getPath("userData"), "logs");
+}
 indicator = createIndicator({
   electron: { Tray, Menu, nativeImage, Notification },
   launchers,
-  supported: process.platform === "win32" && !!Tray,
+  // The status icon is the tray on Windows and the menu bar item on a Mac.
+  supported: (plat() === "win32" || plat() === "darwin") && !!Tray,
+  platform: plat(),
   settingsFile: path.join(app.getPath("userData"), "indicator.json"),
-  logDir: path.join(app.getPath("userData"), "logs"),
+  logDir: logFolder(),
   host: {
     packaged: !!app.isPackaged,
-    showWindow: showMainWindow,
+    showWindow: () => showMainWindow({ steal: true }),
     quit: () => app.quit(),
     windowFocused: () => !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()),
     windowHidden: hiddenInTray,
     openPath: (p) => shell.openPath(p),
-    loginItem: () => { try { return !!app.getLoginItemSettings({ args: LOGIN_ARGS }).openAtLogin; } catch (e) { return false; } },
-    setLoginItem: (on) => { try { app.setLoginItemSettings({ openAtLogin: !!on, args: LOGIN_ARGS }); } catch (e) { /* the menu shows what is set */ } },
+    loginItem: () => { try { return readLoginItem().enabled; } catch (e) { return false; } },
+    setLoginItem: (on) => {
+      try {
+        if (plat() === "darwin") loginRefusedMac(setLoginMac(on));
+        else app.setLoginItemSettings(login.loginSettingsFor(plat(), on));
+      } catch (e) { /* the menu shows what is set */ }
+    },
+    // What the indicator may use on a Mac, and does without where they are not (indicator.js).
+    platform: plat(),
+    loginItemStatus: () => { try { return readLoginItem().status; } catch (e) { return ""; } },
   },
 });
 // HOTKEY: a key combination that brings the window to the front from any program (hotkey.js).
@@ -939,7 +1096,7 @@ const hotkey = createHotkey({
   globalShortcut,
   file: path.join(app.getPath("userData"), "hotkey.json"),
   onPress: () => {
-    showMainWindow();
+    showMainWindow({ steal: true });
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) mainWindow.webContents.send("ui:event", { cmd: "focusInput" });
   },
 });
@@ -957,6 +1114,7 @@ const remote = createRemote({
   file: path.join(app.getPath("userData"), "remote.json"),
   dir: __dirname,
   version: typeof app.getVersion === "function" ? app.getVersion() : "",
+  platform: plat(),
   bridge: {
     send(msg, ms) {
       if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) return Promise.reject(new Error("no window"));
@@ -972,6 +1130,8 @@ const remote = createRemote({
     // How many phones are connected: the page publishes what they see only while there are some. A
     // window hidden in the tray is not slowed down while one is watching.
     clients(n) {
+      remoteClients = Number(n) > 0 ? Number(n) : 0; // macOS: a connected phone keeps the Mac awake (keepawake.js)
+      keepAwake.poll();
       if (!mainWindow || mainWindow.isDestroyed()) return;
       const wc = mainWindow.webContents;
       try { if (typeof wc.setBackgroundThrottling === "function") wc.setBackgroundThrottling(n === 0); } catch (err) { /* only a slower update */ }
@@ -1016,9 +1176,23 @@ ipcMain.handle("indicator:set", (_e, patch) => {
   if (patch && typeof patch === "object") for (const k of INDICATOR_KEYS) if (k in patch) clean[k] = patch[k];
   return indicator.setSettings(clean);
 });
+// macOS: the page gets the snapshot, with a sentence (loginMessage) when the login item is not as asked or waits for the
+// user's approval in System Settings. A Mac never throws into the page.
+function loginReplyMac(on) {
+  const message = app.isPackaged ? setLoginMac(on) : "";
+  return Object.assign(indicator.snapshot(), message ? { loginMessage: message } : {});
+}
 ipcMain.handle("indicator:login", (_e, on) => {
-  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: on === true, args: LOGIN_ARGS });
+  if (plat() === "darwin") return loginReplyMac(on);
+  if (app.isPackaged) app.setLoginItemSettings(login.loginSettingsFor(plat(), on === true));
   return indicator.snapshot();
+});
+// macOS: the look the page has now, so that what is not the page's (menus, scroll bars, form controls, the title bar)
+// follows it and not the system's. Nothing else asks, and on Windows it is refused.
+ipcMain.handle("app:set-theme", (_e, mode) => {
+  if (plat() !== "darwin" || !["light", "dark", "system"].includes(mode)) return { ok: false };
+  if (nativeTheme) nativeTheme.themeSource = mode;
+  return { ok: true };
 });
 
 // ---------- where the chats are kept ----------
@@ -1027,6 +1201,12 @@ ipcMain.handle("indicator:login", (_e, on) => {
 // then sends them back after each change.
 const store = createStore({ dir: app.getPath("userData") });
 const MAX_IMPORT_BYTES = 500 * 1024 * 1024;
+// macOS shows a sheet's message and not its title, and a save sheet can make a folder only when asked (createDirectory).
+// On the other systems the options are as they were.
+function forMac(options, message, properties) {
+  if (plat() !== "darwin") return options;
+  return Object.assign({}, options, { message }, properties ? { properties } : {});
+}
 ipcMain.on("storage:load", (e) => { e.returnValue = store.load(); });
 ipcMain.handle("storage:save", (_e, key, text) => store.save(String(key), text));
 // Used when the window is closing, where an answer has to be waited for.
@@ -1039,11 +1219,11 @@ ipcMain.handle("storage:export-all", async (event, text) => {
     const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
     const d = new Date();
     const day = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-    const res = await dialog.showSaveDialog(win, {
+    const res = await dialog.showSaveDialog(win, forMac({
       title: "Export all chats",
       defaultPath: path.join(app.getPath("documents"), "local-llm-chat-all-" + day + ".json"),
       filters: [{ name: "JSON", extensions: ["json"] }],
-    });
+    }, "Choose where to save all your chats.", ["createDirectory"]));
     if (res.canceled || !res.filePath) return { saved: false };
     fs.writeFileSync(res.filePath, String(text || ""), "utf8");
     return { saved: true, path: res.filePath };
@@ -1054,11 +1234,11 @@ ipcMain.handle("storage:export-all", async (event, text) => {
 ipcMain.handle("storage:pick-import", async (event) => {
   try {
     const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
-    const res = await dialog.showOpenDialog(win, {
+    const res = await dialog.showOpenDialog(win, forMac({
       title: "Import chats",
       properties: ["openFile"],
       filters: [{ name: "JSON", extensions: ["json"] }],
-    });
+    }, "Choose a chat file (.json) to import."));
     if (res.canceled || !res.filePaths.length) return { picked: false };
     const file = res.filePaths[0];
     if (fs.statSync(file).size > MAX_IMPORT_BYTES) return { picked: true, ok: false, error: "The file is over 500 MB." };
@@ -1079,10 +1259,39 @@ function sweepLibraryCopies(opts) {
   try { require("./librarytools").sweepCopies(opts); } catch (e) { /* swept later */ }
 }
 
+// macOS, once the app is ready. Each step stands alone: what a Mac does differently is never a reason for the app not to start.
+function macSetup() {
+  const step = (what, fn) => { try { fn(); } catch (err) { console.error("macOS set-up (" + what + "):", err && err.message); } };
+  step("About panel", () => {
+    if (typeof app.setAboutPanelOptions !== "function") return;
+    app.setAboutPanelOptions({
+      applicationName: APP_NAME,
+      applicationVersion: app.getVersion(),
+      copyright: "Copyright (c) 2026 Lior Lobel",
+      credits: "MIT license. Chats and settings stay on this Mac.",
+    });
+  });
+  // A run from source has Electron's icon in the Dock; the installed app has its own, from its Info.plist.
+  step("Dock icon", () => {
+    if (!app.isPackaged && app.dock && typeof app.dock.setIcon === "function") app.dock.setIcon(path.join(__dirname, "icon.png"));
+  });
+  // The shell's PATH, asked for once now so that the first command does not wait for it (shellenv.js).
+  step("PATH", () => { require("./shellenv").prime(); });
+  step("sleep policy", () => keepAwake.start());
+  step("shutdown", () => {
+    const monitor = electron.powerMonitor;
+    if (monitor && typeof monitor.on === "function") monitor.on("shutdown", () => { systemShutdown = true; reallyQuitting = true; });
+  });
+}
+
 app.whenReady().then(() => {
   if (alreadyRunning) return; // quitting
+  if (plat() === "darwin") macSetup();
   createWindow();
+  // macOS: a click on the Dock icon brings the window back (it may be hidden, not gone) and makes one when there is none.
+  // Not while the app is quitting.
   app.on("activate", () => {
+    if (plat() === "darwin") { if (!quitStage) showMainWindow({ steal: true }); return; }
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
   setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
@@ -1099,12 +1308,17 @@ app.whenReady().then(() => {
 });
 
 app.on("second-instance", () => {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  showMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    // macOS keeps the app alive with no window, so a start from outside makes one.
+    if (plat() === "darwin" && !quitStage) showMainWindow({ steal: true });
+    return;
+  }
+  showMainWindow({ steal: true });
 });
 
+// On a Mac the app stays until it is quit (Cmd+Q), as that system expects; elsewhere the last window closing ends it.
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  if (plat() !== "darwin") app.quit();
 });
 
 // FILE-ACCESS: the app quits only after the tool actions still running have stopped (at most
@@ -1114,8 +1328,12 @@ app.on("window-all-closed", () => {
 // (closeAll), and no new request goes to the model (chat:start).
 let quitStage = "";  // "" -> "stopping" -> "go"
 app.on("before-quit", (e) => {
-  if (quitStage === "go" || (quitStage === "" && !fileAccess.anyRunning() && !indicator.owesGpu())) {
+  // A Mac's log out, restart or shutdown comes through here too, and holding it back makes the system call it off: it
+  // goes ahead at once, and the tools are ended without waiting for them.
+  if (quitStage === "go" || systemShutdown || (quitStage === "" && !fileAccess.anyRunning() && !indicator.owesGpu())) {
     reallyQuitting = true;             // the window's close is now a close, not a hide
+    if (systemShutdown && quitStage === "") Promise.resolve(stopEverything(true)).catch(() => {});
+    keepAwake.stop();
     sweepLibraryCopies({ all: true }); // the quit goes ahead: no library call is left to need its copy
     try { indicator.dispose(); } catch (err) { /* the icon goes with the process */ }
     try { hotkey.dispose(); } catch (err) { /* so does the shortcut */ }
@@ -1133,6 +1351,7 @@ app.on("before-quit", (e) => {
   // quit does not leave new apps on the Intel GPU with nothing left to change it.
   Promise.all([stopEverything(true).catch(() => {}), indicator.releaseGpu().catch(() => {})]).then(go, go);
 });
+app.on("will-quit", () => keepAwake.stop());
 
 // PHASE1
 (function () {
@@ -1140,6 +1359,7 @@ app.on("before-quit", (e) => {
   const fs = require("fs");
 
   function sendUI(cmd) {
+    if (plat() === "darwin") { sendUIMac(cmd); return; }
     const w = BrowserWindow.getFocusedWindow();
     if (w && !w.isDestroyed()) w.webContents.send("ui:event", { cmd: cmd });
   }
@@ -1160,11 +1380,11 @@ app.on("before-quit", (e) => {
       const name = !base || base === "." || base === ".." ? "chat.md" : base;
       const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
       const html = payload && typeof payload.html === "string" ? payload.html : "";
-      const res = await dialog.showSaveDialog(win, {
+      const res = await dialog.showSaveDialog(win, forMac({
         title: "Export chat",
         defaultPath: path.join(exportStartDir(), name),
         filters: html ? [{ name: "Markdown", extensions: ["md"] }, { name: "Web page", extensions: ["html"] }] : [{ name: "Markdown", extensions: ["md"] }],
-      });
+      }, "Choose where to save this chat.", ["createDirectory"]));
       if (res.canceled || !res.filePath) return { saved: false };
       // The kind of file is what the name ends in, whichever type the dialog shows.
       const asPage = !!html && /\.html?$/i.test(res.filePath);
@@ -1176,44 +1396,11 @@ app.on("before-quit", (e) => {
     }
   });
 
-  const template = [
-    {
-      label: "&File",
-      submenu: [
-        { label: "New Chat", accelerator: "CmdOrCtrl+N", click: () => sendUI("newChat") },
-        { label: "Export Chat", accelerator: "CmdOrCtrl+E", click: () => sendUI("export") },
-        { type: "separator" },
-        { role: "quit" },
-      ],
-    },
-    {
-      label: "&Edit",
-      submenu: [
-        { role: "undo" },
-        { role: "redo" },
-        { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        { role: "selectAll" },
-      ],
-    },
-    {
-      label: "&View",
-      submenu: [
-        { label: "Search Chats", accelerator: "CmdOrCtrl+K", click: () => sendUI("search") },
-        { label: "Find in Chat", accelerator: "CmdOrCtrl+F", click: () => sendUI("find") },
-        { type: "separator" },
-        { role: "reload", accelerator: "F5" },
-        { role: "toggleDevTools" },
-        { role: "togglefullscreen" },
-        { type: "separator" },
-        // The keys are read in createWindow (zoom.js), so that they work as the page's own too.
-        { label: "Bigger Text", accelerator: "CmdOrCtrl+Plus", registerAccelerator: false, click: () => changeZoom(1) },
-        { label: "Smaller Text", accelerator: "CmdOrCtrl+-", registerAccelerator: false, click: () => changeZoom(-1) },
-        { label: "Normal Text Size", accelerator: "CmdOrCtrl+0", registerAccelerator: false, click: () => changeZoom(0) },
-      ],
-    },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  // The menu of the system the app runs on (menu.js). The Windows one is what the app always had.
+  Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate(plat(), {
+    sendUI,
+    appName: APP_NAME,
+    zoom: { in: () => changeZoom(1), out: () => changeZoom(-1), reset: () => changeZoom(0) },
+    openExternal: (url) => { Promise.resolve(shell.openExternal(url)).catch(() => {}); },
+  })));
 })();

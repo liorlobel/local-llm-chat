@@ -4,6 +4,9 @@
 // new chat, send, Stop, Allow or Deny). The chats never live here, and nothing is run here: the app on
 // the PC does it, so two screens cannot overwrite each other's chats.
 //
+// What the computer is called in the text ("PC", or "Mac" when the app says it runs on one) is the app's to say: it
+// is in the session and hello answers. Until it has said, and when it never does, every word here is "PC".
+//
 // The page is served by remote.js. Every request carries the cookie of the paired device; the
 // commands also carry X-LLMChat, which a page of another site cannot send.
 (function () {
@@ -34,6 +37,7 @@
   let ask = { id: "", at: 0, answering: false };
   let listKey = "";
   let toastTimer = null;
+  let host = "PC";          // what the app's computer is called in the text, as the app said
   const rows = new Map();   // message index -> its element
 
   const el = (tag, cls, text) => {
@@ -43,6 +47,15 @@
     return e;
   };
   const parse = (s) => { try { return JSON.parse(s); } catch (e) { return null; } };
+
+  // The computer's name in a text written with "PC" in it. Read when the text is made, so that the name the app gave later is used.
+  const say = (t) => (host === "PC" ? t : t.replace(/\bPC\b/g, host));
+  // What the app said its computer is (a word it does not know is left out, so that nothing odd is put on the page).
+  function setHost(h) {
+    if (h !== "Mac" && h !== "PC" && h !== "computer") return;
+    host = h;
+    for (const id of ["hostWord1", "hostWord2"]) { const e = $(id); if (e) e.textContent = host; }
+  }
 
   function toast(msg) {
     const t = $("toast");
@@ -54,7 +67,9 @@
 
   function deviceName() {
     const ua = navigator.userAgent || "";
-    const os = /iPhone|iPad/.test(ua) ? "iPhone/iPad" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : "Device";
+    // iPadOS says it is a Mac: a "Mac" with a screen that takes more than one touch at a time is an iPad.
+    const ipad = /Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1;
+    const os = /iPhone|iPad/.test(ua) ? "iPhone/iPad" : ipad ? "iPad" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : "Device";
     const br = /Firefox|FxiOS/.test(ua) ? "Firefox" : /Edg\//.test(ua) ? "Edge" : /Chrome|CriOS/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : "browser";
     return os + " " + br;
   }
@@ -82,7 +97,7 @@
       if (!r.ok) { toast(r.body.error || "That did not work."); return false; }
       return true;
     } catch (e) {
-      toast("There is no connection to the PC.");
+      toast(say("There is no connection to the PC."));
       return false;
     }
   }
@@ -110,7 +125,7 @@
       if (r.ok) { me = r.body.device || me; $("pairCode").value = ""; enter(); }
       else $("pairErr").textContent = r.body.error || "That did not work.";
     } catch (err) {
-      $("pairErr").textContent = "Cannot reach the app. Is the PC on, and is remote control on?";
+      $("pairErr").textContent = say("Cannot reach the app. Is the PC on, and is remote control on?");
     }
     $("pairBtn").disabled = false;
   }
@@ -118,8 +133,9 @@
   async function boot() {
     let s = null;
     try { s = await (await timed("/api/session", { credentials: "same-origin", cache: "no-store" })).json(); } catch (e) { s = null; }
+    if (s) setHost(s.host);
     if (s && s.paired) { me = s.device || me; up = s.up !== false; enter(); }
-    else showPair(s ? "" : "Cannot reach the app. Is the PC on, and is remote control on?");
+    else showPair(s ? "" : say("Cannot reach the app. Is the PC on, and is remote control on?"));
   }
 
   function enter() {
@@ -146,6 +162,7 @@
       const h = parse(e.data);
       if (!h) return;
       up = h.up !== false;
+      setHost(h.host);
       if (h.device) me = h.device;
       paint();
     });
@@ -177,6 +194,7 @@
     let s = null;
     try { s = await (await timed("/api/session", { credentials: "same-origin", cache: "no-store" })).json(); } catch (e) { s = null; }
     rechecking = false;
+    if (s) setHost(s.host);
     if (es && online) return; // it came back by another way while this waited
     if (s && !s.paired) { showPair("This device is no longer paired. Pair it again."); return; }
     if (s) { up = s.up !== false; connect(); } else { clearTimeout(retryTimer); retryTimer = setTimeout(recheck, RETRY_MS); }
@@ -241,10 +259,10 @@
     $("title").textContent = chat ? chat.title || "New chat" : "New chat";
     let sub = "";
     let banner = "";
-    if (!online) banner = "Connecting to the PC...";
-    else if (!up) banner = "The app window is closed on the PC. Open it there.";
-    else if (S && !st.connected) banner = "No model is connected on the PC.";
-    else if (viewError) banner = viewError + " What you see may be out of date. Open another chat, or look at it on the PC.";
+    if (!online) banner = say("Connecting to the PC...");
+    else if (!up) banner = say("The app window is closed on the PC. Open it there.");
+    else if (S && !st.connected) banner = say("No model is connected on the PC.");
+    else if (viewError) banner = say(viewError + " What you see may be out of date. Open another chat, or look at it on the PC.");
     if (st.connected) sub = [st.model, st.server].filter(Boolean).join(" - ");
     $("sub").textContent = sub;
     $("banner").hidden = !banner;
@@ -324,7 +342,7 @@
       renderBody(md, m.text);
       wrap.appendChild(md);
     }
-    if (m.cut) wrap.appendChild(el("div", "note", "The rest of this long message (" + m.cut.toLocaleString() + " characters) is on the PC."));
+    if (m.cut) wrap.appendChild(el("div", "note", say("The rest of this long message (" + m.cut.toLocaleString() + " characters) is on the PC.")));
     if (m.steps && m.steps.length) {
       const box = el("div", "steps");
       for (const s of m.steps) {
@@ -421,8 +439,8 @@
     }
     row.append(allow, deny);
     box.appendChild(row);
-    if (a.pcOnly) box.appendChild(el("div", "why", "A device that may not allow this started the reply, so only the PC can answer this one."));
-    else if (!mayAnswer(a)) box.appendChild(el("div", "why", "This device may not " + (needsCommands(a) ? "run commands" : "allow this") + ". Answer on the PC, or pair this device again with that allowed."));
+    if (a.pcOnly) box.appendChild(el("div", "why", say("A device that may not allow this started the reply, so only the PC can answer this one.")));
+    else if (!mayAnswer(a)) box.appendChild(el("div", "why", say("This device may not " + (needsCommands(a) ? "run commands" : "allow this") + ". Answer on the PC, or pair this device again with that allowed.")));
     setTimeout(askButtons, ASK_WAIT_MS + 20);
   }
 

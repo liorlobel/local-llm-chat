@@ -173,14 +173,59 @@ const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed
 
 // ---------- paths ----------
 
-const sameCase = (s) => (IS_WIN ? s.toLowerCase() : s);
+// How a platform's file system matches names, as text. Windows ignores case. macOS (APFS and
+// HFS+ as they are set up by default) ignores case too, and reads a letter with its accent
+// written as one character or as a base letter and a combining mark as the same name (Finder
+// hands names over in the second form); Linux matches exactly. Lower-casing is a close fit to
+// what the file system does, not a copy of it, and where it falls short the file ID check in
+// insideRoot has the last word. This fold is for comparing a path with a chosen folder (isInside):
+// matching more names than the file system does could let a path pass as inside a folder. The
+// default APFS volume goes further than this (full case folding: the sharp s is ss, the long s is s,
+// a ligature such as fl is fl), which is why the lists of private, code-bearing and skipped names
+// are compared with denyFold below, which matches at least as much.
+const ASCII_ONLY = /^[\x00-\x7f]*$/;
+function foldCase(s, platform = process.platform) {
+  const t = String(s);
+  if (platform === "win32") return t.toLowerCase();
+  if (platform === "darwin") return ASCII_ONLY.test(t) ? t.toLowerCase() : t.normalize("NFC").toLowerCase();
+  return t;
+}
+// The platform is read when this is called, not when the file is loaded: a test can choose it,
+// and a worker thread has its own.
+const sameCase = (s) => foldCase(s, process.platform);
+
+// The fold for a name that is compared with a deny list (a private name, a file that runs by
+// itself, a folder that is skipped): lower case, and on macOS also NFC, upper then lower case,
+// which turns the sharp s into ss, the long s into s and the ligatures into their letters, as the
+// default APFS volume does. It matches at least what foldCase matches, so a list that uses it
+// can only be stricter. Never for isInside or sameCase. Elsewhere it is plain lower case.
+function denyFold(s, platform = process.platform) {
+  const t = String(s);
+  if (platform !== "darwin") return t.toLowerCase();
+  return ASCII_ONLY.test(t) ? t.toLowerCase() : t.normalize("NFC").toUpperCase().toLowerCase();
+}
+
+// macOS shows the data volume of the system disk twice: /Users/me and /System/Volumes/Data/Users/me
+// are one folder (a firmlink), so a path typed either way must meet the same rules. Applied on
+// macOS only (dataVol), to the folders the tools compare and to the paths they are asked about.
+const DATA_VOLUME = "/system/volumes/data";
+function normalizeDataVolume(p) {
+  const s = String(p);
+  if (s.slice(0, DATA_VOLUME.length).toLowerCase() !== DATA_VOLUME) return s;
+  const rest = s.slice(DATA_VOLUME.length);
+  if (rest === "") return "/";
+  return rest.charAt(0) === "/" ? rest : s;
+}
+const dataVol = (p) => (process.platform === "darwin" ? normalizeDataVolume(p) : p);
+// The platform a call runs for: what prepareContext was told (tests), else the real one.
+const platOf = (ctx) => (ctx && ctx.platform) || process.platform;
 
 // True when child is parent or inside it, comparing the text the way Windows matches names
 // (ignoring case). Both must be absolute and normalised. Right for a path the model typed,
 // and for the folders the tools never open, where matching too much is the safe side.
 function isInside(child, parent) {
-  const c = sameCase(child);
-  const p = sameCase(parent);
+  const c = sameCase(dataVol(child));
+  const p = sameCase(dataVol(parent));
   if (c === p) return true;
   return c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
 }
@@ -190,6 +235,8 @@ function isInside(child, parent) {
 // would let a folder "Data" pass as inside a chosen "data" next to it (NTFS can hold both in
 // a case-sensitive folder), or "worK" (ending in a Kelvin sign) as inside "work".
 function isInsideReal(child, parent) {
+  child = dataVol(child);
+  parent = dataVol(parent);
   const cr = path.parse(child).root;
   const pr = path.parse(parent).root;
   if (sameCase(cr) !== sameCase(pr)) return false;
@@ -231,8 +278,9 @@ async function rootOf(real, ctx) {
 const DEVICE_NAME = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$|clock\$)$/i;
 
 // Shape checks that need no disk access (see the top of this file).
-function checkShape(abs) {
-  if (!IS_WIN) return;
+function checkShape(abs, platform = process.platform) {
+  if (platform === "darwin") return checkShapeMac(abs);
+  if (platform !== "win32") return;
   if (/^\\\\[?.](\\|$)/.test(abs)) throw new ToolError("Device paths (\\\\?\\ and \\\\.\\) are not allowed.");
   if (abs.indexOf(":", 2) !== -1) {
     throw new ToolError("A ':' after the drive letter is not allowed (alternate data streams).");
@@ -249,6 +297,30 @@ function checkShape(abs) {
     // Only a bare device name. Node opens paths in the \\?\ form, where con.txt or aux.py is an
     // ordinary file (and Windows 11 programs create such files), so those stay readable.
     if (DEVICE_NAME.test(part)) throw new ToolError("'" + part + "' is a reserved device name on Windows.");
+  }
+}
+
+// macOS names are free of device and stream tricks, but a few paths have a meaning of their
+// own: name/..namedfork/rsrc is the resource fork of a file, reached through an ordinary path
+// (Finder and old programs keep data there), and a path over the system's limits fails with an
+// error that says little. Text only (no host path functions), so any host can run it.
+const MAC_PATH_MAX = 1024;
+const MAC_NAME_MAX = 255;
+function checkShapeMac(abs) {
+  const s = String(abs);
+  if (s.indexOf("\0") !== -1) throw new ToolError("The path contains a NUL character.");
+  if (Buffer.byteLength(s) > MAC_PATH_MAX) {
+    throw new ToolError("That path is too long: macOS allows " + MAC_PATH_MAX + " bytes in a whole path and " + MAC_NAME_MAX + " in one name.");
+  }
+  const parts = s.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    if (part === "." || part === "..") throw new ToolError("A '.' or '..' inside a path is not allowed here.");
+    if (part.toLowerCase() === "..namedfork") throw new ToolError("These pseudo paths (..namedfork) are not allowed.");
+    if (Buffer.byteLength(part) > MAC_NAME_MAX) {
+      throw new ToolError("That path is too long: macOS allows " + MAC_PATH_MAX + " bytes in a whole path and " + MAC_NAME_MAX + " in one name.");
+    }
   }
 }
 
@@ -284,11 +356,55 @@ function credentialParent(names) {
 // path of the folder that holds the name, when it is known; the plain-named credential folders
 // (gcloud, gnupg, terraform.d) are private only straight inside .config or AppData\Roaming, \Local,
 // \LocalLow, so without it they are ordinary names.
-function isPrivateName(name, isDir, above) {
-  const n = String(name).toLowerCase();
+// What is private on macOS (applied when the platform is "darwin", and only then, so that the
+// answers on Windows and Linux stay what they were). Library holds other programs' data: the
+// folders named below are private straight inside a folder called Library (or Application
+// Support, and so on), like credentialParent does for the plain-named folders above; the files
+// are private wherever they are. Names are compared the way macOS does (foldCase).
+const MAC_PRIVATE_FILES = new Set(["cookies.binarycookies", ".zsh_history", ".bash_history", ".python_history",
+  ".node_repl_history", ".lesshst", ".viminfo", ".psql_history", ".mysql_history", ".zhistory", ".sh_history",
+  ".sqlite_history", ".irb_history", ".rediscli_history"]);
+const MAC_KEYCHAIN = /\.keychain(-db)?(-shm|-wal)?$/;
+const MAC_LIBRARY_PRIVATE = new Set(["keychains", "cookies", "mail", "messages", "safari", "group containers",
+  "containers", "accounts", "calendars", "reminders"]);
+const MAC_SUPPORT_PRIVATE = new Set(["mobilesync", "bravesoftware", "microsoft edge", "1password", "bitwarden", "signal",
+  "slack", "discord", "lastpass", "dashlane", "keepassxc", "chromium", "vivaldi", "arc", "com.operasoftware.opera",
+  "telegram", "telegram desktop", "addressbook", "com.apple.tcc"]);
+const MAC_GOOGLE_PRIVATE = new Set(["chrome", "chrome beta", "chrome dev", "chrome canary"]);
+
+// above: the path of the folder that holds the name, split on "/" (macOS paths).
+function macPrivate(name, isDir, above, platform = process.platform) {
+  if (platform !== "darwin") return false;
+  const n = denyFold(name, "darwin");
+  if (isDir !== true && (MAC_PRIVATE_FILES.has(n) || MAC_KEYCHAIN.test(n))) return true;
+  if (isDir === false || !above) return false;
+  const up = String(above).split("/").filter(Boolean).map((x) => denyFold(x, "darwin"));
+  const last = up[up.length - 1];
+  const prev = up[up.length - 2];
+  if (last === "library") return MAC_LIBRARY_PRIVATE.has(n);
+  if (last === "application support" && prev === "library") return MAC_SUPPORT_PRIVATE.has(n);
+  if (last === "google" && prev === "application support") return MAC_GOOGLE_PRIVATE.has(n);
+  if (last === "firefox" && prev === "application support") return n === "profiles";
+  if (last === "group containers") return n.startsWith("group.com.apple.");
+  return false;
+}
+
+// The private name that makes a chosen folder one these tools do not serve, on macOS: the same
+// walk as privateRootName, with the names above.
+function macPrivateRootName(real) {
+  const all = String(real).split("/").filter(Boolean);
+  for (let i = 0; i < all.length; i++) {
+    if (macPrivate(all[i], true, "/" + all.slice(0, i).join("/"), "darwin")) return all[i];
+  }
+  return null;
+}
+
+function isPrivateName(name, isDir, above, platform = process.platform) {
+  const n = denyFold(name, platform);
   if (isDir !== false && PRIVATE_DIRS.has(n)) return true;
-  if (isDir !== false && above && PRIVATE_PLAIN_DIRS.has(n) && credentialParent(namesOf(String(above)).map((x) => x.toLowerCase()))) return true;
+  if (isDir !== false && above && PRIVATE_PLAIN_DIRS.has(n) && credentialParent(namesOf(String(above)).map((x) => denyFold(x, platform)))) return true;
   if (isDir !== true && (PRIVATE_FILES.has(n) || PRIVATE_PATTERNS.some((re) => re.test(n)))) return true;
+  if (platform === "darwin" && macPrivate(name, isDir, above, platform)) return true;
   return false;
 }
 
@@ -313,8 +429,8 @@ const SHELL_PROFILES = new Set([".bashrc", ".bash_profile", ".bash_login", ".bas
 const gitHook = () => ({ kind: "autorun", reason: "a Git hook, which runs whenever git does" });
 const gitConfig = () => ({ kind: "autorun", reason: "Git's own configuration, which can run commands whenever git does" });
 
-function codeBearing(p) {
-  const parts = String(p).replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean);
+function commonCodeBearing(p, platform = process.platform) {
+  const parts = denyFold(String(p).replace(/\\/g, "/"), platform).split("/").filter(Boolean);
   const base = parts[parts.length - 1] || "";
   const dirs = parts.slice(0, -1);
   // A file called .git is a link that points git at another folder (a worktree, a submodule,
@@ -368,6 +484,65 @@ function codeBearing(p) {
   return null;
 }
 
+// What runs by itself or by name on macOS (see codeBearing): launch agents and daemons, startup
+// items, the Scripts and Services folders of Library, an app's own Scripts folder, the program
+// inside an app, Automator workflows and AppleScript, Terminal settings files, the system's
+// shell, cron and sudo files. The extensions are SCRIPT_EXTS_MAC; the page keeps a copy
+// (fileaccess.js). Only asked when the platform is "darwin".
+const SCRIPT_EXTS_MAC = ["scpt", "scptd", "applescript", "tool", "workflow", "webloc", "inetloc", "fileloc"];
+const SCRIPT_EXT_MAC_SET = new Set(SCRIPT_EXTS_MAC);
+const MAC_ETC_FILES = new Set(["zshrc", "zprofile", "zshenv", "zlogin", "zlogout", "bashrc", "profile", "sudoers", "crontab"]);
+const MAC_ETC_DIRS = new Set(["paths.d", "sudoers.d", "periodic"]);
+function macCodeBearing(p) {
+  const parts = denyFold(String(p).replace(/\\/g, "/"), "darwin").split("/").filter(Boolean);
+  const base = parts[parts.length - 1] || "";
+  const dirs = parts.slice(0, -1);
+  const auto = (reason) => ({ kind: "autorun", reason });
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1) : "";
+  if (ext === "plist" && (dirs.includes("launchagents") || dirs.includes("launchdaemons"))) {
+    return auto("a launch agent or daemon, which macOS starts by itself");
+  }
+  // Every Library or Application Support in the path counts, not only the last: a folder of that name
+  // inside Scripts (Library/Scripts/Library/x) is inside Scripts all the same.
+  const below = (folder, names, depth) => dirs.some((d, i) => d === folder && names.includes(dirs[i + depth]));
+  if (below("library", ["startupitems"], 1)) return auto("a startup item, which runs when the Mac starts");
+  if (below("library", ["scripts", "services"], 1)) {
+    return auto("a script or service that macOS runs from a menu or by name");
+  }
+  if (below("application support", ["scripts"], 2)) return auto("a script that a program runs from its own Scripts folder");
+  const app = dirs.findIndex((d, i) => d.endsWith(".app") && dirs[i + 1] === "contents" && dirs[i + 2] === "macos");
+  if (app >= 0) return auto("a program inside an app, which runs when the app starts");
+  // The settings of an app (LSEnvironment can name libraries to load) and the workflow of an
+  // Automator application are read when it starts, like the program in Contents/MacOS.
+  const last = dirs.length - 1;
+  if (last >= 1 && dirs[last] === "contents" && dirs[last - 1].endsWith(".app") && (base === "info.plist" || base === "document.wflow")) {
+    return auto("a file of an app that says what runs when the app starts (its settings or its Automator workflow)");
+  }
+  if (dirs.some((d) => d.endsWith(".workflow") || d.endsWith(".scptd"))) {
+    return auto("part of an Automator workflow or compiled script, which runs when it is opened");
+  }
+  const etc = dirs[0] === "etc" ? 1 : dirs[0] === "private" && dirs[1] === "etc" ? 2 : -1;
+  if (etc >= 0 && dirs.length === etc && MAC_ETC_FILES.has(base)) return auto("a system shell, cron or sudo file, which runs or grants rights by itself");
+  if (etc >= 0 && dirs.length > etc && MAC_ETC_DIRS.has(dirs[etc])) return auto("a system file that changes the path, the sudo rights or the periodic jobs");
+  const n = dirs.length;
+  if (n >= 2 && ((dirs[n - 2] === "at" && dirs[n - 1] === "tabs") || (dirs[n - 2] === "cron" && dirs[n - 1] === "tabs"))) {
+    return auto("a crontab, which runs commands on a schedule");
+  }
+  if (base === ".zlogout") return auto("a shell or PowerShell profile, which runs every time a shell starts");
+  if (SCRIPT_EXT_MAC_SET.has(ext) || ext === "terminal") return { kind: "script", reason: "a script, which runs when it is opened or called by name" };
+  return null;
+}
+
+// codeBearing(p, platform): what any platform knows from the name (above), and on macOS what runs
+// there too; of two answers the one that runs by itself counts.
+function codeBearing(p, platform = process.platform) {
+  const found = commonCodeBearing(p, platform);
+  if (platform !== "darwin" || (found && found.kind === "autorun")) return found;
+  // a script in a folder that runs by itself counts as what the folder does (the worse of the two)
+  return macCodeBearing(p) || found;
+}
+
 // What codeBearing cannot know from a name: a Git folder with another name. A "gitdir:" link
 // file (a worktree, a submodule, --separate-git-dir) or a copied repository gives one, and its
 // hooks and configuration run whenever git does in the folder that points at it. A folder is
@@ -409,20 +584,48 @@ async function gitDirCode(...paths) {
 // AppData\Local, AppData\LocalLow or .config (AppData\Roaming\gcloud\legacy_credentials);
 // elsewhere they are ordinary words, such as a project called gnupg in C:\src\gnupg\doc. Below
 // a chosen folder the plain names are private in the same places only (isPrivateName's above).
-function privateRootName(real) {
+function privateRootName(real, platform = process.platform) {
   const all = namesOf(real);
-  const names = all.map((n) => n.toLowerCase());
+  const names = all.map((n) => denyFold(n, platform));
   for (let i = 0; i < names.length; i++) {
     if (PRIVATE_DIRS.has(names[i])) return all[i];
     if (PRIVATE_PLAIN_DIRS.has(names[i]) && (i === names.length - 1 || credentialParent(names.slice(0, i)))) return all[i];
   }
-  return null;
+  return platform === "darwin" ? macPrivateRootName(real) : null;
 }
 
 // Folders that find_files and search_text do not walk into (they can still be listed and read).
 const SKIP_DIRS = new Set(["node_modules", ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", ".tox",
   ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache", ".gradle", ".idea", ".vs", ".next",
   "$recycle.bin", "system volume information", "appdata", ".npm", ".nuget", ".cargo", ".rustup"]);
+
+// Folders find_files and search_text do not walk into on macOS, besides SKIP_DIRS: the trash, the
+// indexes and logs the system keeps in every volume, and the leftovers of an unzip (__MACOSX), and
+// Library's caches. Photo libraries are packages of thousands of files. Applied on macOS only.
+const MAC_SKIP_DIRS = new Set([".trash", ".trashes", ".spotlight-v100", ".fseventsd", ".documentrevisions-v100",
+  ".temporaryitems", ".pkinstallsandboxmanager", "__macosx"]);
+// parentName: the name of the folder that holds this one (Caches is skipped only inside Library).
+function isSkipDir(name, platform = process.platform, parentName) {
+  if (SKIP_DIRS.has(denyFold(name, platform))) return true;
+  if (platform !== "darwin") return false;
+  const n = denyFold(name, "darwin");
+  if (MAC_SKIP_DIRS.has(n) || n.endsWith(".photoslibrary")) return true;
+  return n === "caches" && !!parentName && denyFold(parentName, "darwin") === "library";
+}
+
+// The files macOS scatters through every folder: AppleDouble sidecars (._name, made on FAT, exFAT
+// and network shares and in zip files), Finder's .DS_Store and .localized, the Time Machine
+// marker, and the custom-icon file "Icon" with a carriage return at the end of its name. They
+// are left out of lists, finds and searches on macOS (read_file still reads one named outright).
+const MAC_LITTER = new Set([".ds_store", ".localized", ".com.apple.timemachine.donotpresent", "icon\r"]);
+function isLitter(name, platform = process.platform) {
+  if (platform !== "darwin") return false;
+  const n = denyFold(name, "darwin");
+  return MAC_LITTER.has(n) || n.startsWith("._");
+}
+// A name as it is shown: macOS allows a carriage return or a tab in one, which would break the line.
+const REPLACEMENT_CHAR = String.fromCharCode(0xfffd);
+const printable = (name, platform = process.platform) => (platform === "darwin" ? String(name).replace(/[\x00-\x1f\x7f]/g, REPLACEMENT_CHAR) : name);
 
 function expandHome(p) {
   if (p === "~") return os.homedir();
@@ -481,13 +684,18 @@ function look(kind, p, make, wait, rememberMs) {
   });
 }
 
-async function realPaths(list, wait, rememberMs) {
+// A name as the user types it and as macOS keeps it (see foldCase): the two forms of an accented
+// letter are one letter. Other platforms keep the text as it is.
+const nfcFor = (platform) => (platform === "darwin" ? (s) => s.normalize("NFC") : (s) => s);
+
+async function realPaths(list, wait, rememberMs, platform) {
   const dirs = absStrings(list);
+  const nv = platform === "darwin" ? normalizeDataVolume : (x) => x;
   const found = await Promise.all(dirs.map((d) => look("real", d, () => fsp.realpath(d), wait, rememberMs)));
   const out = [];
   dirs.forEach((d, i) => {
-    out.push(path.resolve(d));
-    if (found[i].value) out.push(found[i].value);
+    out.push(nv(path.resolve(d)));
+    if (found[i].value) out.push(nv(found[i].value));
   });
   return out;
 }
@@ -514,7 +722,8 @@ async function prepareContext(opts) {
   const o = opts || {};
   const wait = o.folderWaitMs > 0 ? o.folderWaitMs : LIMITS.folderWaitMs;
   const remember = o.lateRememberMs >= 0 ? o.lateRememberMs : LIMITS.lateRememberMs;
-  const [denyDirs, allowDirs] = await Promise.all([realPaths(o.denyDirs, wait, remember), realPaths(o.allowDirs, wait, remember)]);
+  const platform = typeof o.platform === "string" && o.platform ? o.platform : process.platform;
+  const [denyDirs, allowDirs] = await Promise.all([realPaths(o.denyDirs, wait, remember, platform), realPaths(o.allowDirs, wait, remember, platform)]);
   const given = absStrings(o.roots);
   const known = new Set(absStrings(o.lateFolders).map(lookKey));
   const found = await Promise.all(given.map((p) => (known.has(lookKey(p)) ? Promise.resolve({ late: true }) : look("root", p, async () => {
@@ -526,17 +735,21 @@ async function prepareContext(opts) {
   given.forEach((p, i) => {
     const f = found[i];
     if (f.late) {
-      skipped.push({ path: p, why: "did not answer within " + wait / 1000 + " seconds; an offline drive or network share, perhaps" });
+      skipped.push({
+        path: p,
+        why: "did not answer within " + wait / 1000 + " seconds; an offline drive or network share, perhaps" +
+          (platform === "darwin" ? "; or macOS may be showing a permission prompt on the Mac itself" : ""),
+      });
       return;
     }
     if (f.error) {
       // A folder that is gone is not news (the Settings list shows it); one that is there but cannot be opened is.
-      if (f.error.code !== "ENOENT" && f.error.code !== "ENOTDIR") skipped.push({ path: p, why: "cannot be opened (" + codeOf(f.error) + ")" });
+      if (f.error.code !== "ENOENT" && f.error.code !== "ENOTDIR") skipped.push({ path: p, why: "cannot be opened (" + codeOf(f.error) + ")" + denied(f.error, platform) });
       return;
     }
-    const real = f.value;
+    const real = platform === "darwin" && f.value ? normalizeDataVolume(f.value) : f.value;
     if (!real || denyDirs.some((d) => isInside(real, d))) return;
-    const priv = privateRootName(real);
+    const priv = privateRootName(real, platform);
     if (priv) {
       skipped.push({ path: p, why: "is or is inside a private folder (" + priv + ": keys, passwords or credentials), so it is not used" });
       return;
@@ -548,11 +761,11 @@ async function prepareContext(opts) {
   // either, and the answer does not depend on which of the two comes first.
   const kept = roots.filter((r) => {
     const outer = roots.find((x) => x !== r && isInsideReal(r.real, x.real) &&
-      path.relative(x.real, r.real).split(path.sep).some((n, i, all) => isPrivateName(n, true, path.join(x.real, ...all.slice(0, i)))));
+      path.relative(x.real, r.real).split(path.sep).some((n, i, all) => isPrivateName(n, true, path.join(x.real, ...all.slice(0, i)), platform)));
     if (outer) skipped.push({ path: r.path, why: "is inside a private folder of " + outer.path + ", so it is not used" });
     return !outer;
   });
-  return { roots: kept, skipped, denyDirs, allowDirs, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
+  return { roots: kept, skipped, denyDirs, allowDirs, platform, deadline: Date.now() + (o.softMs > 0 ? o.softMs : LIMITS.softMs) };
 }
 
 // What was left out of a call, for the end of a reply ("" when nothing was).
@@ -595,8 +808,12 @@ const LINK_HOPS = 32;
 // Returns "ok", "missing" (a name on the way does not exist) or "outside". The real path is
 // still checked afterwards; this only decides what may be opened to find it.
 async function walkLinks(abs, ctx) {
+  // On a Mac /System/Volumes/Data/Users/me is /Users/me: textBase reads it that way, so the names
+  // after the chosen folder are counted in the same spelling (else the three leading names shift them).
+  const nv = platOf(ctx) === "darwin" ? normalizeDataVolume : (x) => x;
   let todo = abs;
   for (let hops = 0; hops <= LINK_HOPS; hops++) {
+    todo = nv(todo);
     const base = textBase(todo, ctx);
     if (!base) return "outside";
     const names = namesOf(todo).slice(namesOf(base.text).length);
@@ -632,11 +849,13 @@ const codeOf = (e) => (e && e.code) || "error";
 async function resolveInside(input, ctx) {
   const p = cleanPath(input);
   if (!p) throw new ToolError("A path is needed.");
-  const candidates = path.isAbsolute(p) ? [path.resolve(p)] : ctx.roots.map((r) => path.resolve(r.real, p));
+  const candidates = path.isAbsolute(p)
+    ? [platOf(ctx) === "darwin" ? normalizeDataVolume(path.resolve(p)) : path.resolve(p)]
+    : ctx.roots.map((r) => path.resolve(r.real, p));
   let target = null;
   let state = null;
   for (const abs of candidates) {
-    checkShape(abs);
+    checkShape(abs, platOf(ctx));
     // An allowed folder inside the app's data (the attachments folder) is walked as a root.
     if (allowedBase(abs, ctx)) { target = abs; state = "ok"; continue; }
     if (!textBase(abs, ctx)) continue;
@@ -648,14 +867,15 @@ async function resolveInside(input, ctx) {
   if (!target) throw new ToolError("That path is outside the folders you may read: " + rootList(ctx) + ".");
   if (state === "outside") throw new ToolError(OUTSIDE_MSG);
   if (state === "missing") throw new ToolError("Not found: " + p);
-  if (state !== "ok") throw new ToolError("Cannot open " + p + " (" + codeOf(state) + ").");
+  if (state !== "ok") throw new ToolError("Cannot open " + p + " (" + codeOf(state) + ")." + denied(state, platOf(ctx)));
 
   let real;
   try {
     real = await fsp.realpath(target);
+    if (platOf(ctx) === "darwin") real = normalizeDataVolume(real);
   } catch (e) {
     if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) throw new ToolError("Not found: " + p);
-    throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ").");
+    throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")." + denied(e, platOf(ctx)));
   }
   // The allowed folder itself, or a file in it, is readable; a folder inside one of them
   // (and anything else in the app's data) is not, so the walk is redone below without it.
@@ -685,7 +905,7 @@ async function resolveInside(input, ctx) {
         }
       }
       let s;
-      try { s = await fsp.stat(cur); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")."); }
+      try { s = await fsp.stat(cur); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")." + denied(e, platOf(ctx))); }
       if (!s.isFile() && !s.isDirectory()) throw new ToolError("Cannot open " + p + ".");
     }
   } else {
@@ -694,7 +914,7 @@ async function resolveInside(input, ctx) {
     if (!root) throw new ToolError(OUTSIDE_MSG);
   }
   let stat;
-  try { stat = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")."); }
+  try { stat = await fsp.stat(real); } catch (e) { throw new ToolError("Cannot open " + p + " (" + codeOf(e) + ")." + denied(e, platOf(ctx))); }
   // The names are judged below the outermost chosen folder that holds the path, not the first
   // one in the list: a private folder between two chosen folders is private whichever comes first.
   let top = root;
@@ -706,10 +926,11 @@ async function resolveInside(input, ctx) {
     for (let i = 0; i < parts.length; i++) {
       // The last name is checked as what it is: a virtual environment called .env is a
       // folder, which list_directory shows and find and search walk into.
-      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory(), path.join(from, ...parts.slice(0, i)))) throw new ToolError(PRIVATE_MSG);
+      if (isPrivateName(parts[i], i < parts.length - 1 ? true : stat.isDirectory(), path.join(from, ...parts.slice(0, i)), platOf(ctx))) throw new ToolError(PRIVATE_MSG);
     }
   }
-  return { real, root, stat };
+  // shown: the name for the text of an answer (a name on a Mac may hold a line break).
+  return { real, root, stat, shown: printable(real, platOf(ctx)) };
 }
 
 // ---------- file kinds and text ----------
@@ -724,8 +945,21 @@ addKind("archive", "zip 7z rar gz tgz bz2 xz zst lz4 tar cab iso img vhd vhdx vm
 addKind("binary", "exe dll sys msi msix bin obj o so dylib lib a class pyc pyd wasm node ttf otf woff " +
   "woff2 eot sqlite sqlite3 db mdb accdb pst ost pkl pickle npy npz h5 hdf5 parquet feather rds rdata raw");
 
-function kindOf(name) {
-  return KIND_BY_EXT[path.extname(name).slice(1).toLowerCase()] || null;
+// What macOS adds (only when the platform is "darwin"): Pages, Numbers and Keynote files, which these
+// tools cannot read; programs and packages; and the ._ sidecar files that macOS writes beside a file
+// on a disk that cannot hold its extra data.
+const MAC_KIND_BY_EXT = Object.assign(Object.create(null), {
+  pages: "iwork", numbers: "iwork", key: "iwork", pkg: "binary", mpkg: "binary", app: "binary", webarchive: "binary",
+  sparsebundle: "binary", sparseimage: "binary", icns: "image", aiff: "media", aif: "media", caf: "media",
+});
+
+function kindOf(name, platform = process.platform) {
+  const ext = path.extname(name).slice(1).toLowerCase();
+  if (platform === "darwin") {
+    if (path.basename(String(name)).startsWith("._")) return "appledouble";
+    if (MAC_KIND_BY_EXT[ext]) return MAC_KIND_BY_EXT[ext];
+  }
+  return KIND_BY_EXT[ext] || null;
 }
 
 function kindMessage(kind, name) {
@@ -741,6 +975,11 @@ function kindMessage(kind, name) {
     }
     case "image":
       return name + " is an image. To show it to a vision model, attach it to a message with the Attach button.";
+    case "iwork":
+      return name + " is an Apple iWork file (Pages, Numbers or Keynote), which these tools cannot open. The user can export it " +
+        "as .docx, .xlsx, .pptx or PDF first (File > Export To).";
+    case "appledouble":
+      return name + " is a macOS metadata file (a ._ sidecar), not the document itself. Open the file with the same name without the ._ instead.";
     default:
       return name + " is a binary file (" + (path.extname(name) || "no extension") + "), not text.";
   }
@@ -750,8 +989,88 @@ function kindMessage(kind, name) {
 // opening it downloads it. Node's stat does not download it and reports blocks = 0 for it.
 // Small local files kept inside the file table (under about 1 KB) also report blocks = 0,
 // so only a file over 4 KB counts as online-only.
-function isOnlineOnly(st) {
-  return IS_WIN && st.isFile() && st.blocks === 0 && st.size > 4096;
+// What a user can do about an online-only file (a file whose data is in the cloud and not on
+// this disk) and what to call it, by platform: OneDrive on Windows, iCloud Drive (or another cloud
+// folder, which macOS keeps in ~/Library/CloudStorage) on a Mac. The Windows words are the ones
+// the tools always had.
+function offlineHint(platform = process.platform) {
+  if (platform === "darwin") {
+    return {
+      where: "in iCloud Drive (or another cloud folder) and not downloaded to this Mac",
+      fix: "The user can download it first (in Finder, right-click > Download Now).",
+      files: "online-only cloud file",
+    };
+  }
+  return {
+    where: "online-only in OneDrive",
+    fix: "The user can make it available offline first (right-click > Always keep on this device).",
+    files: "online-only OneDrive file",
+  };
+}
+
+// macOS keeps some folders (Desktop, Documents, Downloads, iCloud Drive, removable and network
+// volumes, and with Full Disk Access everything) behind a permission the user gives the app; a
+// call without it fails with EPERM or EACCES. The sentence says where to give it. Other platforms: "".
+function errorHint(err, platform = process.platform) {
+  if (platform !== "darwin") return "";
+  const code = err && err.code;
+  return code === "EPERM" || code === "EACCES"
+    ? "macOS blocked access (Privacy & Security > Files and Folders, or Full Disk Access). Allow Local LLM Chat there, then try again."
+    : "";
+}
+const denied = (err, platform) => { const h = errorHint(err, platform); return h ? " " + h : ""; };
+
+// Why a folder deserves a second question before it is chosen on macOS, or null: the whole disk,
+// the home folder (or a folder above it), a folder of the system. Text only.
+const MAC_BROAD = new Set(["/users", "/system", "/library", "/volumes", "/private", "/applications"]);
+function broadReason(real, platform = process.platform, home = os.homedir()) {
+  if (platform !== "darwin") return null;
+  const cut = (p) => foldCase(normalizeDataVolume(String(p)).replace(/\/+$/, "") || "/", "darwin");
+  const r = cut(real);
+  const h = cut(home);
+  if (r === "/") return "This is a whole drive";
+  if (r.startsWith("/volumes/") && r.split("/").length === 3) return "This is a whole drive";
+  if (h !== "/" && (r === h || h.startsWith(r + "/"))) return "This folder holds your whole user profile";
+  if (MAC_BROAD.has(r)) return "This is a system folder, which holds files of every user and program";
+  return null;
+}
+
+// The folders macOS asks permission for (the first time, on the Mac itself): the text of a
+// note for the approval card, or null. The user may have to answer a dialog on the Mac.
+function tccWarning(p, platform = process.platform, home = os.homedir()) {
+  if (platform !== "darwin") return null;
+  const s = foldCase(normalizeDataVolume(String(p)), "darwin");
+  const h = foldCase(normalizeDataVolume(String(home)).replace(/\/+$/, ""), "darwin");
+  const under = (dir) => s === dir || s.startsWith(dir + "/");
+  if (under("/volumes")) return "macOS may ask for permission on the Mac itself";
+  if (!h) return null;
+  for (const d of ["desktop", "documents", "downloads", "library/mobile documents"]) {
+    if (under(h + "/" + d)) return "macOS may ask for permission on the Mac itself";
+  }
+  return null;
+}
+
+// What the model is told about the computer in Settings > the tools note: on macOS where it is
+// (a Mac, which processor family), that the file system is not case-sensitive, where the home
+// folder is, and how paths are written; nothing on any other system. Text only.
+function systemNote(platform = process.platform, home = os.homedir(), arch = os.arch()) {
+  if (platform !== "darwin") return "";
+  const kind = arch === "arm64" ? "macOS (Apple silicon)" : arch === "x64" ? "macOS (Intel)" : "macOS";
+  const h = String(home || "").replace(/[\u0000-\u001f\u007f]/g, "?");
+  return "You are on " + kind + " with a case-insensitive file system; the home folder is " + (h || "unknown") +
+    "; paths use / and file names from Finder may be decomposed Unicode.";
+}
+
+// On macOS the same: a file in iCloud Drive or another File Provider folder that is not
+// downloaded has its size but no blocks on this disk, and older iCloud versions left a small
+// placeholder named .Name.icloud in its place. (A sparse file reports no blocks either, so a big
+// one that is mostly holes is taken for online-only too; the message says what to do, and nothing
+// is read or searched in it.)
+const ICLOUD_STUB = /^\..+\.icloud$/i;
+function isOnlineOnly(st, platform = process.platform, name) {
+  if (platform === "win32") return st.isFile() && st.blocks === 0 && st.size > 4096;
+  if (platform !== "darwin") return false;
+  return (typeof name === "string" && ICLOUD_STUB.test(name)) || (st.isFile() && st.blocks === 0 && st.size > 4096);
 }
 
 function bomOf(buf) {
@@ -761,10 +1080,12 @@ function bomOf(buf) {
   return null;
 }
 
-function looksBinary(buf) {
+function looksBinary(buf, platform = process.platform) {
   const n = Math.min(buf.length, 8192);
   for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
-  return false;
+  // A binary property list (macOS settings files, .plist) starts with "bplist"; it is not text even
+  // where it has no zero byte in its first 8 KB.
+  return platform === "darwin" && n >= 8 && buf[0] === 0x62 && buf[1] === 0x70 && buf[2] === 0x6c && buf[3] === 0x69 && buf[4] === 0x73 && buf[5] === 0x74;
 }
 
 function makeDecoder(enc) {
@@ -950,6 +1271,7 @@ async function walk(base, ctx, visit) {
   let qi = 0;
   let seen = 0;
   let folders = 0;
+  const platform = platOf(ctx);
   const unopened = { count: 0, names: [] };
   const lost = (dir) => {
     unopened.count++;
@@ -975,12 +1297,13 @@ async function walk(base, ctx, visit) {
       if (e.isSymbolicLink()) continue;
       const isDir = e.isDirectory();
       if (!isDir && !e.isFile()) continue;
-      if (isPrivateName(e.name, isDir, dir)) continue;
+      if (isPrivateName(e.name, isDir, dir, platform)) continue;
+      if (isLitter(e.name, platform)) continue;
       const full = path.join(dir, e.name);
       if (isDir && ctx.denyDirs.some((d) => isInside(full, d))) continue;
       const rel = path.relative(base.real, full).split(path.sep).join("/");
       if (await visit(full, rel, e.name, isDir)) return { stop: "results", folders, unopened };
-      if (isDir && depth + 1 < LIMITS.walkDepth && !SKIP_DIRS.has(e.name.toLowerCase())) {
+      if (isDir && depth + 1 < LIMITS.walkDepth && !isSkipDir(e.name, platform, path.basename(dir))) {
         queue.push({ dir: full, depth: depth + 1 });
       }
     }
@@ -989,21 +1312,22 @@ async function walk(base, ctx, visit) {
 }
 
 // The line that says a find or search could not look into some folders ("" when none).
-function unopenedNote(count, names) {
+function unopenedNote(count, names, platform) {
   if (!count) return "";
   return plural(count, "folder") + " could not be opened and " + (count === 1 ? "was" : "were") + " not searched (" +
-    names.join(", ") + (count > names.length ? ", ..." : "") + "), so " + (count === 1 ? "it" : "they") + " may hold more.";
+    names.map((n) => printable(n, platform)).join(", ") + (count > names.length ? ", ..." : "") + "), so " + (count === 1 ? "it" : "they") + " may hold more." +
+    (platform === "darwin" ? " macOS may have blocked them (Privacy & Security > Files and Folders, or Full Disk Access)." : "");
 }
 
 // The folders a find or search covers: the one given, or all of them.
 async function basesFor(given, ctx, allowFile) {
   if (given === undefined || !String(given).trim()) {
-    return ctx.roots.map((r) => ({ real: r.real, root: r, isFile: false }));
+    return ctx.roots.map((r) => ({ real: r.real, shown: printable(r.real, platOf(ctx)), root: r, isFile: false }));
   }
   const t = await resolveInside(given, ctx);
   const st = await fsp.stat(t.real);
-  if (!st.isDirectory() && !(allowFile && st.isFile())) throw new ToolError(t.real + " is not a folder.");
-  return [{ real: t.real, root: t.root, isFile: !st.isDirectory() }];
+  if (!st.isDirectory() && !(allowFile && st.isFile())) throw new ToolError(t.shown + " is not a folder.");
+  return [{ real: t.real, shown: t.shown, root: t.root, isFile: !st.isDirectory() }];
 }
 
 // ---------- the tools ----------
@@ -1012,26 +1336,28 @@ const ok = (text, summary) => ({ ok: true, text, summary });
 const fail = (text, summary) => ({ ok: false, text, summary });
 
 async function listDirectory(args, ctx) {
+  const platform = platOf(ctx);
   const given = arg(args, "path");
   let target;
   if (given === undefined || !String(given).trim()) {
     if (ctx.roots.length > 1) {
-      const lines = ["Folders you may read (" + ctx.roots.length + "):"].concat(ctx.roots.map((r) => r.real));
+      const lines = ["Folders you may read (" + ctx.roots.length + "):"].concat(ctx.roots.map((r) => printable(r.real, platform)));
       return ok(lines.join("\n"), "Listed the allowed folders");
     }
-    target = { real: ctx.roots[0].real, root: ctx.roots[0] };
+    target = { real: ctx.roots[0].real, shown: printable(ctx.roots[0].real, platform), root: ctx.roots[0] };
   } else {
     target = await resolveInside(given, ctx);
   }
   const st = await fsp.stat(target.real);
-  if (!st.isDirectory()) throw new ToolError(target.real + " is a file, not a folder. Use read_file to read it.");
+  if (!st.isDirectory()) throw new ToolError(target.shown + " is a file, not a folder. Use read_file to read it.");
   let ents;
   try {
     ents = await fsp.readdir(target.real, { withFileTypes: true });
   } catch (e) {
-    throw new ToolError("Cannot list " + target.real + " (" + ((e && e.code) || "error") + ").");
+    throw new ToolError("Cannot list " + target.shown + " (" + ((e && e.code) || "error") + ")." + denied(e, platform));
   }
   let hidden = 0;
+  let litter = 0;
   const dirs = [];
   const files = [];
   const links = [];
@@ -1039,11 +1365,12 @@ async function listDirectory(args, ctx) {
     const isLink = e.isSymbolicLink();
     const isDir = !isLink && e.isDirectory();
     const full = path.join(target.real, e.name);
-    if (isPrivateName(e.name, isLink ? undefined : isDir, target.real) ||
+    if (isPrivateName(e.name, isLink ? undefined : isDir, target.real, platform) ||
         (isDir && ctx.denyDirs.some((d) => isInside(full, d)))) {
       hidden++;
       continue;
     }
+    if (isLitter(e.name, platform)) { litter++; continue; }
     (isLink ? links : isDir ? dirs : files).push(e);
   }
   // Only the first listEntries of each kind can be shown, so no more than that is put in order.
@@ -1052,20 +1379,21 @@ async function listDirectory(args, ctx) {
   const shown = firstSorted(dirs, cap, byName).concat(firstSorted(files, cap, byName), firstSorted(links, cap, byName)).slice(0, cap);
   const lines = [];
   for (const e of shown) {
-    if (e.isSymbolicLink()) { lines.push(e.name + "  (link or junction, not followed)"); continue; }
-    if (e.isDirectory()) { lines.push(e.name + "/"); continue; }
+    if (e.isSymbolicLink()) { lines.push(printable(e.name, platform) + "  (link or junction, not followed)"); continue; }
+    if (e.isDirectory()) { lines.push(printable(e.name, platform) + "/"); continue; }
     let info = "";
     try {
       const s = await fsp.lstat(path.join(target.real, e.name));
-      info = "  (" + fmtSize(s.size) + ", " + fmtDate(s.mtimeMs) + (isOnlineOnly(s) ? ", online-only" : "") + ")";
+      info = "  (" + fmtSize(s.size) + ", " + fmtDate(s.mtimeMs) + (isOnlineOnly(s, platform, e.name) ? ", online-only" : "") + ")";
     } catch (err) { /* listed without details */ }
-    lines.push(e.name + info);
+    lines.push(printable(e.name, platform) + info);
   }
-  let head = "Folder " + target.real + ": " + plural(dirs.length, "folder") + ", " + plural(files.length, "file");
+  let head = "Folder " + target.shown + ": " + plural(dirs.length, "folder") + ", " + plural(files.length, "file");
   if (links.length) head += ", " + plural(links.length, "link");
   if (hidden) head += " (" + plural(hidden, "private item") + " not shown)";
+  if (litter) head += " (" + plural(litter, "macOS system file") + " not shown)";
   if (total > shown.length) head += ". Showing the first " + fmtNum(shown.length) + ".";
-  return ok([head].concat(lines).join("\n"), "Listed " + (path.basename(target.real) || target.real) + ": " + plural(total, "item"));
+  return ok([head].concat(lines).join("\n"), "Listed " + (path.basename(target.shown) || target.shown) + ": " + plural(total, "item"));
 }
 
 async function findFiles(args, ctx) {
@@ -1082,15 +1410,18 @@ async function findFiles(args, ctx) {
     }
   }
   if (!pattern) pattern = "*";
+  const platform = platOf(ctx);
+  const nz = nfcFor(platform);
+  pattern = nz(pattern);
   const hasSlash = pattern.includes("/");
   let test;
   if (/[*?[{]/.test(pattern)) {
     const re = globToRegExp(pattern, "i");
     // A pattern with a folder in it is matched against the path below the folder searched.
-    test = (rel, name) => re.test(name) || (hasSlash && re.test(rel));
+    test = (rel, name) => re.test(nz(name)) || (hasSlash && re.test(nz(rel)));
   } else {
     const needle = pattern.toLowerCase();
-    test = (rel, name) => (hasSlash ? rel : name).toLowerCase().includes(needle);
+    test = (rel, name) => nz(hasSlash ? rel : name).toLowerCase().includes(needle);
   }
   const bases = await basesFor(given, ctx, false);
   const results = [];
@@ -1104,10 +1435,10 @@ async function findFiles(args, ctx) {
       if (!isDir) {
         try {
           const s = await fsp.lstat(full);
-          info = "  (" + fmtSize(s.size) + ", " + fmtDate(s.mtimeMs) + (isOnlineOnly(s) ? ", online-only" : "") + ")";
+          info = "  (" + fmtSize(s.size) + ", " + fmtDate(s.mtimeMs) + (isOnlineOnly(s, platform, name) ? ", online-only" : "") + ")";
         } catch (e) { /* listed without details */ }
       }
-      results.push(full + (isDir ? path.sep : "") + info);
+      results.push(printable(full, platform) + (isDir ? path.sep : "") + info);
       return results.length >= LIMITS.findResults;
     });
     folders += r.folders;
@@ -1115,11 +1446,11 @@ async function findFiles(args, ctx) {
     unopened.names.push(...r.unopened.names.slice(0, 5 - unopened.names.length));
     if (r.stop) { stop = r.stop; break; }
   }
-  const where = bases.map((b) => b.real).join("; ");
+  const where = bases.map((b) => b.shown).join("; ");
   const lines = results.length
     ? ["Found " + plural(results.length, "match", "matches") + " for \"" + pattern + "\" in " + where + ":"].concat(results)
     : ["Nothing matches \"" + pattern + "\" in " + where + " (" + plural(folders, "folder") + " searched)."];
-  if (unopened.count) lines.push(unopenedNote(unopened.count, unopened.names));
+  if (unopened.count) lines.push(unopenedNote(unopened.count, unopened.names, platform));
   if (stop) lines.push(stopNote(stop));
   const summary = (results.length ? "Found " + plural(results.length, "match", "matches") : "Found nothing") +
     " for \"" + pattern + "\"" + (stop && stop !== "results" ? " (stopped early)" : "") + (unopened.count ? " (some folders not opened)" : "");
@@ -1148,11 +1479,13 @@ async function searchText(args, ctx) {
   let includeHasSlash = false;
   const inc = arg(args, "include");
   if (inc !== undefined && String(inc).trim()) {
-    const g = includeGlob(inc);
+    const g = includeGlob(platOf(ctx) === "darwin" ? String(inc).normalize("NFC") : inc);
     includeHasSlash = g.includes("/");
     include = globToRegExp(g, "i");
   }
 
+  const platform = platOf(ctx);
+  const nz = nfcFor(platform);
   const bases = await basesFor(arg(args, "path"), ctx, true);
   const stats = { files: 0, big: 0, online: 0, binary: 0, unreadable: 0, bytes: 0 };
   const unopened = { count: 0, names: [] };
@@ -1163,11 +1496,11 @@ async function searchText(args, ctx) {
   // Searches one file; returns a stop reason, or null to go on.
   const searchFile = async (full, base) => {
     if (Date.now() > ctx.deadline) return "time";
-    if (kindOf(full)) { stats.binary++; return null; }
+    if (kindOf(full, platform)) { stats.binary++; return null; }
     let st;
     try { st = await fsp.stat(full); } catch (e) { stats.unreadable++; return null; }
     if (!st.isFile()) return null;
-    if (isOnlineOnly(st)) { stats.online++; return null; }
+    if (isOnlineOnly(st, platform, path.basename(full))) { stats.online++; return null; }
     if (st.size > LIMITS.searchFileBytes) { stats.big++; return null; }
     if (stats.bytes + st.size > LIMITS.searchTotalBytes) return "bytes";
     let real;
@@ -1192,7 +1525,7 @@ async function searchText(args, ctx) {
       matches++;
     }
     if (hits.length) {
-      groups.push(real + "\n" + hits.join("\n") + (more ? "\n  (" + plural(more, "more matching line") + " in this file)" : ""));
+      groups.push(printable(real, platform) + "\n" + hits.join("\n") + (more ? "\n  (" + plural(more, "more matching line") + " in this file)" : ""));
     }
     return matches >= LIMITS.searchMatches ? "results" : null;
   };
@@ -1203,7 +1536,7 @@ async function searchText(args, ctx) {
     } else {
       const w = await walk(b, ctx, async (full, rel, name, isDir) => {
         if (isDir) return false;
-        if (include && !include.test(name) && !(includeHasSlash && include.test(rel))) return false;
+        if (include && !include.test(nz(name)) && !(includeHasSlash && include.test(nz(rel)))) return false;
         const r = await searchFile(full, b);
         if (r) { stop = r; return true; }
         return false;
@@ -1215,18 +1548,18 @@ async function searchText(args, ctx) {
     if (stop) break;
   }
 
-  const where = bases.map((b) => b.real).join("; ");
+  const where = bases.map((b) => b.shown).join("; ");
   const q = JSON.stringify(query);
   const lines = matches
     ? ["Found " + plural(matches, "match", "matches") + " for " + q + " in " + where + " (" + plural(stats.files, "file") + " searched):"].concat(groups)
     : ["No matches for " + q + " in " + where + " (" + plural(stats.files, "file") + " searched)."];
   const skipped = [];
   if (stats.big) skipped.push(plural(stats.big, "file") + " over " + fmtSize(LIMITS.searchFileBytes));
-  if (stats.online) skipped.push(plural(stats.online, "online-only OneDrive file"));
+  if (stats.online) skipped.push(plural(stats.online, offlineHint(platform).files));
   if (stats.binary) skipped.push(plural(stats.binary, "PDF, Office or other binary file"));
   if (stats.unreadable) skipped.push(plural(stats.unreadable, "unreadable file"));
   if (skipped.length) lines.push("Not searched: " + skipped.join(", ") + ".");
-  if (unopened.count) lines.push(unopenedNote(unopened.count, unopened.names));
+  if (unopened.count) lines.push(unopenedNote(unopened.count, unopened.names, platform));
   if (stop) lines.push(stopNote(stop));
   const summary = "Searched for " + q + ": " +
     (matches ? plural(matches, "match", "matches") + " in " + plural(groups.length, "file") : "no matches") +
@@ -1359,9 +1692,9 @@ function readFileProblem(real, st) {
   if (!st.isFile()) return new ToolError(real + " is not a regular file.");
   const kind = kindOf(name);
   if (kind) return new ToolError(kindMessage(kind, name));
-  if (isOnlineOnly(st) && st.size > LIMITS.onlineReadBytes) {
-    return new ToolError(name + " is online-only in OneDrive (" + fmtSize(st.size) + "), and reading it would download all of it. " +
-      "The user can make it available offline first (right-click > Always keep on this device).");
+  if (isOnlineOnly(st, undefined, name) && st.size > LIMITS.onlineReadBytes) {
+    const off = offlineHint();
+    return new ToolError(name + " is " + off.where + " (" + fmtSize(st.size) + "), and reading it would download all of it. " + off.fix);
   }
   return null;
 }
@@ -1378,17 +1711,17 @@ function lineRange(args) {
 async function readFile(args, ctx) {
   const target = await resolveInside(arg(args, "path"), ctx);
   const st = await fsp.stat(target.real);
-  const name = path.basename(target.real);
-  const bad = readFileProblem(target.real, st);
+  const name = path.basename(target.shown);
+  const bad = readFileProblem(target.shown, st);
   if (bad) throw bad;
   const { start, end } = lineRange(args);
-  const online = isOnlineOnly(st);
+  const online = isOnlineOnly(st, undefined, name);
 
   const r = st.size <= LIMITS.wholeFileBytes
     ? await readWhole(target.real, start, end)
     : await readStreamed(target.real, st.size, start, end, ctx);
   if (r.binary) throw new ToolError(name + " looks like a binary file, not text.");
-  if (r.empty) return ok("The file " + target.real + " is empty.", "Read " + name + ": empty file");
+  if (r.empty) return ok("The file " + target.shown + " is empty.", "Read " + name + ": empty file");
   if (!r.out.length) {
     if (r.total !== null && start > r.total) {
       throw new ToolError("start_line " + start + " is past the end: the file has " + plural(r.total, "line") + ".");
@@ -1406,8 +1739,8 @@ async function readFile(args, ctx) {
   else if (r.next) tail = "[Lines " + first + "-" + last + of + ". More follows: call read_file with start_line=" + r.next + ".]";
   else if (r.timedOut) tail = "[Lines " + first + "-" + last + ". Reading stopped after " + LIMITS.softMs / 1000 + " seconds.]";
   else tail = "[Lines " + first + "-" + last + of + ".]";
-  const head = "File " + target.real + " (" + fmtSize(st.size) + (r.total !== null ? ", " + plural(r.total, "line") : "") +
-    ", " + r.label + (online ? ", online-only in OneDrive, so reading it downloaded it" : "") + ")";
+  const head = "File " + target.shown + " (" + fmtSize(st.size) + (r.total !== null ? ", " + plural(r.total, "line") : "") +
+    ", " + r.label + (online ? ", " + offlineHint().where + ", so reading it downloaded it" : "") + ")";
   const body = r.out.map(([n, t]) => n + ": " + t).join("\n");
   const summary = "Read " + name + (whole ? " (whole file)" : ", lines " + first + "-" + last + of);
   return ok(head + "\n" + body + "\n" + tail, summary);
@@ -1428,7 +1761,10 @@ function docxProblem(real, st) {
   const name = path.basename(real);
   if (st.isDirectory()) return new ToolError(real + " is a folder. Use list_directory to see what is in it.");
   if (!st.isFile()) return new ToolError(real + " is not a regular file.");
+  // A ._ sidecar (macOS) has a .docx name and is no document; kindOf says so on macOS only.
+  if (kindOf(name) === "appledouble") return new ToolError(kindMessage("appledouble", name));
   if (!DOCX_RE.test(name)) {
+    if (kindOf(name) === "iwork") return new ToolError(kindMessage("iwork", name));
     if (kindOf(name) === "office") {
       return new ToolError(name + " is not a .docx file. read_docx reads .docx, .docm, .dotx and .dotm (Word 2007 and newer); " +
         "a .doc or other Office format has to be saved as .docx first, or read with read_file when it is text.");
@@ -1438,9 +1774,9 @@ function docxProblem(real, st) {
   if (st.size > DOCX_LIMITS.readBytes) {
     return new ToolError(name + " is " + fmtSize(st.size) + ", too large for read_docx (the limit is " + fmtSize(DOCX_LIMITS.readBytes) + ").");
   }
-  if (isOnlineOnly(st)) {
-    return new ToolError(name + " is online-only in OneDrive, and reading it would download all of it. " +
-      "The user can make it available offline first (right-click > Always keep on this device).");
+  if (isOnlineOnly(st, undefined, name)) {
+    const off = offlineHint();
+    return new ToolError(name + " is " + off.where + ", and reading it would download all of it. " + off.fix);
   }
   return null;
 }
@@ -1469,11 +1805,11 @@ async function readDocxTool(args, ctx) {
   const docx = require("./docx");
   const target = await resolveInside(arg(args, "path"), ctx);
   const st = await fsp.stat(target.real);
-  const name = path.basename(target.real);
-  const bad = docxProblem(target.real, st);
+  const name = path.basename(target.shown);
+  const bad = docxProblem(target.shown, st);
   if (bad) throw bad;
   let buf;
-  try { buf = await fsp.readFile(target.real); } catch (e) { throw new ToolError("Cannot read " + target.real + " (" + codeOf(e) + ")."); }
+  try { buf = await fsp.readFile(target.real); } catch (e) { throw new ToolError("Cannot read " + target.shown + " (" + codeOf(e) + ")." + denied(e, platOf(ctx))); }
   if (!docx.isDocx(buf)) {
     throw new ToolError(name + " does not look like a .docx file (its bytes do not start with a ZIP header). " +
       "It may be an older .doc saved under a .docx name; the user can open it in Word and save it as .docx.");
@@ -1485,7 +1821,7 @@ async function readDocxTool(args, ctx) {
   }
   const paragraphs = r.text.trim() ? splitLines(r.text) : [];
   if (!paragraphs.length) {
-    return ok("The document " + target.real + " has no text (only images or other objects, perhaps).", "Read " + name + ": no text");
+    return ok("The document " + target.shown + " has no text (only images or other objects, perhaps).", "Read " + name + ": no text");
   }
   // One line per paragraph, except that a long one is shown as several: nothing is cut.
   const lines = [];
@@ -1513,7 +1849,7 @@ async function readDocxTool(args, ctx) {
   const last = out[out.length - 1][0];
   const what = plural(r.paragraphs, "paragraph") + (r.tables ? " and " + plural(r.tables, "table") : "") +
     (wrapped ? "; " + plural(wrapped, "paragraph") + " longer than " + fmtNum(LIMITS.lineChars) + " characters " + (wrapped === 1 ? "is" : "are") + " shown as several lines" : "");
-  const head = "Document " + target.real + " (" + fmtSize(st.size) + ", " + what + ")";
+  const head = "Document " + target.shown + " (" + fmtSize(st.size) + ", " + what + ")";
   // Said from what was shown, not from what was asked: a read that starts late or stops at end_line is not the whole.
   const of = " of " + fmtNum(lines.length);
   // r.cut: the reader dropped the end of a very long document (its last line is a note that says
@@ -1589,10 +1925,10 @@ async function checkTool(name, args, opts) {
       card.path = t.real;
       if (officeTools.OFFICE_READ_NAMES.includes(name)) Object.assign(card, officeTools.checkCard(name, a, t, module.exports));
       // The refusals the run would make for this file, so that the user is not asked about a call that cannot work.
-      const bad = name === "read_file" ? readFileProblem(t.real, t.stat) : name === "read_docx" ? docxProblem(t.real, t.stat) : null;
+      const bad = name === "read_file" ? readFileProblem(t.shown, t.stat) : name === "read_docx" ? docxProblem(t.shown, t.stat) : null;
       if (bad) throw bad;
-      if (name === "list_directory" && !t.stat.isDirectory()) throw new ToolError(t.real + " is a file, not a folder. Use read_file to read it.");
-      if (name === "find_files" && !t.stat.isDirectory()) throw new ToolError(t.real + " is not a folder.");
+      if (name === "list_directory" && !t.stat.isDirectory()) throw new ToolError(t.shown + " is a file, not a folder. Use read_file to read it.");
+      if (name === "find_files" && !t.stat.isDirectory()) throw new ToolError(t.shown + " is not a folder.");
     } else if (name === "read_file" || name === "read_docx" || officeTools.OFFICE_READ_NAMES.includes(name)) {
       throw new ToolError("A path is needed.");
     } else {
@@ -1633,6 +1969,9 @@ module.exports = {
   TOOL_DEFS, TOOL_NAMES, LIMITS, ToolError,
   runTool, checkTool, prepareContext, skippedNote, resolveInside, isInside, isInsideReal, insideRoot, rootOf, isPrivateName,
   privateRootName, codeBearing, gitDirCode, SCRIPT_EXTS, isOnlineOnly, firstSorted,
+  // macOS (each answers for "darwin" only, or takes the platform as an argument)
+  foldCase, denyFold, sameCase, normalizeDataVolume, macPrivate, macCodeBearing, SCRIPT_EXTS_MAC, isSkipDir, isLitter, printable,
+  offlineHint, errorHint, broadReason, tccWarning, systemNote,
   globToRegExp, includeGlob, decodeWhole, splitLines, kindOf, kindMessage, bomOf, looksBinary, makeDecoder,
   // shared with writetools.js
   fn, str, arg, textArg, intArg, boolArg, cleanPath, checkShape, textBase, walkLinks, namesOf, rootList, codeOf,

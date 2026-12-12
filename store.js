@@ -36,8 +36,13 @@ const stripBom = (text) => (typeof text === "string" && text.charCodeAt(0) === 0
 function dayOf(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
 function stampOf(d) { return dayOf(d) + "T" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()); }
 
+// opts.platform: the platform the files are written for (default: the real one, read here). On macOS the
+// chats are written for their owner only (folders 0700, files 0600): a Time Machine disk, an external
+// drive or a sync folder that holds a copy of the app's data would otherwise show them to every
+// account that can read it. Elsewhere nothing is asked of the system, so the calls are as they were.
 function createStore(opts) {
   const fs = opts.fs || nodefs;
+  const mac = (opts.platform || process.platform) === "darwin";
   const now = opts.now || (() => new Date());
   const sleep = opts.sleep || sleepNow;
   const dataDir = path.join(opts.dir, "chats");
@@ -51,7 +56,8 @@ function createStore(opts) {
     if (!KEYS.includes(key)) throw new Error("unknown data " + key);
     return path.join(dataDir, key + ".json");
   };
-  const mkdirs = () => { fs.mkdirSync(dataDir, { recursive: true }); fs.mkdirSync(backupDir, { recursive: true }); };
+  const dirOpts = mac ? { recursive: true, mode: 0o700 } : { recursive: true };
+  const mkdirs = () => { fs.mkdirSync(dataDir, dirOpts); fs.mkdirSync(backupDir, dirOpts); };
   const isList = (text) => { try { return Array.isArray(JSON.parse(stripBom(text))); } catch (e) { return false; } };
 
   function prune() {
@@ -74,6 +80,7 @@ function createStore(opts) {
     const tmp = to + ".tmp";
     try {
       fs.copyFileSync(from, tmp);
+      if (mac) { try { fs.chmodSync(tmp, 0o600); } catch (e) { /* the copy is made; its mode stays as it is */ } }
       fs.renameSync(tmp, to);
     } catch (e) {
       try { fs.unlinkSync(tmp); } catch (e2) { /* nothing was made */ }
@@ -162,8 +169,10 @@ function createStore(opts) {
       }
       const tmp = file + ".tmp";
       // Flushed to disk before the rename, so that a power cut cannot leave the new name on an
-      // empty file.
-      const fd = fs.openSync(tmp, "w");
+      // empty file. (On macOS fsync leaves the drive's own cache alone, as F_FULLFSYNC would not:
+      // flushed as far as the system allows, and the rename after it still keeps the old file
+      // whole until the new one is complete.)
+      const fd = mac ? fs.openSync(tmp, "w", 0o600) : fs.openSync(tmp, "w");
       try { fs.writeFileSync(fd, text, "utf8"); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
       fs.renameSync(tmp, file);

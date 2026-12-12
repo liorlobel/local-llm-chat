@@ -5,6 +5,9 @@
   --border: #3d3d38; --text: #e8e6e1; --text-muted: #a09d95;
   --accent: #d97757; --accent-hover: #e08a6d; --user-bubble: #3a3a35; --code-bg: #1a1a18;
   --danger: #e05c5c; --ok: #58b368; --wait: #d9a13b;
+  /* Segoe UI and Consolas come first so that Windows draws what it always did; Menlo and the system font are a Mac's. */
+  --mono: Consolas, "Cascadia Code", Menlo, SFMono-Regular, Monaco, monospace;
+  --sans: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
 }
 :root[data-theme="light"] {
   --bg: #faf9f5; --bg-sidebar: #f1efe8; --bg-elevated: #ffffff; --bg-hover: #e9e7df;
@@ -14,7 +17,7 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); overflow: hidden; }
+body { font-family: var(--sans); background: var(--bg); color: var(--text); overflow: hidden; }
 .hidden { display: none !important; }
 #app { display: flex; height: 100vh; }
 
@@ -100,14 +103,14 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .md .al-c { text-align: center; }
 .md .al-r { text-align: right; }
 .md a { color: var(--accent); }
-.md code { background: var(--code-bg); border: 1px solid var(--border); padding: 1px 5px; border-radius: 5px; font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; }
+.md code { background: var(--code-bg); border: 1px solid var(--border); padding: 1px 5px; border-radius: 5px; font-family: var(--mono); font-size: 13px; }
 .codeblock { margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
 .codebar { display: flex; justify-content: flex-end; align-items: center; background: var(--bg-elevated); padding: 5px 12px; font-size: 11.5px; color: var(--text-muted); border-bottom: 1px solid var(--border); }
 .codebar > span { margin-right: auto; }
 .copybtn, .artifact-openbtn { border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 11.5px; }
 .copybtn:hover, .artifact-openbtn:hover { color: var(--text); }
 .codeblock pre { margin: 0; background: var(--code-bg); padding: 12px 14px; overflow-x: auto; }
-.codeblock code { background: none; border: none; padding: 0; font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; line-height: 1.55; }
+.codeblock code { background: none; border: none; padding: 0; font-family: var(--mono); font-size: 13px; line-height: 1.55; }
 
 /* ---------- empty state ---------- */
 #emptyState { flex: 1; display: flex; align-items: center; justify-content: center; }
@@ -147,9 +150,10 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 #settingsDone { background: var(--accent); border-color: var(--accent); color: #fff; }
 
 /* ---------- scrollbars ---------- */
-::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: var(--border); border-radius: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
+/* A Mac keeps its own overlay scroll bars (they appear while scrolling and follow the appearance): platform.js marks the page with data-platform. */
+:root:not([data-platform="darwin"]) ::-webkit-scrollbar { width: 10px; height: 10px; }
+:root:not([data-platform="darwin"]) ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 6px; }
+:root:not([data-platform="darwin"]) ::-webkit-scrollbar-track { background: transparent; }
 
 /* PHASE1 */
 /* The rules below use three names the themes at the top of this file do not define,
@@ -354,7 +358,7 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
   border-bottom: 1px solid var(--border);
   flex: 0 0 auto;
 }
-.artifact-title { font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; color: var(--text); }
+.artifact-title { font-family: var(--mono); font-size: 13px; color: var(--text); }
 .artifact-meta { font-size: 11px; color: var(--text-muted); }
 .artifact-space { flex: 1; }
 .artifact-btn {
@@ -371,7 +375,7 @@ body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); co
 .artifact-body { flex: 1 1 auto; position: relative; min-height: 0; display: flex; }
 .artifact-pre { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; }
 .artifact-pre code {
-  font-family: Consolas, "Cascadia Code", monospace;
+  font-family: var(--mono);
   font-size: 13px;
   white-space: pre;
   background: transparent;
@@ -586,7 +590,7 @@ button, input, select, textarea { font-family: inherit; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #input:focus-visible, #settingsCard input:focus-visible, #settingsCard select:focus-visible, #settingsCard textarea:focus-visible { outline: none; }
 button, select, input, textarea { transition: border-color .15s, background-color .15s, color .15s, box-shadow .15s, transform .1s; }
-::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+:root:not([data-platform="darwin"]) ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
@@ -634,7 +638,7 @@ button, select, input, textarea { transition: border-color .15s, background-colo
 .msg-actions button { border-radius: 7px; }
 .codeblock { border-radius: 11px; box-shadow: 0 1px 3px rgba(0, 0, 0, .15); }
 .codebar { padding: 6px 12px; }
-.codebar > span { font-family: Consolas, "Cascadia Code", monospace; }
+.codebar > span { font-family: var(--mono); }
 .copybtn, .artifact-openbtn { padding: 2px 8px; border-radius: 6px; }
 .copybtn:hover, .artifact-openbtn:hover { background: var(--bg-hover); }
 .tablewrap { border: 1px solid var(--border); border-radius: 10px; width: fit-content; max-width: 100%; }
@@ -749,8 +753,19 @@ button, select, input, textarea { transition: border-color .15s, background-colo
 .rc-url code { background: var(--code-bg); padding: 3px 8px; border-radius: 6px; font-size: 12.5px; overflow-wrap: anywhere; }
 .rc-pair-opts { margin: 8px 0 4px; }
 .rc-box { margin: 10px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elevated); }
-.rc-code { font-family: Consolas, "Courier New", monospace; font-size: 30px; letter-spacing: .16em; font-weight: 700; color: var(--accent); user-select: all; }
+.rc-code { font-family: var(--mono); font-size: 30px; letter-spacing: .16em; font-weight: 700; color: var(--accent); user-select: all; }
 .rc-devices { display: grid; gap: 8px; margin-top: 10px; }
 .rc-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; }
 .rc-device-info { min-width: 0; }
 .rc-device-name { font-weight: 600; }
+
+/* macOS only: the buttons that this sheet does not style (Clear of the shortcut, Copy, Cancel and Remove of Remote control) would be
+   drawn as Aqua push buttons; they get the look of the buttons next to them. */
+:root[data-platform="darwin"] .hk-row button, :root[data-platform="darwin"] .rc-url button,
+:root[data-platform="darwin"] .rc-box button, :root[data-platform="darwin"] .rc-devices button {
+  -webkit-appearance: none; appearance: none; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 13px; cursor: pointer;
+}
+:root[data-platform="darwin"] .hk-row button:hover, :root[data-platform="darwin"] .rc-url button:hover,
+:root[data-platform="darwin"] .rc-box button:hover, :root[data-platform="darwin"] .rc-devices button:hover { background: var(--bg-hover); }
+:root[data-platform="darwin"] .hk-row button:disabled { opacity: 0.5; cursor: default; }

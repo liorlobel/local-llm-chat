@@ -40,15 +40,22 @@
     return recent[Math.floor(recent.length / 2)];
   }
 
-  function slowdown(messages, msg) {
+  // On a Mac there is one memory for the processor and the graphics, so a model does not spill from the card into
+  // RAM: a slowdown there is the system running short and swapping to the disk.
+  const MAC_ADVICE = "This Mac may be short of memory and swapping to disk, because the model shares it with every other app: " +
+    "close other apps, or use a smaller context or a smaller model.";
+  const GPU_ADVICE = "If the model runs on the GPU, its memory may be full and spilling into system RAM: " +
+    "close other programs that use the GPU, or use a smaller context.";
+
+  // platformName is the page's platform (window.Platform.name); left out, it is the text this had before there was a Mac.
+  function slowdown(messages, msg, platformName) {
     const usual = usualBefore(messages, msg);
     if (!usual || !(msg.speed.decode < usual * RATIO)) return null;
     return {
       decode: msg.speed.decode,
       usual,
       text: "Decoding slowed to " + fmt(msg.speed.decode) + " tok/s (usually about " + fmt(usual) + "). " +
-        "If the model runs on the GPU, its memory may be full and spilling into system RAM: " +
-        "close other programs that use the GPU, or use a smaller context.",
+        (platformName === "darwin" ? MAC_ADVICE : GPU_ADVICE),
     };
   }
 

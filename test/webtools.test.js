@@ -11,10 +11,8 @@ const http = require("http");
 const https = require("https");
 const net = require("net");
 const zlib = require("zlib");
-const fs = require("fs");
 const os = require("os");
-const path = require("path");
-const { execFile, execFileSync } = require("child_process");
+const { execFile } = require("child_process");
 
 const w = require("../webtools");
 
@@ -183,9 +181,11 @@ test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-// A fetch from the local server (allowPrivate: true, as only a test may).
+// A fetch from the local server (allowPrivate: true, as only a test may). The platform is pinned to Windows because
+// these tests are the reference for what a fetch says and sends there (the request's User-Agent, to the letter), so they
+// give the same answers on every machine; what a Mac does differently is in mac-webtools.test.js.
 const get = (p, opts, args) =>
-  w.fetchUrl(Object.assign({ url: base + p }, args), Object.assign({ allowPrivate: true, timeoutMs: 5000 }, opts));
+  w.fetchUrl(Object.assign({ url: base + p }, args), Object.assign({ allowPrivate: true, timeoutMs: 5000, platform: "win32" }, opts));
 // The page text in a result: between the header lines and the closing [notes].
 function content(r) {
   const from = r.text.indexOf("\n\n") + 2;
@@ -929,53 +929,66 @@ test("IPv6: literal addresses and names that resolve to IPv6 are connected to as
   }
 });
 
-test("an invalid certificate is refused, and the page is not read", { timeout: 30000 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmchat-web-"));
+// A self-signed certificate for localhost, 127.0.0.1 and nothing else, valid until 2126 (an EC P-256 key made for this test and
+// good for nothing else). It is stored here, rather than made with the openssl program when the test runs, because openssl is
+// not on every machine that runs the tests (and the one a Mac ships is not the one that takes the same options), and a
+// certificate that expires would turn into a different failure one day. mac-webtools.test.js serves the same one.
+const TEST_KEY = [
+  "-----BEGIN PRIVATE KEY-----",
+  "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9NFjVuqiRoSlITPX",
+  "nGYVwgUaaq9QJLrdhWkvljIFfaKhRANCAAT/m07Vn7SsPg0mV5pRrDqI9umIFF3p",
+  "AQLEBzSItG+pghYKr4dYRfPLo6Xi2Foe/1I5swNxRyVKb+kTlCDPo+4+",
+  "-----END PRIVATE KEY-----",
+  "",
+].join("\n");
+const TEST_CERT = [
+  "-----BEGIN CERTIFICATE-----",
+  "MIIBmjCCAUGgAwIBAgIUf1K975gymztGgdzYMpfUrU7JZ2IwCgYIKoZIzj0EAwIw",
+  "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxMjE0MDI0NFoYDzIxMjYxMTE4",
+  "MTQwMjQ0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO",
+  "PQMBBwNCAAT/m07Vn7SsPg0mV5pRrDqI9umIFF3pAQLEBzSItG+pghYKr4dYRfPL",
+  "o6Xi2Foe/1I5swNxRyVKb+kTlCDPo+4+o28wbTAdBgNVHQ4EFgQUj5aGstULth1p",
+  "HupdfUNLBWUE0sEwHwYDVR0jBBgwFoAUj5aGstULth1pHupdfUNLBWUE0sEwDwYD",
+  "VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI",
+  "zj0EAwIDRwAwRAIgb8xh9U4k/tX6Qc5kzCCEnJQoBmg3x/6t4mm2otsl5vQCIGab",
+  "paGOpYyf0Wzbbf2/FdXPR2ZXItQGotroPRnineg/",
+  "-----END CERTIFICATE-----",
+  "",
+].join("\n");
+
+test("an invalid certificate is refused, and the page is not read", { timeout: 30000 }, async () => {
+  let served = 0;
+  const s = https.createServer({ key: TEST_KEY, cert: TEST_CERT }, (req, res) => {
+    served++;
+    res.end("secret");
+  });
+  await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
   try {
-    const keyFile = path.join(dir, "key.pem");
-    const certFile = path.join(dir, "cert.pem");
-    try {
-      execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-        "-keyout", keyFile, "-out", certFile, "-days", "1", "-subj", "/CN=localhost"], { stdio: "ignore", timeout: 20000 });
-    } catch (e) {
-      t.skip("openssl is not available to make a self-signed test certificate");
-      return;
-    }
-    let served = 0;
-    const s = https.createServer({ key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile) }, (req, res) => {
-      served++;
-      res.end("secret");
+    const sp = s.address().port;
+    const bad = /^Error: The site's security certificate is not valid \((DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_CERT_ALTNAME_INVALID)\), so it was not read\.$/;
+    let r = await w.fetchUrl({ url: "https://127.0.0.1:" + sp + "/" }, { allowPrivate: true, timeoutMs: 5000 });
+    assert.equal(r.ok, false);
+    assert.match(r.text, bad);
+    assert.equal(r.summary, "Certificate not valid: 127.0.0.1");
+    // https goes through the checked address too (and checks the certificate against the name).
+    const lookup = stubLookup({ "secure.example": ["127.0.0.1"] });
+    r = await w.fetchUrl({ url: "https://secure.example:" + sp + "/" }, { allowPrivate: true, lookup, timeoutMs: 5000 });
+    assert.match(r.text, bad);
+    assert.equal(lookup.calls.length, 1);
+    // NODE_TLS_REJECT_UNAUTHORIZED=0 in the environment (set for some other program)
+    // turned certificate checks off for every request, fetch_url's included.
+    const child = await new Promise((resolve) => {
+      const script = "require(process.argv[1]).fetchUrl({ url: process.argv[2] }, { allowPrivate: true, timeoutMs: 5000 })" +
+        ".then((r) => process.stdout.write(r.text));";
+      execFile(process.execPath, ["-e", script, require.resolve("../webtools"), "https://127.0.0.1:" + sp + "/"],
+        { env: Object.assign({}, process.env, { NODE_TLS_REJECT_UNAUTHORIZED: "0" }), timeout: 20000 },
+        (e, stdout, stderr) => resolve({ stdout, stderr }));
     });
-    await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
-    try {
-      const sp = s.address().port;
-      const bad = /^Error: The site's security certificate is not valid \((DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_CERT_ALTNAME_INVALID)\), so it was not read\.$/;
-      let r = await w.fetchUrl({ url: "https://127.0.0.1:" + sp + "/" }, { allowPrivate: true, timeoutMs: 5000 });
-      assert.equal(r.ok, false);
-      assert.match(r.text, bad);
-      assert.equal(r.summary, "Certificate not valid: 127.0.0.1");
-      // https goes through the checked address too (and checks the certificate against the name).
-      const lookup = stubLookup({ "secure.example": ["127.0.0.1"] });
-      r = await w.fetchUrl({ url: "https://secure.example:" + sp + "/" }, { allowPrivate: true, lookup, timeoutMs: 5000 });
-      assert.match(r.text, bad);
-      assert.equal(lookup.calls.length, 1);
-      // NODE_TLS_REJECT_UNAUTHORIZED=0 in the environment (set for some other program)
-      // turned certificate checks off for every request, fetch_url's included.
-      const child = await new Promise((resolve) => {
-        const script = "require(process.argv[1]).fetchUrl({ url: process.argv[2] }, { allowPrivate: true, timeoutMs: 5000 })" +
-          ".then((r) => process.stdout.write(r.text));";
-        execFile(process.execPath, ["-e", script, require.resolve("../webtools"), "https://127.0.0.1:" + sp + "/"],
-          { env: Object.assign({}, process.env, { NODE_TLS_REJECT_UNAUTHORIZED: "0" }), timeout: 20000 },
-          (e, stdout, stderr) => resolve({ stdout, stderr }));
-      });
-      assert.match(child.stdout, bad, child.stderr);
-      assert.equal(served, 0, "no request got through");
-    } finally {
-      s.closeAllConnections();
-      await new Promise((resolve) => s.close(resolve));
-    }
+    assert.match(child.stdout, bad, child.stderr);
+    assert.equal(served, 0, "no request got through");
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    s.closeAllConnections();
+    await new Promise((resolve) => s.close(resolve));
   }
 });
 

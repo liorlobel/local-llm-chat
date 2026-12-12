@@ -98,9 +98,11 @@ async function openFile(name, args, ctx) {
   const spec = SPECS[name];
   const target = await ft.resolveInside(ft.arg(args, "path"), ctx);
   const st = await fsp.stat(target.real);
-  const base = path.basename(target.real);
-  if (st.isDirectory()) throw new ft.ToolError(target.real + " is a folder. Use list_directory to see what is in it.");
-  if (!st.isFile()) throw new ft.ToolError(target.real + " is not a regular file.");
+  const base = path.basename(target.shown);
+  if (st.isDirectory()) throw new ft.ToolError(target.shown + " is a folder. Use list_directory to see what is in it.");
+  if (!st.isFile()) throw new ft.ToolError(target.shown + " is not a regular file.");
+  // A ._ sidecar (macOS) carries the name of a document and is none; kindOf says so on macOS only.
+  if (ft.kindOf(base, ctx && ctx.platform) === "appledouble") throw new ft.ToolError(ft.kindMessage("appledouble", base));
   checkName(name, base, ft);
   return { ft, spec, target, st, base };
 }
@@ -121,14 +123,14 @@ async function readBytes({ ft, spec, target, st, base }) {
   if (st.size > OFFICE_LIMITS.readBytes) {
     throw new ft.ToolError(base + " is " + ft.fmtSize(st.size) + ", too large to read (the limit is " + ft.fmtSize(OFFICE_LIMITS.readBytes) + ").");
   }
-  if (ft.isOnlineOnly(st)) {
-    throw new ft.ToolError(base + " is online-only in OneDrive, and reading it would download all of it. " +
-      "The user can make it available offline first (right-click > Always keep on this device).");
+  if (ft.isOnlineOnly(st, undefined, base)) {
+    const off = ft.offlineHint();
+    throw new ft.ToolError(base + " is " + off.where + ", and reading it would download all of it. " + off.fix);
   }
   try {
     return await fsp.readFile(target.real);
   } catch (e) {
-    throw new ft.ToolError("Cannot read " + target.real + " (" + ft.codeOf(e) + ").");
+    throw new ft.ToolError("Cannot read " + target.shown + " (" + ft.codeOf(e) + ").");
   }
 }
 
@@ -156,7 +158,7 @@ async function readXlsxTool(args, ctx) {
   const lines = [];
   const names = r.sheets.map((s) => s.index + " " + JSON.stringify(s.name) + " (" + (s.used || "empty") +
     (s.state !== "visible" ? ", " + (s.state === "veryHidden" ? "very hidden" : "hidden") : "") + ")");
-  lines.push("Workbook " + target.real + " (" + ft.fmtSize(st.size) + ", " + ft.plural(r.sheets.length, "sheet") + ")");
+  lines.push("Workbook " + target.shown + " (" + ft.fmtSize(st.size) + ", " + ft.plural(r.sheets.length, "sheet") + ")");
   lines.push("Sheets: " + names.join("; "));
 
   let chars = 0;
@@ -251,7 +253,7 @@ async function readPptxTool(args, ctx) {
     end = s.lastLine;
   }
   if (end && end < start) throw new ft.ToolError("end_line (" + end + ") is before start_line (" + start + ").");
-  const head = "Presentation " + target.real + " (" + ft.fmtSize(st.size) + ", " + ft.plural(r.slideCount, "slide") +
+  const head = "Presentation " + target.shown + " (" + ft.fmtSize(st.size) + ", " + ft.plural(r.slideCount, "slide") +
     (r.tables ? ", " + ft.plural(r.tables, "table") : "") + ")";
   const notes = (r.notes || []).map((n) => "Note: " + n);
   if (!all.length) return ft.ok(head + "\nThe presentation has no text.\n" + notes.join("\n"), "Read " + base + ": no text");
@@ -305,7 +307,7 @@ async function readPdfTool(args, ctx) {
   const end = endArg && endArg > 0 ? endArg : 0;
   if (end && end < start) throw new ft.ToolError("end_line (" + end + ") is before start_line (" + start + ").");
   const title = r.info && r.info.title ? ", \"" + r.info.title.slice(0, 120) + "\"" : "";
-  const head = "PDF " + target.real + " (" + ft.fmtSize(st.size) + ", " + ft.plural(r.pageCount, "page") + title + ")";
+  const head = "PDF " + target.shown + " (" + ft.fmtSize(st.size) + ", " + ft.plural(r.pageCount, "page") + title + ")";
   const cutNote = r.truncated && r.truncated.message ? ["[" + r.truncated.message + "]"] : [];
   if (!all.length) return ft.ok([head, ...cutNote].join("\n"), "Read " + base + ": nothing read");
   if (start > all.length) throw new ft.ToolError("start_line " + start + " is past the end: the text has " + ft.plural(all.length, "line") + ".");
@@ -344,8 +346,8 @@ function asToolError(e, Own, ft, what) {
 // call that would fail at once (a folder, the wrong kind of file) is answered with that error
 // without asking the user. t is what resolveInside returned for the path.
 function checkCard(name, args, t, ft) {
-  if (t.stat.isDirectory()) throw new ft.ToolError(t.real + " is a folder. Use list_directory to see what is in it.");
-  checkName(name, path.basename(t.real), ft);
+  if (t.stat.isDirectory()) throw new ft.ToolError(t.shown + " is a folder. Use list_directory to see what is in it.");
+  checkName(name, path.basename(t.shown), ft);
   const card = {};
   if (name === "read_xlsx") {
     const sheet = pick(args, KEYS.sheet);

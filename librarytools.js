@@ -77,11 +77,122 @@ function pick(args, keys) {
 
 // ---------- where the library is ----------
 
-// The Zotero data folder: ZOTERO_DIR if set, else ~/Zotero. Null when there is no zotero.sqlite.
-function findLibrary(env = process.env, home = os.homedir()) {
+// What a Mac's Zotero profile says about where its data is: the folder is in a line of the
+// profile's prefs.js, user_pref("extensions.zotero.dataDir", "/path"); (a JavaScript string
+// literal; JSON.parse reads the spellings Firefox writes, and a line it cannot read is passed
+// over). The file is only read, never run, and only a small plain file in a profile folder of
+// Zotero's own is taken.
+const PREFS_MAX_BYTES = 1 << 20;
+const MAC_PROFILES = "Library/Application Support/Zotero/Profiles";
+const DATA_DIR_PREF = /^[ \t]*user_pref\(\s*"extensions\.zotero\.dataDir"\s*,\s*("(?:[^"\\\r\n]|\\.)*")\s*\)\s*;/m;
+// "Use custom data directory": Zotero reads dataDir only when this is true, else it uses ~/Zotero.
+const USE_DATA_DIR_PREF = /^[ \t]*user_pref\(\s*"extensions\.zotero\.useDataDir"\s*,\s*true\s*\)\s*;/m;
+
+// On a Mac a file that is not there is false, and a file that cannot be looked at (macOS
+// refusing, EPERM or EACCES) is thrown, so that the answer can say so: fs.existsSync would call
+// both "not there".
+function macExists(p) {
+  try {
+    fs.statSync(p);
+    return true;
+  } catch (e) {
+    if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return false;
+    throw e;
+  }
+}
+
+// The text of a small plain file, or "" when it is anything else (a link, a device, a big file).
+function readSmallFile(p) {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > PREFS_MAX_BYTES) return "";
+    const buf = Buffer.alloc(st.size);
+    let n = 0;
+    while (n < st.size) {
+      const k = fs.readSync(fd, buf, n, st.size - n, n);
+      if (!k) break;
+      n += k;
+    }
+    return buf.toString("utf8", 0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The dataDir a prefs.js names, or "": an absolute path, one line, no control characters.
+function dataDirOf(text) {
+  if (typeof text !== "string" || !text || text.length > PREFS_MAX_BYTES) return "";
+  const m = DATA_DIR_PREF.exec(text);
+  if (!m) return "";
+  let v;
+  try { v = JSON.parse(m[1]); } catch (e) { return ""; }
+  return typeof v === "string" && v.startsWith("/") && !/[\x00-\x1f]/.test(v) ? v : "";
+}
+
+// Looks for the library: { dir, hint }. dir is the folder or null; hint is a sentence about why
+// macOS may be hiding it (permission), or "". The way it looks:
+//  - ZOTERO_DIR, when set, is the only place looked at (on every system);
+//  - elsewhere ~/Zotero;
+//  - on a Mac also the folder an explicit setting names (extra.libraryDir, tried first), and the
+//    folder in the dataDir line of a Zotero profile (~/Library/Application Support/Zotero/Profiles).
+//    When the profile says to use that folder (useDataDir, as Zotero itself reads it) it comes before
+//    ~/Zotero, so that an old ~/Zotero left behind does not hide the library in use; a dataDir
+//    that the profile does not say to use is only looked at after ~/Zotero.
+// extra (for tests; every part is optional): platform, exists(file), readFile(file), readDir(dir),
+// libraryDir.
+function lookFor(env, home, extra) {
+  const x = extra && typeof extra === "object" ? extra : {};
+  const platform = x.platform || process.platform;
+  const mac = platform === "darwin";
+  const join = mac ? path.posix.join : path.join;
+  const exists = typeof x.exists === "function" ? x.exists : mac ? macExists : fs.existsSync;
+  let hint = "";
+  const note = (e) => {
+    if (hint) return;
+    try { hint = require("./filetools").errorHint(e, platform) || ""; } catch (e2) { /* no hint */ }
+  };
+  const has = (dir) => {
+    try { return !!exists(join(dir, "zotero.sqlite")); } catch (e) { note(e); return false; }
+  };
   // ZOTERO_DIR, when set, is the only place looked at.
-  const dir = env.ZOTERO_DIR ? env.ZOTERO_DIR : path.join(home, "Zotero");
-  return fs.existsSync(path.join(dir, "zotero.sqlite")) ? dir : null;
+  if (env.ZOTERO_DIR) return { dir: has(env.ZOTERO_DIR) ? env.ZOTERO_DIR : null, hint };
+  if (mac && typeof x.libraryDir === "string" && x.libraryDir.startsWith("/") && has(x.libraryDir)) return { dir: x.libraryDir, hint: "" };
+  const dir = join(home, "Zotero");
+  const custom = []; // the folders the profiles name: { dir, use }
+  if (mac) {
+    const readDir = typeof x.readDir === "function" ? x.readDir : (d) => fs.readdirSync(d);
+    const readFile = typeof x.readFile === "function" ? x.readFile : readSmallFile;
+    const profiles = join(home, MAC_PROFILES);
+    let names = [];
+    try { names = readDir(profiles); } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) note(e); }
+    // The default profile first; a name with a separator or a dot-name is not a profile folder.
+    names = names.filter((n) => typeof n === "string" && n && n !== "." && n !== ".." && !/[\\/\0]/.test(n))
+      .sort((a, b) => (/\.default/.test(b) ? 1 : 0) - (/\.default/.test(a) ? 1 : 0) || (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of names) {
+      let text = "";
+      try { text = readFile(join(profiles, name, "prefs.js")); } catch (e) { if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) note(e); continue; }
+      const found = dataDirOf(text);
+      if (found) custom.push({ dir: found, use: typeof text === "string" && USE_DATA_DIR_PREF.test(text) });
+    }
+  }
+  for (const c of custom) if (c.use && has(c.dir)) return { dir: c.dir, hint: "" };
+  if (has(dir)) return { dir, hint: "" };
+  for (const c of custom) if (!c.use && has(c.dir)) return { dir: c.dir, hint: "" };
+  return { dir: null, hint };
+}
+
+// The Zotero data folder: ZOTERO_DIR if set, else ~/Zotero (and on a Mac, where its profile says
+// the data is). Null when there is no zotero.sqlite.
+function findLibrary(env = process.env, home = os.homedir(), extra = {}) {
+  return lookFor(env, home, extra).dir;
+}
+
+// Why the library may not have been found, when macOS refused to let the app look: a sentence,
+// or "". Empty when the library was found, or was simply not there.
+function libraryHint(env = process.env, home = os.homedir(), extra = {}) {
+  const r = lookFor(env, home, extra);
+  return r.dir ? "" : r.hint;
 }
 
 function sqlite() {
@@ -611,4 +722,4 @@ async function runLibraryTool(name, args, opts) {
   }
 }
 
-module.exports = { LIBRARY_TOOL_DEFS, LIBRARY_TOOL_NAMES, LIBRARY_LIMITS, findLibrary, runLibraryTool, sweepCopies, passagesOf, rankPassages, rankInfo, words, doiOf };
+module.exports = { LIBRARY_TOOL_DEFS, LIBRARY_TOOL_NAMES, LIBRARY_LIMITS, findLibrary, libraryHint, runLibraryTool, sweepCopies, passagesOf, rankPassages, rankInfo, words, doiOf };
