@@ -271,6 +271,10 @@ What differs from Windows, per entry:
   Desktop, Documents, Downloads and removable disks), and exit code 0 (the launcher has to stay running while
   the server runs: start the server with `exec`, or without `&`).
 
+A worked example is in [`examples/mac`](examples/mac/README.md): a launcher script and a `launchers.json` that
+load Qwen4-35B-A3B with llama.cpp at a 144K, 100K or 64K window on a 24 GB Mac, with the download commands,
+the memory each size holds and the settings to use with it.
+
 ## The status icon in the system tray (Windows)
 
 The app can show the model server's state as an icon in the system tray, the same job as the
