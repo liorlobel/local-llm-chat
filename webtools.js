@@ -44,6 +44,7 @@ const dns = require("dns");
 const os = require("os");
 const tls = require("tls");
 const zlib = require("zlib");
+const { Worker } = require("worker_threads");
 
 const WEB_LIMITS = {
   pageChars: 16000,          // converted text in one reply
@@ -1424,23 +1425,60 @@ function pinnedLookup(list) {
 // them (22.15 and later), and kept for the redirects of one fetch. null: Node's own list, as everywhere else and when anything
 // goes wrong. (A list given to https.request replaces Node's default list instead of adding to it, so the default list itself
 // is the base: it holds the bundled roots and the ones NODE_EXTRA_CA_CERTS names, as it does on every other platform.)
-function trustStore(ctx) {
-  if (ctx.platform !== "darwin" || typeof ctx.tls.getCACertificates !== "function") return null;
+async function trustStore(ctx) {
+  if (ctx.platform !== "darwin" || !ctx.tls || typeof ctx.tls.getCACertificates !== "function") return null;
   if (ctx.ca === undefined) {
     // (An empty list is not given on: an https.request with ca: [] trusts nothing at all, which no list from a failed read should cause.)
     try {
+      const base = ctx.tls.getCACertificates("default");
+      // The real tls: the system roots come from the worker (systemRoots), so the read never stops the
+      // main process. A tls given by a test is asked directly.
+      const system = ctx.tls === tls ? await systemRoots() : ctx.tls.getCACertificates("system");
       // (A Node started with the system store on already has those roots in its default list: each one is kept once.)
-      const all = [...new Set(ctx.tls.getCACertificates("default").concat(ctx.tls.getCACertificates("system")))];
+      const all = [...new Set(base.concat(system))];
       ctx.ca = all.length ? all : null;
     } catch (e) { ctx.ca = null; }
   }
   return ctx.ca;
 }
 
-function send(url, list, ctx) {
+// The Mac's system roots, read once per process in a worker thread. tls.getCACertificates("system")
+// is synchronous and asks the Keychain about every root: on a managed Mac that has taken 6-7 seconds,
+// which, on the main process, froze the app at the first https fetch of each run and used up most of
+// the fetch's deadline. The app starts the read when it starts on a Mac (main.js calls warmSystemRoots),
+// so it is usually done before the model asks for a page; a fetch that comes earlier waits for it
+// without blocking anything. Any failure gives an empty list, which leaves Node's own roots in force.
+// (Not started when this file is loaded: a process that ends soon after, a test's child Node say, would
+// wait for the Keychain read to finish before it could exit.)
+let systemRootsRead = null;
+function systemRoots() {
+  if (systemRootsRead) return systemRootsRead;
+  systemRootsRead = new Promise((resolve) => {
+    let worker;
+    try {
+      worker = new Worker(
+        "const { parentPort } = require('worker_threads');" +
+        "let list = [];" +
+        "try { list = require('tls').getCACertificates('system'); } catch (e) { list = []; }" +
+        "parentPort.postMessage(Array.isArray(list) ? list : []);",
+        { eval: true });
+    } catch (e) { resolve([]); return; }
+    worker.unref(); // never what keeps the app (or a test) from ending
+    worker.once("message", (list) => {
+      resolve(Array.isArray(list) ? list.filter((pem) => typeof pem === "string") : []);
+      worker.terminate().catch(() => {});
+    });
+    worker.once("error", () => resolve([]));
+    worker.once("exit", () => resolve([]));
+  });
+  return systemRootsRead;
+}
+
+async function send(url, list, ctx) {
+  const secure = url.protocol === "https:";
+  const ca = secure ? await trustStore(ctx) : null;
+  if (ctx.signal && ctx.signal.aborted) throw abortError();
   return new Promise((resolve, reject) => {
-    const secure = url.protocol === "https:";
-    const ca = secure ? trustStore(ctx) : null;
     const req = (secure ? https : http).request(Object.assign({
       method: "GET",
       protocol: url.protocol,
@@ -1891,7 +1929,14 @@ async function fetchUrl(args, opts) {
   return result;
 }
 
+// Starts reading the system roots (on a Mac whose Node can list them) so that the first https fetch
+// does not wait for it. Resolves the list; elsewhere, or with a Node that cannot list them, [].
+function warmSystemRoots(platform) {
+  if ((platform || process.platform) !== "darwin" || typeof tls.getCACertificates !== "function") return Promise.resolve([]);
+  return systemRoots();
+}
+
 module.exports = {
-  WEB_TOOL_DEFS, WEB_TOOL_NAMES, WEB_LIMITS,
+  WEB_TOOL_DEFS, WEB_TOOL_NAMES, WEB_LIMITS, warmSystemRoots,
   fetchUrl, fetchArgs, htmlToText, isBlockedAddress, checkUrl, requestHeaders, failure,
 };

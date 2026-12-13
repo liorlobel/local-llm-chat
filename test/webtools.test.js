@@ -966,6 +966,9 @@ test("an invalid certificate is refused, and the page is not read", { timeout: 3
   try {
     const sp = s.address().port;
     const bad = /^Error: The site's security certificate is not valid \((DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_CERT_ALTNAME_INVALID)\), so it was not read\.$/;
+    // On a Mac the Keychain's roots are read first, as the app does when it starts: on a managed Mac the
+    // read alone can take longer than this test's deadline, and it is not what is tested here.
+    await w.warmSystemRoots();
     let r = await w.fetchUrl({ url: "https://127.0.0.1:" + sp + "/" }, { allowPrivate: true, timeoutMs: 5000 });
     assert.equal(r.ok, false);
     assert.match(r.text, bad);
@@ -978,7 +981,8 @@ test("an invalid certificate is refused, and the page is not read", { timeout: 3
     // NODE_TLS_REJECT_UNAUTHORIZED=0 in the environment (set for some other program)
     // turned certificate checks off for every request, fetch_url's included.
     const child = await new Promise((resolve) => {
-      const script = "require(process.argv[1]).fetchUrl({ url: process.argv[2] }, { allowPrivate: true, timeoutMs: 5000 })" +
+      // (The child reads the Keychain's roots first too, as above.)
+      const script = "const w = require(process.argv[1]); w.warmSystemRoots().then(() => w.fetchUrl({ url: process.argv[2] }, { allowPrivate: true, timeoutMs: 5000 }))" +
         ".then((r) => process.stdout.write(r.text));";
       execFile(process.execPath, ["-e", script, require.resolve("../webtools"), "https://127.0.0.1:" + sp + "/"],
         { env: Object.assign({}, process.env, { NODE_TLS_REJECT_UNAUTHORIZED: "0" }), timeout: 20000 },

@@ -277,6 +277,7 @@ test("darwin: with no roots from the system the same certificate is refused, and
 });
 
 test("darwin: the real tls of this Node does not break a plain http fetch, nor refuse a bad certificate", T, async (t) => {
+  await w.warmSystemRoots(); // as the app does when it starts: a slow Keychain is not what is tested here
   const web = await webServer(t);
   const ok = await w.fetchUrl({ url: "http://127.0.0.1:" + web.port + "/" }, { platform: "darwin", allowPrivate: true, timeoutMs: 5000 });
   assert.equal(ok.ok, true, ok.text);
@@ -284,6 +285,21 @@ test("darwin: the real tls of this Node does not break a plain http fetch, nor r
   const bad = await w.fetchUrl({ url: "https://127.0.0.1:" + srv.port + "/" }, { platform: "darwin", allowPrivate: true, timeoutMs: 5000 });
   assert.equal(bad.ok, false);
   assert.match(bad.text, /security certificate is not valid/);
+});
+
+test("darwin: the system roots are read once, in a worker, without stopping this thread; elsewhere nothing is read", { timeout: 60000 }, async () => {
+  assert.deepEqual(await w.warmSystemRoots("win32"), [], "not a Mac: nothing is read");
+  if (process.platform !== "darwin" || typeof require("tls").getCACertificates !== "function") return;
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 5);
+  const started = Date.now();
+  const first = w.warmSystemRoots();
+  const list = await first;
+  clearInterval(timer);
+  assert.ok(Array.isArray(list) && list.every((pem) => typeof pem === "string"), "a list of PEM texts");
+  // The read happens off this thread: while it lasted, this thread's timers kept running.
+  if (Date.now() - started > 200) assert.ok(ticks > 0, "the thread was free while the Keychain was read");
+  assert.equal(w.warmSystemRoots(), first, "read once per process: a later call gets the same answer");
 });
 
 test("darwin: 'no route to host' is said as everywhere (fetch_url only connects to public addresses, which the Local Network permission does not cover)", T, () => {
