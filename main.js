@@ -1295,6 +1295,8 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
   setImmediate(() => sweepLibraryCopies()); // after the window is made, so it never delays it
+  // macOS: read the Keychain's roots now, in a worker (webtools.js), and not at the model's first web page.
+  if (plat() === "darwin") setImmediate(() => { try { require("./webtools").warmSystemRoots(); } catch (e) { /* the first fetch reads them */ } });
   hotkey.start();
   remote.start().catch(() => {}); // off until it is turned on in Settings
   // The icon in the tray. A copy started hidden (with Windows) has no window until it is clicked;
