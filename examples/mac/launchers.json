@@ -1,0 +1,28 @@
+{
+  "port": 8080,
+  "launchers": [
+    {
+      "name": "Qwen4-35B-A3B",
+      "script": "~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/start-qwen4.sh",
+      "args": [],
+      "match": "qwen4-35b-a3b",
+      "log": "qwen4-144k-server.log"
+    },
+    {
+      "name": "Qwen4-35B-A3B 100K",
+      "script": "~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/start-qwen4.sh",
+      "args": [],
+      "env": { "CTX": "102400", "ALIAS": "qwen4-35b-a3b-100k" },
+      "match": "qwen4-35b-a3b-100k",
+      "log": "qwen4-100k-server.log"
+    },
+    {
+      "name": "Qwen4-35B-A3B 64K",
+      "script": "~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/start-qwen4.sh",
+      "args": [],
+      "env": { "CTX": "65536", "ALIAS": "qwen4-35b-a3b-64k" },
+      "match": "qwen4-35b-a3b-64k",
+      "log": "qwen4-64k-server.log"
+    }
+  ]
+}
