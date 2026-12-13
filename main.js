@@ -382,6 +382,12 @@ function normalizeBaseUrl(input) {
 const namesOf = (list, key) =>
   list.map((m) => m && m[key]).filter((name) => typeof name === "string" && name);
 
+// How long a server may take to answer the short questions asked about it: what kind it is (probe, 1.5 s)
+// and how big its window is (contextWindow, 2 s). LLMCHAT_ASK_MS replaces both, for the tests only: there the
+// server is a local one that answers at once, but a CI runner busy with every test file at the same time has
+// taken longer than these to get the answer through, and the test then saw "no server".
+const askMs = (ms) => { const n = Number(process.env.LLMCHAT_ASK_MS); return Number.isFinite(n) && n > 0 ? n : ms; };
+
 // Probes exactly one server. Returns null unless it answers like a known backend.
 async function probe(baseUrl) {
   const base = normalizeBaseUrl(baseUrl);
@@ -397,7 +403,7 @@ async function probe(baseUrl) {
 
   // Ollama
   try {
-    const res = await fetch(base + "/api/tags", { redirect: "manual", signal: AbortSignal.timeout(1500) });
+    const res = await fetch(base + "/api/tags", { redirect: "manual", signal: AbortSignal.timeout(askMs(1500)) });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.models)) {
@@ -408,7 +414,7 @@ async function probe(baseUrl) {
 
   // OpenAI-compatible (LM Studio, llama.cpp, Jan, vLLM, LocalAI, ...)
   try {
-    const res = await fetch(base + "/v1/models", { redirect: "manual", signal: AbortSignal.timeout(1500) });
+    const res = await fetch(base + "/v1/models", { redirect: "manual", signal: AbortSignal.timeout(askMs(1500)) });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.data)) {
@@ -452,7 +458,7 @@ async function contextWindow(baseUrl, backend, model) {
   if (!base) return 0;
   const get = async (route) => {
     try {
-      const res = await fetch(base + route, { redirect: "manual", signal: AbortSignal.timeout(2000) });
+      const res = await fetch(base + route, { redirect: "manual", signal: AbortSignal.timeout(askMs(2000)) });
       return res.ok ? await res.json() : null;
     } catch (e) {
       return null;

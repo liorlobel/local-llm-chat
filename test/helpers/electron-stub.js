@@ -116,6 +116,10 @@ process.once("exit", () => {
 // ("requires-approval", ...); opts.openedAtLogin: wasOpenedAtLogin says so.
 function loadMain(opts) {
   const o = opts || {};
+  // The test servers answer at once, but a CI runner busy with every test file at the same time has taken more than
+  // main.js's 1.5 s and 2 s to get the answer through (Windows, 13 December 2026), and the test then saw no server.
+  // Ten seconds here; the app keeps its own limits. A test that sets the variable itself keeps its value.
+  if (!process.env.LLMCHAT_ASK_MS) process.env.LLMCHAT_ASK_MS = "10000";
   // What a Mac has and the stand-in has not had until now: the Dock, the sleep blocker, the power monitor, the
   // theme, a menu that pops up, the clipboard, images that can be a template. All of it is recorded, never done.
   const extras = o.extras !== undefined ? !!o.extras : typeof o.platform === "string";
