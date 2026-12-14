@@ -94,7 +94,13 @@ test("a download writes the files, checks their sizes, and leaves the launcher",
     assert.equal(fs.statSync(path.join(dir, f.path)).size, f.bytes, f.name + " is complete");
   }
   assert.ok(fs.existsSync(res.script), "the launcher was written beside the model");
-  assert.equal(fs.statSync(res.script).mode & 0o111 ? 1 : 0, 1, "and it can be run");
+  // The executable bit is asked for (the download writes the script with mode 0o755), but Windows
+  // has no executable bit at all: mode there is read-only or not, and chmod does nothing. The
+  // launcher is a shell script for a Mac or Linux, so on Windows the bit carries nothing either
+  // way -- asking for it is checked, and having it is not required.
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(res.script).mode & 0o111 ? 1 : 0, 1, "and it can be run");
+  }
   assert.ok(seen.some((s) => s.phase === "done"), "the page is told it finished");
 });
 
