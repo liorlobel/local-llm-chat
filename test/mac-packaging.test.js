@@ -127,7 +127,9 @@ test("build.files: the old list in its old order, then the files the Mac port ad
   const old = ["main.js", "preload.js", "index.html", "styles.css", "mathml.js", "diagram.js", "markdown.js", "highlight.js", "renderer.js", "updates.js", "updates-ui.js", "launchers.js", "launchers-ui.js", "indicator.js", "indicator-ui.js", "trayicons.js", "gpu.js", "gpu.ps1", "dataio.js", "data-ui.js", "store.js", "librarytools.js", "projects-ui.js", "compare-ui.js", "settings-nav.js", "findbar.js", "htmlexport.js", "hotkey.js", "hotkey-ui.js", "remote.js", "remote-bridge.js", "remote-ui.js", "phone.html", "phone.css", "phone.js", "zoom.js", "sampling.js", "sampling-ui.js", "speed.js", "launchers.css", "fileaccess.js", "contextmeter.js", "fileaccess.css", "fileaccess-main.js", "filetools.js", "filetools-worker.js", "writetools.js", "docx.js", "webtools.js", "shelltools.js", "officetools.js", "officewrite.js", "xlsx.js", "pptx.js", "pdf.js", "zip.js", "xml.js"];
   const files = pkg.build.files;
   assert.deepEqual(files.slice(0, old.length), old, "the Windows installer packs what it packed");
-  assert.deepEqual(files.slice(old.length), ["platform.js", "shellenv.js", "shellrisk.js", "menu.js", "keepawake.js", "loginitem.js"]);
+  // The model recipe (bundledmodel.js) and its download (modeldownload.js) come after the Mac port's
+  // files. The model itself is not here: it is 53 GB, and is downloaded by the app, not packed.
+  assert.deepEqual(files.slice(old.length), ["platform.js", "shellenv.js", "shellrisk.js", "menu.js", "keepawake.js", "loginitem.js", "bundledmodel.js", "modeldownload.js"]);
   assert.equal(new Set(files).size, files.length, "no file twice");
   assert.ok(files.every((f) => !f.startsWith("build/") && !f.startsWith("test/") && !f.includes("*")), "the build folder is read by electron-builder, not packed");
 });

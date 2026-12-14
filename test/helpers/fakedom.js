@@ -281,6 +281,7 @@ function buildPage(doc) {
   el("textarea", "input", composer);
   el("button", "sendBtn", composer);
   el("button", "stopBtn", composer, "hidden");
+  el("button", "interruptBtn", composer, "hidden");
   const ov = el("div", "settingsOverlay", null, "hidden");
   const sc = el("div", "settingsCard", ov);
   el("input", "setServerUrl", sc);

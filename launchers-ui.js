@@ -6,6 +6,12 @@
 (function () {
   const api = window.api && window.api.launchers;
   const bar = document.getElementById("topbar");
+
+  // Settings > Local models, the bundled model. Built before the launcher part below and not tied
+  // to it: it is about the model, which anyone may be asked for whether or not they have a launcher
+  // installed. So it runs even with no launchers and no top bar.
+  bundledModelSection();
+
   if (!api || !bar) return;
 
   const btn = document.createElement("button");
@@ -270,6 +276,84 @@
       if (r && !r.ok) toast(r.error);
       refresh();
     });
+  }
+
+  // Settings > Local models: the model this app was set up around, its weight, whether it is
+  // already on the machine, and the download when it is not. The download runs in the main
+  // process, so it goes on when this window is closed; a later window hears what became of it.
+  function bundledModelSection() {
+    const card = document.getElementById("settingsCard");
+    const doneRow = card && card.querySelector(".btnrow.end");
+    // doneRow is a child of the settings card, so the card it belongs to is the card the new
+    // section goes into: putting the section into `sec` (which holds none of it) threw a
+    // NotFoundError -- the real app showed it and the fake page did not.
+    if (!card || !doneRow || !(window.api && window.api.model)) return;
+
+    const sec = document.createElement("div");
+    sec.id = "modelSection";
+    sec.innerHTML =
+      '<h2>The bundled model</h2>' +
+      '<p id="modelHint" class="hint"></p>' +
+      '<p id="modelState" class="hint"></p>' +
+      '<div class="btnrow">' +
+      '<button type="button" id="modelWhere">Choose a folder...</button>' +
+      '<button type="button" id="modelGet" class="hidden">Download the model</button>' +
+      '</div>';
+    card.insertBefore(sec, doneRow);
+
+    const stateEl = sec.querySelector("#modelState");
+    const hintEl = sec.querySelector("#modelHint");
+    const getBtn = sec.querySelector("#modelGet");
+
+    window.api.model.onState((e) => {
+      if (e && e.state) paintModel(e.state);
+      else if (e && e.error) { stateEl.textContent = "Download failed: " + e.error; getBtn.classList.remove("hidden"); }
+    });
+
+    getBtn.addEventListener("click", () => {
+      getBtn.disabled = true;
+      stateEl.textContent = "Starting the download...";
+      window.api.model.download().then((r) => {
+        getBtn.disabled = false;
+        if (!r || !r.ok) {
+          stateEl.textContent = r && r.error ? "Download could not start: " + r.error : "Download could not start.";
+          getBtn.classList.remove("hidden");
+        }
+      });
+    });
+    // pickDir is asynchronous (it opens a dialog in the main process): the folder comes back as a
+    // promise. Taking it as a plain value would compare a promise to a path and find nothing.
+    sec.querySelector("#modelWhere").addEventListener("click", () => {
+      Promise.resolve(window.api.model.pickDir()).then((dir) => {
+        if (!dir) return; // the person cancelled the dialog
+        window.api.model.inspect({ dir }).then((r) => { if (r && r.ok) paintModel(r); });
+      });
+    });
+
+    window.api.model.inspect().then((r) => {
+      if (r && r.ok) paintModel(r);
+      else hintEl.textContent = "The bundled model could not be examined on this machine.";
+    });
+  }
+
+  // What the section says once it knows the state: the weight in bytes and in GB, and whether the
+  // model is there. The download button is shown only when something is missing.
+  function paintModel(r) {
+    const hintEl = document.querySelector("#modelHint");
+    const stateEl = document.querySelector("#modelState");
+    const getBtn = document.querySelector("#modelGet");
+    if (!hintEl || !stateEl || !getBtn) return;
+    const bytes = r.bytes || 0;
+    const gb = bytes / 1e9;
+    const size = gb >= 1 ? gb.toFixed(1) + " GB" : Math.round(bytes / 1e6) + " MB";
+    hintEl.textContent = "Qwen 4 35B A3B, " + size + " (" + bytes.toLocaleString() + " bytes) to download when it is not already on the machine.";
+    if (r.complete || r.installed) {
+      stateEl.textContent = "The bundled model is on this machine in " + (r.dir || "") + ".";
+      getBtn.classList.add("hidden");
+    } else {
+      stateEl.textContent = "The bundled model is not yet on this machine. It is about " + size + "; press Download the model to fetch it.";
+      getBtn.classList.remove("hidden");
+    }
   }
 
   setInterval(() => { idleCheck(); }, 30000);

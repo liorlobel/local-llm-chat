@@ -152,7 +152,7 @@ async function load(opts = {}) {
   buildPage(doc);
   const storage = new FakeStorage(opts.storage);
   const observers = []; // the callbacks of the page's MutationObservers; h.mutate() calls them, as the browser would
-  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], startChat: [], stopChat: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [], remoteSets: [], remotePairs: [], remoteCancels: 0, remoteRevokes: [], remoteReady: 0, remotePublished: [], remoteReplies: [], themeSets: [], updatePageOpens: 0 };
+  const log = { exports: [], hotkeySets: [], indicatorSets: [], indicatorLogins: [], launcherStarts: [], launcherStops: [], modelDownloads: [], modelPicks: [], startChat: [], stopChat: [], interrupts: [], checkTool: [], runTool: [], cancelTool: [], contextWindow: [], notifications: [], errors: [], confirms: [], remoteSets: [], remotePairs: [], remoteCancels: 0, remoteRevokes: [], remoteReady: 0, remotePublished: [], remoteReplies: [], themeSets: [], updatePageOpens: 0 };
   const cbs = {};
   const tools = clone(opts.tools || { enabled: true, ask: true, roots: [{ path: "C:\\notes", exists: true, writable: false }] });
   const pendingRuns = new Map();
@@ -170,14 +170,29 @@ async function load(opts = {}) {
     },
     startChat: async (p) => { log.startChat.push(clone(p)); },
     stopChat: async (id) => { log.stopChat.push(id); },
+    // INTERRUPT: the words a test gave to a reply that is going on (log.interrupts), and what
+    // goes back to the page (cbs.interrupt), which a test calls to say the words arrived.
+    interruptChat: async (id, text) => {
+      log.interrupts.push({ id, text });
+      return clone(opts.interruptResult || { ok: true, n: log.interrupts.length });
+    },
     onToken: (cb) => { cbs.token = cb; },
     onDone: (cb) => { cbs.done = cb; },
     onError: (cb) => { cbs.error = cb; },
     onUI: (cb) => { cbs.ui = cb; },
     onNotice: (cb) => { cbs.notice = cb; },
+    onInterrupt: (cb) => { cbs.interrupt = cb; },
     exportChat: async (p) => { log.exports.push(clone(p)); return { saved: false }; },
     getFileAccess: async () => clone(tools),
     // Models button (launchers-ui.js): only when a test gives opts.launchers = { status, stopResult }.
+    // The bundled model (bundledmodel.js in the main process). Only when a test gives
+    // opts.model, so that the Settings section is not shown by accident in other tests.
+    model: opts.model ? {
+      inspect: async () => clone(typeof opts.model.inspect === "function" ? opts.model.inspect() : opts.model.inspect),
+      download: async (o) => { log.modelDownloads.push(clone(o)); return clone(opts.model.downloadResult || { ok: true }); },
+      pickDir: async () => { log.modelPicks.push(1); return clone(opts.model.picked || null); },
+      onState: () => () => {},
+    } : undefined,
     launchers: opts.launchers ? {
       status: async () => clone(typeof opts.launchers.status === "function" ? opts.launchers.status() : opts.launchers.status),
       start: async (id) => { log.launcherStarts.push(id); return { ok: true }; },

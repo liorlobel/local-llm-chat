@@ -488,3 +488,90 @@ test("Compress now counts the words that go with each attached file in a request
   await few.settle();
   assert.match(toastText(few), /Nothing old enough to summarize yet/, "two files are not enough");
 });
+
+// ---------- RENAME button ----------
+
+test("the chat list's pencil renames a chat, as the double-click does", T, async () => {
+  const h = await open({ id: 1, title: "old name", createdAt: 1, messages: [] });
+  const item = h.doc.querySelectorAll(".conv-item")[0];
+  const pen = item.querySelector(".conv-rename");
+  assert.ok(pen, "the row has a rename button of its own");
+  pen.click();
+  await h.settle();
+  assert.equal(h.run("renamingId"), 1, "the row is in the renaming state");
+  const box = h.doc.querySelectorAll(".rename-input")[0];
+  assert.ok(box, "the rename box is drawn");
+  assert.equal(box.value, "old name", "it starts from the whole stored title");
+  assert.equal(h.run("currentConv().title"), "old name", "not changed yet");
+  box.value = "  new name  ";
+  box.dispatchEvent(makeEvent("keydown", { key: "Enter" }));
+  await h.settle();
+  assert.equal(h.run("currentConv().title"), "new name", "saved, trimmed");
+  assert.equal(h.run("renamingId"), null, "and the row is out of the renaming state");
+});
+
+test("Esc in the pencil's box leaves the name as it was", T, async () => {
+  const h = await open({ id: 1, title: "keep me", createdAt: 1, messages: [] });
+  h.doc.querySelectorAll(".conv-item")[0].querySelector(".conv-rename").click();
+  await h.settle();
+  const box = h.doc.querySelectorAll(".rename-input")[0];
+  box.value = "throw away";
+  box.dispatchEvent(makeEvent("keydown", { key: "Escape" }));
+  await h.settle();
+  assert.equal(h.run("currentConv().title"), "keep me", "the title is untouched");
+  assert.equal(h.run("renamingId"), null);
+});
+
+test("the pencil does not rename while a reply is being written", T, async () => {
+  const conv = { id: 1, title: "busy", createdAt: 1, messages: [m("user", "hi")] };
+  const h = await load({ disk: { conversations: JSON.stringify([conv]) } });
+  h.doc.querySelectorAll(".conv-item")[0].click();
+  await h.settle();
+  h.doc.getElementById("input").value = "write something long";
+  h.doc.getElementById("input").dispatchEvent(makeEvent("keydown", { key: "Enter" }));
+  await h.settle();
+  assert.equal(h.run("generating"), true, "the reply is going on");
+  const item = h.doc.querySelectorAll(".conv-item")[0];
+  const pen = item.querySelector(".conv-rename");
+  if (pen) pen.click();
+  await h.settle();
+  assert.equal(h.run("renamingId"), null, "the pencil does nothing while generating, as a click on the row does not");
+});
+
+// ---- The bundled model, in Settings > Local models ----
+
+// The block is built by refresh() at start-up. It threw a NotFoundError when it was put into the
+// wrong node -- the fake page did not catch that, the real app did, and the smoke run found it.
+test("page: the bundled model is offered in Settings, with what it weighs and whether it is there", T, async () => {
+  const h = await load({ model: { inspect: { ok: true, installed: false, bytes: 56498831840, complete: false, dir: "/Users/x/local-llm-chat/models", missing: [{ bytes: 56498831840 }] } } });
+  await h.settle();
+  const card = h.doc.querySelector("#settingsCard");
+  const ms = h.doc.querySelector("#modelSection");
+  assert.ok(ms, "a bundled-model section is in the settings");
+  assert.ok(card.contains(ms), "the section sits in the settings card, where the model folder is");
+
+  assert.match(ms.querySelector("#modelHint").textContent, /56\.5 GB/, "the size is said, in the units a person reads");
+  assert.match(ms.querySelector("#modelState").textContent, /not yet on this machine/, "and the fact that it is not there");
+  assert.equal(ms.querySelector("#modelGet").classList.contains("hidden"), false, "the download button is offered");
+});
+
+test("page: a model that is already there offers no download", T, async () => {
+  const h = await load({ model: { inspect: { ok: true, installed: true, complete: true, dir: "/Users/x/local-llm-chat/models", bytes: 56498831840 } } });
+  await h.settle();
+  const ms = h.doc.querySelector("#modelSection");
+  assert.ok(ms, "the section is there");
+  assert.match(ms.querySelector("#modelState").textContent, /is on this machine/, "it says so");
+  assert.equal(ms.querySelector("#modelGet").classList.contains("hidden"), true, "and there is nothing to download");
+});
+
+test("page: the download button starts a download, and the folder button picks a folder", T, async () => {
+  const h = await load({ model: { inspect: { ok: true, installed: false, complete: false, dir: "/Users/x/local-llm-chat/models", bytes: 56498831840 }, picked: "/Users/x/my-models", downloadResult: { ok: true } } });
+  await h.settle();
+  const ms = h.doc.querySelector("#modelSection");
+  ms.querySelector("#modelGet").click();
+  ms.querySelector("#modelWhere").click();
+  await h.settle();
+
+  assert.equal(h.log.modelDownloads.length, 1, "a download was started");
+  assert.equal(h.log.modelPicks.length, 1, "a folder was asked for");
+});

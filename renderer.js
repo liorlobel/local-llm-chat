@@ -615,6 +615,8 @@ function updateComposer() {
   if (window.Remote) window.Remote.changed();
   $("sendBtn").classList.toggle("hidden", generating);
   $("stopBtn").classList.toggle("hidden", !generating);
+  // INTERRUPT: only a reply that is going on can be updated.
+  $("interruptBtn").classList.toggle("hidden", !generating);
   $("sendBtn").disabled = !server || !model;
   $("modelSelect").disabled = generating;
   if (window.ContextMeter) window.ContextMeter.update();
@@ -694,20 +696,33 @@ function drawConvRow(list, conv, q) {
   tw.appendChild(tt);
   const tm = timeAgo(conv.createdAt);
   if (tm) { const s = document.createElement("span"); s.className = "conv-time"; s.textContent = tm; tw.appendChild(s); }
+  // RENAME: a button of its own, beside the delete one, so the name can be changed without
+  // knowing about double-click. Double-click still works, and the tooltip says both.
+  const ren = document.createElement("button");
+  ren.className = "conv-rename";
+  ren.textContent = "\u270e"; // a pencil, drawn by styles.css
+  ren.title = "Rename this chat";
+  ren.setAttribute("aria-label", "Rename this chat");
+  ren.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (generating || renamingId) return; // as the row's own click
+    renamingId = conv.id;
+    renderConvList();
+  });
   const del = document.createElement("button");
   del.className = "conv-del";
   del.textContent = "x"; // drawn as a cross by styles.css
   del.title = "Delete this chat";
   del.addEventListener("click", (e) => { e.stopPropagation(); deleteConv(conv); });
   // The tooltip shows the title up to the same cap as the row (the whole title is in the rename box).
-  item.title = (shownTitle(title) || "New chat") + "\nDouble-click to rename";
+  item.title = (shownTitle(title) || "New chat") + "\nDouble-click or the pencil to rename";
   item.addEventListener("dblclick", () => { if (!generating) { renamingId = conv.id; renderConvList(); } });
   item.addEventListener("click", () => {
     if (generating || renamingId) return;
     currentId = conv.id;
     renderConvList(); renderConversation(); inputEl.focus();
   });
-  item.append(tw, del);
+  item.append(tw, ren, del);
   list.appendChild(item);
   return 1;
 }
@@ -1330,6 +1345,36 @@ function stopReply() {
   } else finishStream();
 }
 $("stopBtn").addEventListener("click", stopReply);
+
+// INTERRUPT: a note handed to the reply that is being written. It does not stop anything -- the
+// reply keeps going -- but the words go into the request this turn makes next (a tool round, or a
+// repeat after a server refused a field), so what the model is asked for can change before it does
+// something it should not. Nothing is sent to the server that is already mid-answer; that request
+// cannot be changed, and the words wait for the next one.
+function sendInterrupt() {
+  if (!generating || !streamId) return;
+  const text = inputEl.value.trim();
+  if (!text) { toast("Write what to tell the reply in the box first, then press Interrupt."); inputEl.focus(); return; }
+  inputEl.value = "";
+  updateComposer();
+  const r = window.api.interruptChat(streamId, text);
+  if (r && typeof r.then === "function") {
+    r.then((res) => {
+      if (res && res.ok) toast("Passed to the reply. It will see this in its next step.", 4000);
+      else toast((res && res.error) || "The reply could not be updated.", 5000);
+    }).catch(() => toast("The reply could not be updated.", 5000));
+  }
+}
+$("interruptBtn").addEventListener("click", sendInterrupt);
+
+// What went through is shown in the reply as it grows, so that the words are not lost in the text
+// that is still coming (the composer has already been emptied by then).
+window.api.onInterrupt((d) => {
+  if (!generating || d.id !== streamId || !streamMsg) return;
+  const note = "\n\n> Note you sent while this was being written: " + d.text;
+  streamMsg.content += note;
+  scheduleStreamRender();
+});
 // PROMPT HISTORY: the Up and Down arrows walk back and forth through the messages you have
 // sent, newest first (what the shells do): the first press shows your last message, and the
 // press before it walks further back; Down goes the other way, and past the newest the box
