@@ -81,6 +81,9 @@
       <label>Context length (0 = the server's own; only Ollama is sent it)
         <input id="setCtx" type="number" min="0" max="400000" step="1024" value="0" />
       </label>
+      <label>Max response tokens (0 = the server's own; sent to every server)
+        <input id="setMaxTokens" type="number" min="0" max="131072" step="1024" value="8192" />
+      </label>
       <label class="compress-label">
         <input id="setCompress" type="checkbox" checked />
         Summarize older messages by itself when the context window is 80% full (the chat keeps them)
