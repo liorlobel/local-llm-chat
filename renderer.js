@@ -175,7 +175,7 @@ if (disk && disk.conversations !== null) {
   migrating = !!disk && conversations.length > 0;
 }
 let currentId = null;
-let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, autoSummary: true };
+let settings = { serverUrl: "", system: "You are a helpful assistant.", temperature: 0.7, contextLength: 0, maxTokens: 8192, autoSummary: true };
 let storedSettings = {};
 try { storedSettings = JSON.parse(localStorage.getItem(LS.settings)) || {}; } catch (e) {}
 Object.assign(settings, storedSettings);
@@ -1147,6 +1147,8 @@ async function beginGeneration(conv, opts) {
       thinking: window.Sampling ? window.Sampling.forModel(useModel).thinking : undefined,
       // PHASE3-CTX: 0 means "use the server's default context window".
       contextLength: Number(settings.contextLength) || 0,
+      // MAXTOK: 0 means "use the server's own max response tokens".
+      maxTokens: Number(settings.maxTokens) || 0,
       useTools,
       keepToolHistory,
     });
@@ -1511,6 +1513,7 @@ function openSettings() {
   $("setTemp").value = String(settings.temperature);
   $("tempVal").textContent = String(settings.temperature);
   $("setCtx").value = String(settings.contextLength || 0);
+  $("setMaxTokens").value = String(settings.maxTokens || 0);
   $("setCompress").checked = settings.autoSummary !== false;
   $("settingsOverlay").classList.remove("hidden");
   if (window.refreshUpdates) window.refreshUpdates(); // Settings > Updates (updates-ui.js)
@@ -1523,6 +1526,8 @@ function storeSettings() {
   settings.temperature = parseFloat($("setTemp").value);
   const ctxN = parseInt($("setCtx").value, 10);
   settings.contextLength = Number.isFinite(ctxN) && ctxN > 0 ? Math.min(ctxN, 400000) : 0;
+  const mtN = parseInt($("setMaxTokens").value, 10);
+  settings.maxTokens = Number.isFinite(mtN) && mtN > 0 ? Math.min(mtN, 131072) : 0;
   settings.autoSummary = $("setCompress").checked;
   settings.serverUrl = $("setServerUrl").value.trim();
   saveSettings();

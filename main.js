@@ -605,7 +605,7 @@ const NOT_TEXT = new RegExp("[\\x00-\\x08\\x0e-\\x1f" + String.fromCharCode(0xff
 const SAMPLING_REFUSED = /top_k|top_p|min_p|presence_penalty|think|chat_template|unrecogni[sz]ed|unknown (field|param|arg)|extra inputs|additional properties/i;
 
 async function streamChat(payload) {
-  const { id, baseUrl, backend, model, messages, temperature, contextLength, useTools, keepToolHistory, noTruncate } = payload;
+  const { id, baseUrl, backend, model, messages, temperature, contextLength, maxTokens, useTools, keepToolHistory, noTruncate } = payload;
   // SAMPLING: the settings the user set for this model (only those are sent) and the thinking choice.
   const samp = sampling.cleanSampling(payload.sampling);
   const think = sampling.thinkingOf(payload.thinking);
@@ -657,11 +657,14 @@ async function streamChat(payload) {
         if (useExtras) Object.assign(ollamaOpts, samp);
         const ctx = Number(contextLength) || 0;
         if (ctx > 0) ollamaOpts.num_ctx = ctx;
+        // MAXTOK: num_predict caps how many tokens the reply may decode. 0 means "server's own".
+        const mt = Number(maxTokens) || 0;
+        if (mt > 0) ollamaOpts.num_predict = mt;
         // FILE-ACCESS: Ollama's default window is 4,096 tokens on most GPUs, and a single file
         // or page can be longer; Ollama then drops the oldest messages, the user's question
         // first, without an error. So with tools on, or with what they returned in the history
         // (the last answer of a long tool turn), and no length set, ask for more.
-        else if (keepHistory) {
+        if (ctx <= 0 && keepHistory) {
           ollamaOpts.num_ctx = OLLAMA_TOOLS_CTX;
           fileAccess.noticeOnce("ctx " + baseUrl + " " + model, () => send("chat-notice", {
             id,
@@ -677,6 +680,9 @@ async function streamChat(payload) {
       } else {
         url = baseUrl + "/v1/chat/completions";
         body = { model, messages: msgs, stream: true, temperature };
+        // MAXTOK: max_tokens caps how many tokens the reply may decode. 0 means "server's own".
+        const mt = Number(maxTokens) || 0;
+        if (mt > 0) body.max_tokens = mt;
         if (askUsage) body.stream_options = { include_usage: true };
         if (useExtras) {
           Object.assign(body, samp);

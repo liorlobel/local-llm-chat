@@ -290,6 +290,7 @@ function buildPage(doc) {
   el("span", "tempVal", sc);
   el("input", "setTemp", sc);
   el("input", "setCtx", sc);
+  el("input", "setMaxTokens", sc);
   el("input", "setCompress", sc);
   const done = el("div", null, sc, "btnrow end");
   el("button", "settingsDone", done);
