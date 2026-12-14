@@ -10,6 +10,10 @@ contextBridge.exposeInMainWorld("api", {
   contextWindow: (q) => ipcRenderer.invoke("app:context", q),
   startChat: (payload) => ipcRenderer.invoke("chat:start", payload),
   stopChat: (id) => ipcRenderer.invoke("chat:stop", id),
+  // INTERRUPT: hand words to a reply that is going on. It is not stopped; it carries the words
+  // into the request this turn makes next. onInterrupt shows what went through in this window.
+  interruptChat: (id, text) => ipcRenderer.invoke("chat:interrupt", id, text),
+  onInterrupt: (cb) => ipcRenderer.on("chat-interrupt", (_e, d) => cb(d)),
   onToken: (cb) => ipcRenderer.on("chat-token", (_e, d) => cb(d)),
   onDone: (cb) => ipcRenderer.on("chat-done", (_e, d) => cb(d)),
   onError: (cb) => ipcRenderer.on("chat-error", (_e, d) => cb(d)),
@@ -76,6 +80,15 @@ contextBridge.exposeInMainWorld("api", {
     stop: (opts) => ipcRenderer.invoke("launchers:stop", opts),
     openFile: () => ipcRenderer.invoke("launchers:open-file"),
     onState: (cb) => ipcRenderer.on("launcher:state", (_e, d) => cb(d)),
+  },
+  // The model this app was set up around (bundledmodel.js): what it needs and whether it is here,
+  // the download that gets it into a folder the user chooses, and the progress of that download.
+  // The model is not in the app (53 GB); only the recipe is. Nothing downloads unless asked.
+  model: {
+    inspect: (dir) => ipcRenderer.invoke("model:inspect", dir ? { dir } : {}),
+    download: (opts) => ipcRenderer.invoke("model:download", opts || {}),
+    pickDir: () => ipcRenderer.invoke("model:pick-dir"),
+    onState: (cb) => ipcRenderer.on("model:state", (_e, d) => cb(d)),
   },
   // The status icon in the system tray (indicator.js): its settings for Settings > Local models.
   // The page can only switch the documented options; what the icon does is the main process's.

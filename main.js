@@ -42,6 +42,10 @@ const { createLaunchers } = require("./launchers");
 const { createIndicator } = require("./indicator");
 // The chats as files in the data folder, with backups (store.js).
 const { createStore } = require("./store");
+// The model this app was set up around (bundledmodel.js) and the download that gets it when it is
+// not on the machine (modeldownload.js). The model itself is not in the app.
+const bundledModel = require("./bundledmodel");
+const { makeDownload } = require("./modeldownload");
 const sampling = require("./sampling");
 // Text size (Ctrl+plus, Ctrl+minus, Ctrl+0) and the key combination that brings the window up from anywhere.
 const zoom = require("./zoom");
@@ -55,6 +59,10 @@ const login = require("./loginitem");
 
 let mainWindow = null;
 const activeStreams = new Map(); // generation id -> AbortController
+// INTERRUPT: words the user has handed to a reply that is already being written (id -> list of
+// texts), so that a request made later in the same turn (a tool round, a repeat after a
+// refusal) carries them. Unlike Stop, an interrupt does not close the connection.
+const pendingInterrupts = new Map(); // generation id -> [text, ...]
 // Set when the app is really quitting, so that closing the window is not turned into "hide it in
 // the tray" (see the close handler in createWindow).
 let reallyQuitting = false;
@@ -647,7 +655,13 @@ async function streamChat(payload) {
       // long tool turn (keepToolHistory) unless the retry without tools strips them. The page
       // added its tools paragraph to the system prompt only when it offered tools (useTools).
       const keepHistory = !!(withTools || (keepToolHistory && !strip));
-      const msgs = keepHistory ? messages : fileAccess.stripToolHistory(messages, { noteAdded: !!useTools });
+      let msgs = keepHistory ? messages : fileAccess.stripToolHistory(messages, { noteAdded: !!useTools });
+      // INTERRUPT: what the user has handed this reply while it is going on is put at the end of
+      // what the model is asked, after the last message, so that the newest thing it is told is
+      // the change. Only a request made after the words arrived carries them; a request already
+      // on its way does not, which is why the tool round that follows can still be turned aside.
+      const updates = takeInterrupts(id);
+      if (updates.length) msgs = msgs.concat(updates.map((t) => ({ role: "user", content: "[Interrupted while you were answering] " + t })));
       let url;
       let body;
       if (backend === "ollama") {
@@ -888,6 +902,12 @@ async function streamChat(payload) {
     }
   } finally {
     activeStreams.delete(id);
+    // INTERRUPT: this reply is over, but the TURN it belongs to is not -- a reply that called
+    // tools ends here and the page makes the next request (renderer.js, continueWithTools), which
+    // is where words handed over mid-answer must arrive. So the owed words are left, not dropped:
+    // takeInterrupts takes them on the next request. What is dropped here is the connection and the
+    // controller, below. The map entry is cleared when a request takes the words, or by age
+    // (pruneInterrupts), because nothing tells the main process when a turn is finished.
     // The connection is closed whichever way the turn ended: after an error, or a marker with the
     // rest unread, a server that goes on would otherwise go on generating into a socket nobody
     // reads (a Stop already did this). Nothing happens to a response that has been read to its end.
@@ -962,6 +982,56 @@ ipcMain.handle("chat:stop", (_e, id) => {
   if (c) c.abort();
 });
 
+// INTERRUPT: a mild way to reach a reply that is already being written. The reply keeps going --
+// nothing is aborted and the connection stays open -- and the words are put where the model can
+// see them: shown at once in the window, and handed to the request that this turn makes next (a
+// tool round, or a repeat after a server refused a field), so that what the model is asked for
+// can change before it does something it should not.
+//
+// A generation can only be reached while it is going on. One that has ended has nothing to take
+// an update, and the words are then refused rather than silently dropped: the caller says so.
+// INTERRUPT: owed words are kept after the reply they were given to ends, because the turn is not
+// over until the page stops asking. Nothing tells the main process when a turn is finished, so the
+// map is pruned by age instead: words that have waited longer than this belong to a turn that is
+// gone for good. Ten minutes is far longer than any tool round, and short enough that the map does
+// not grow without end over a long session.
+const INTERRUPT_KEEP_MS = 10 * 60 * 1000;
+
+function pruneInterrupts() {
+  const now = Date.now();
+  for (const [id, list] of [...pendingInterrupts]) {
+    if (!list.length) { pendingInterrupts.delete(id); continue; }
+    if (now - list[0].at > INTERRUPT_KEEP_MS) pendingInterrupts.delete(id);
+  }
+}
+
+ipcMain.handle("chat:interrupt", (_e, id, text) => {
+  if (!activeStreams.has(id)) return { ok: false, error: "That reply is not going on, so it cannot be updated." };
+  pruneInterrupts();
+  const words = typeof text === "string" ? text.trim() : "";
+  if (!words) return { ok: false, error: "Nothing was written to send." };
+  // A note the length of a paragraph is enough to change what is being done; the rest is cut, so
+  // that a paste cannot fill the model's context.
+  const CUT = 4000;
+  const shown = words.length > CUT ? words.slice(0, CUT) + " [...]".slice(0, CUT + 5) : words;
+  const list = pendingInterrupts.get(id) || [];
+  list.push({ text: shown, at: Date.now() });
+  pendingInterrupts.set(id, list);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("chat-interrupt", { id, text: shown, n: list.length });
+  }
+  return { ok: true, n: list.length };
+});
+
+// What a generation is owed at the end of its turn: the updates the user gave it, taken and
+// cleared, so that a reply which finishes does not carry them into the next one.
+function takeInterrupts(id) {
+  const list = pendingInterrupts.get(id);
+  pendingInterrupts.delete(id);
+  if (!list) return [];
+  return list.map((x) => (typeof x === "string" ? x : x && typeof x.text === "string" ? x.text : "")).filter(Boolean);
+}
+
 // ---------- upgrading the app ----------
 
 const updates = createUpdates({
@@ -1006,6 +1076,54 @@ ipcMain.handle("launchers:status", () => launchers.status());
 ipcMain.handle("launchers:start", (_e, id) => launchers.start(String(id || "")));
 ipcMain.handle("launchers:stop", (_e, opts) => launchers.stop({ auto: !!(opts && opts.auto === true) }));
 ipcMain.handle("launchers:open-file", () => launchers.openFile());
+
+// ---------- the bundled model and its download ----------
+
+// What the model needs, and whether it is on this machine already. Nothing is downloaded or started
+// here: the page asks, and then asks again.
+ipcMain.handle("model:inspect", (_e, opts) => {
+  const o = opts || {};
+  const dir = typeof o.dir === "string" && o.dir ? o.dir : bundledModel.modelsDir(app.getPath("home"));
+  const state = bundledModel.inspect({ dir });
+  state.manifest = { id: bundledModel.MANIFEST.id, name: bundledModel.MANIFEST.name, license: bundledModel.MANIFEST.license, source: bundledModel.MANIFEST.source, size: bundledModel.MANIFEST.size };
+  state.server = bundledModel.findServer({});
+  return state;
+});
+
+// One download at a time: a second ask while one is going on is refused rather than run beside it,
+// because both would write the same temporary names.
+let modelDownload = null;
+
+ipcMain.handle("model:download", (_e, opts) => {
+  if (modelDownload) return { ok: false, error: "A download is already going on." };
+  const o = opts || {};
+  const dir = typeof o.dir === "string" && o.dir ? o.dir : bundledModel.modelsDir(app.getPath("home"));
+  const dl = makeDownload({
+    homeDir: app.getPath("home"),
+    send: (state) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("model:state", state); },
+  });
+  const run = dl.start({ dir, files: Array.isArray(o.files) ? o.files : null });
+  // The download is held only while it goes; whatever it answers, the next ask is allowed again,
+  // and an error is handed back to the page as words rather than as a rejected promise.
+  const cleared = run.then(
+    (r) => { if (modelDownload === cleared) modelDownload = null; return r; },
+    (e) => {
+      if (modelDownload === cleared) modelDownload = null;
+      return { ok: false, error: String((e && e.message) || e) };
+    });
+  modelDownload = cleared;
+  return cleared;
+});
+
+ipcMain.handle("model:pick-dir", async () => {
+  const r = await dialog.showOpenDialog(mainWindow, {
+    title: "Where to put the model",
+    defaultPath: bundledModel.modelsDir(app.getPath("home")),
+    properties: ["openDirectory", "createDirectory"],
+  });
+  if (r.canceled || !r.filePaths.length) return { picked: false };
+  return { picked: true, dir: r.filePaths[0] };
+});
 
 // ---------- the status icon in the tray ----------
 

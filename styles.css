@@ -35,6 +35,12 @@ body { font-family: var(--sans); background: var(--bg); color: var(--text); over
 .conv-del { visibility: hidden; border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 13px; padding: 2px 5px; border-radius: 5px; }
 .conv-item:hover .conv-del { visibility: visible; }
 .conv-del:hover { color: var(--danger); }
+/* RENAME: the same row button as delete, appearing on hover (and always on a touch or keyboard
+   focus, where there is no hover). */
+.conv-rename { visibility: hidden; border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 12px; padding: 2px 5px; border-radius: 5px; line-height: 1; }
+.conv-item:hover .conv-rename { visibility: visible; }
+.conv-rename:focus-visible { visibility: visible; outline: 2px solid var(--accent); outline-offset: 1px; }
+.conv-rename:hover { color: var(--text); }
 #sidebarFooter { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--border); }
 #themeBtn, #settingsBtn { border: none; background: none; color: var(--text-muted); font-size: 12px; font-weight: 600; cursor: pointer; padding: 5px 8px; border-radius: 6px; }
 #themeBtn:hover, #settingsBtn:hover { background: var(--bg-hover); color: var(--text); }
@@ -135,6 +141,10 @@ body { font-family: var(--sans); background: var(--bg); color: var(--text); over
 #sendBtn:disabled { opacity: .45; cursor: default; }
 #stopBtn { background: var(--danger); }
 #stopBtn:hover { background: #c94b4b; }
+/* INTERRUPT: not a stop. It is a note to the reply that is going on, so it reads as the
+   quieter of the two buttons beside it, in the accent colour rather than the danger one. */
+#interruptBtn { background: var(--bg-elevated); color: var(--text); border: 1px solid var(--border); }
+#interruptBtn:hover { background: var(--bg-hover); }
 
 /* ---------- settings ---------- */
 #settingsOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 50; }
