@@ -619,6 +619,14 @@ async function streamChat(payload) {
   const think = sampling.thinkingOf(payload.thinking);
   const hasExtras = Object.keys(samp).length > 0 || think !== undefined;
   let useExtras = true;
+  // REASONING: the thinking of earlier replies goes back with them, unless the server refuses it.
+  const hasThoughts = Array.isArray(messages) && messages.some((m) => m && m.reasoning_content);
+  let dropThoughts = false;
+  const withoutThoughts = (m) => {
+    const x = { ...m };
+    delete x.reasoning_content;
+    return x;
+  };
   const controller = new AbortController();
   activeStreams.set(id, controller);
   keepAwake.poll();
@@ -656,6 +664,7 @@ async function streamChat(payload) {
       // added its tools paragraph to the system prompt only when it offered tools (useTools).
       const keepHistory = !!(withTools || (keepToolHistory && !strip));
       let msgs = keepHistory ? messages : fileAccess.stripToolHistory(messages, { noteAdded: !!useTools });
+      if (dropThoughts) msgs = msgs.map(withoutThoughts);
       // INTERRUPT: what the user has handed this reply while it is going on is put at the end of
       // what the model is asked, after the last message, so that the newest thing it is told is
       // the change. Only a request made after the words arrived carries them; a request already
@@ -716,12 +725,15 @@ async function streamChat(payload) {
     };
     // CONTEXT, SAMPLING: a server that refuses a request names the field it does not take, mostly
     // one at a time and in an order of its own. So the request is repeated without the field it
-    // named, whichever comes first: without stream_options (usage), or without the sampling and
-    // thinking settings, with a notice. Each can be dropped once, so this ends.
+    // named, whichever comes first: without stream_options (usage), without the thinking of
+    // earlier replies, or without the sampling and thinking settings, with a notice. Each can be
+    // dropped once, so this ends.
     for (let tries = 0; tries < 3 && (res.status === 400 || res.status === 422); tries++) {
       const text = await refusalOf();
       if (askUsage && /stream_options|include_usage/.test(text)) {
         askUsage = false;
+      } else if (hasThoughts && !dropThoughts && /reasoning/i.test(text)) {
+        dropThoughts = true;
       } else if (hasExtras && useExtras && SAMPLING_REFUSED.test(text)) {
         useExtras = false;
         send("chat-notice", { id, text: "The server did not accept the sampling or thinking settings, so this reply was made without them." });

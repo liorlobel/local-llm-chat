@@ -84,6 +84,18 @@ test("serializeMessage: Ollama format", () => {
   assert.deepEqual(fa.serializeMessage(m, 2, m.length, true, "ollama"), { role: "tool", content: "Folder X", tool_name: "list_directory" });
 });
 
+test("serializeMessage: what the model thought before a tool call goes back with the call, but not to Ollama", () => {
+  const m = turn();
+  m[1].reasoning = "I need the folder first.";
+  m[4].reasoning = "Now search.";
+  assert.equal(fa.serializeMessage(m, 1, m.length, true, "openai").reasoning_content, "I need the folder first.");
+  assert.equal(fa.serializeMessage(m, 4, m.length, true, "openai").reasoning_content, "Now search.");
+  assert.ok(!("reasoning_content" in fa.serializeMessage(m, 1, m.length, true, "ollama")));
+  // without tools: with the reply's own text, and no message for thinking alone
+  assert.deepEqual(fa.serializeMessage(m, 1, m.length, false, "openai"), { role: "assistant", content: "Let me look.", reasoning_content: "I need the folder first." });
+  assert.equal(fa.serializeMessage(m, 4, m.length, false, "openai"), null);
+});
+
 test("serializeMessage: without tools only the reply's own text is kept", () => {
   const m = turn();
   assert.deepEqual(fa.serializeMessage(m, 1, m.length, false, "openai"), { role: "assistant", content: "Let me look." });

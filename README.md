@@ -481,7 +481,9 @@ when they do not say how big their window is.
 separately, and a thinking switch for models that support it. A value left empty is not sent, so
 the server's own default stays in force; a server that refuses one of them gets the request again
 without them, with a notice. Reasoning the model streams (`reasoning_content`, `reasoning`, or
-Ollama's `thinking`) is shown in a fold above the answer and left out of the context count.
+Ollama's `thinking`) is shown in a fold above the answer. With later messages it goes back to the
+model as `reasoning_content`, as models such as Qwen4 expect, and the context meter counts it. Ollama
+is not sent it, and a server that refuses it gets the request again without it.
 
 Under each reply the line shows tokens per second for prompt and answer. When a model's answer
 speed falls below 0.4 times its recent median (typically because the card's memory ran over and

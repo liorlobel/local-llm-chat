@@ -372,6 +372,14 @@
     return added;
   }
 
+  // REASONING: what the model thought before a reply, as a field of the reply's message. A
+  // template that keeps earlier thinking (Qwen4's) otherwise shows the model that it answered
+  // without any, and the server has to read the reply again. A server that does not take the
+  // field gets the request without it (main.js). Ollama has another field for it, and is not sent it.
+  function thoughtOf(m, backend) {
+    return backend !== "ollama" && m.role === "assistant" && m.reasoning ? { reasoning_content: String(m.reasoning) } : {};
+  }
+
   // A reply with tool calls, or a tool result, in the server's format. Calls with no result in
   // the history being sent are left out (servers may refuse them), and without tools only the
   // reply's own text is kept.
@@ -396,7 +404,7 @@
     if (!calls.length && withTools && m.role === "assistant" && m.cutCalls) {
       return { role: "assistant", content: (m.content ? m.content + "\n\n" : "") + "[" + CUT_CALL_NOTE + "]" };
     }
-    if (!calls.length) return m.content ? { role: "assistant", content: m.content } : null;
+    if (!calls.length) return m.content ? { role: "assistant", content: m.content, ...thoughtOf(m, backend) } : null;
     if (backend === "ollama") {
       return {
         role: "assistant",
@@ -407,6 +415,7 @@
     return {
       role: "assistant",
       content: m.content || "",
+      ...thoughtOf(m, backend),
       tool_calls: calls.map((c) => ({
         id: c.id,
         type: "function",
@@ -534,7 +543,7 @@
   }
 
   const helpers = {
-    parseArgs, describeCall, isLoopbackUrl, toolRoundsInTurn, serializeMessage, uniqueIds, allowOf, needsAsk,
+    parseArgs, describeCall, isLoopbackUrl, toolRoundsInTurn, thoughtOf, serializeMessage, uniqueIds, allowOf, needsAsk,
     visible, pick, cutAt, cutMiddle, interruptOrphans, finalNote, kindOf, isScriptPath,
     roundsOf, cleanRounds, ROUNDS_MIN, ROUNDS_MAX,
     SCRIPT_EXTS, SCRIPT_EXTS_MAC, NOTE_MARK, TOOL_NAMES, KIND, KINDS, KIND_TOOLS, MAX_ROUNDS, MAX_CALLS, KEEP_CHARS, TAIL_CHARS, NEAR_CHARS, ARGS_CHARS, INTERRUPTED,
@@ -1507,7 +1516,7 @@
     return { ok: true };
   }
 
-  window.FileAccess = { toolsOn, systemNote, serializeMessage, renderSteps, continueWithTools, stop, exportLines, activity, steps, pendingAsk, answerAsk, limitTurn };
+  window.FileAccess = { toolsOn, systemNote, thoughtOf, serializeMessage, renderSteps, continueWithTools, stop, exportLines, activity, steps, pendingAsk, answerAsk, limitTurn };
 
   // Calls that were running or waiting when the app was last closed, reloaded or crashed never
   // got a result; they get one now, which the chat shows and the model is sent.

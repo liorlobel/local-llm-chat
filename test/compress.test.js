@@ -995,6 +995,15 @@ test("pictures, call arguments and the summary before all count as replaced", T,
   assert.equal(marks(again), 2, "the summary before counts");
 });
 
+test("thinking that the requests carried counts as replaced by a summary", T, async () => {
+  const h = await load({ window: 100000 });
+  await exchange(h, "work it out", "ok");
+  h.run("currentConv().messages[1].reasoning = 'step by step '.repeat(600)");
+  await exchange(h, "thanks", "welcome");
+  await compressAnswered(h, long("notes", 100));
+  assert.equal(marks(h), 1);
+});
+
 test("a summary no shorter than what it replaces is not used", T, async () => {
   const h = await load({ window: 100000 });
   await exchange(h, long("question1", 60), long("answer1", 60));

@@ -1066,7 +1066,8 @@ function buildApiMessages(conv, upTo, withTools, opts) {
         out.push({ role: m.role, content: parts });
       }
     } else {
-      out.push({ role: m.role, content: text });
+      const thought = window.FileAccess ? window.FileAccess.thoughtOf(m, server && server.backend) : {};
+      out.push({ role: m.role, content: text, ...thought });
     }
   }
   if (opts && typeof opts.finalNote === "string" && opts.finalNote) out.push({ role: "user", content: opts.finalNote });
@@ -1097,6 +1098,9 @@ function joinTwoMessages(a, b) {
     const parts = (x) => (Array.isArray(x.content) ? x.content : x.content ? [{ type: "text", text: String(x.content) }] : []);
     joined.content = parts(a).concat(parts(b));
   }
+  // REASONING: the thinking of both replies.
+  const thoughts = [a.reasoning_content, b.reasoning_content].filter(Boolean).join("\n\n");
+  if (thoughts) joined.reasoning_content = thoughts;
   // Ollama keeps a message's images beside its text.
   if (Array.isArray(a.images) || Array.isArray(b.images)) joined.images = (a.images || []).concat(b.images || []);
   return joined;

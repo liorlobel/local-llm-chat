@@ -131,6 +131,41 @@ test("a server that refuses the extra settings gets the request again without th
   assert.equal(r.events.filter((e) => e.channel === "chat-token").map((e) => e.data.text).join(""), "fine");
 });
 
+const THOUGHT = [
+  { role: "user", content: "why?" },
+  { role: "assistant", content: "It is 4.", reasoning_content: "Two plus two." },
+  { role: "user", content: "again" },
+];
+const refuse = (res, message) => { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: { message } })); };
+
+test("a server that refuses earlier reasoning gets the request again without it, and keeps the user's settings", T, async (t) => {
+  const server = await serve(t, (res, n) => (n === 1
+    ? refuse(res, "messages[1].reasoning_content: Extra inputs are not permitted")
+    : sse(res, delta({ content: "fine" }))));
+  const r = await chat(server, "openai", { messages: THOUGHT, sampling: { top_k: 40 } });
+  assert.equal(r.error, undefined);
+  assert.equal(server.bodies.length, 2);
+  assert.deepEqual(server.bodies[0].messages, THOUGHT);
+  assert.deepEqual(server.bodies[1].messages[1], { role: "assistant", content: "It is 4." });
+  assert.equal(server.bodies[1].top_k, 40);
+  assert.deepEqual(r.notices, []);
+});
+
+test("a server that refuses the token count, the reasoning and the settings, one at a time, still answers", T, async (t) => {
+  const no = ["Unknown field: stream_options", "Unknown field: reasoning_content", "Unknown field: top_k"];
+  const server = await serve(t, (res, n) => (n <= 3 ? refuse(res, no[n - 1]) : sse(res, delta({ content: "fine" }))));
+  const r = await chat(server, "openai", { messages: THOUGHT, sampling: { top_k: 40 } });
+  assert.equal(r.error, undefined);
+  assert.equal(server.bodies.length, 4);
+});
+
+test("a 400 that names reasoning is an error when the request carried none", T, async (t) => {
+  const server = await serve(t, (res) => refuse(res, "reasoning is broken"));
+  const r = await chat(server, "openai");
+  assert.match(r.error.message || r.error.error || JSON.stringify(r.error), /reasoning is broken/);
+  assert.equal(server.bodies.length, 1);
+});
+
 test("an unrelated 400 is still an error, and is not retried without the settings", T, async (t) => {
   const server = await serve(t, (res) => { res.writeHead(400); res.end("model not found"); });
   const r = await chat(server, "openai", { sampling: { top_p: 0.5 } });

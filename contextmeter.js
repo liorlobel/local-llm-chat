@@ -54,6 +54,7 @@
     }
     if (Array.isArray(m.images)) n += m.images.length * IMAGE_TOKENS;
     if (Array.isArray(m.tool_calls)) n += count(JSON.stringify(m.tool_calls));
+    if (m.reasoning_content) n += count(m.reasoning_content);
     return n;
   }
   const estimate = (list, count = textTokens) => list.reduce((n, m) => n + messageTokens(m, count), 0);
@@ -104,6 +105,8 @@
       n += m.role === "tool" && m.dropped === true ? DROPPED_TOKENS : textTokens(m.content);
       if (Array.isArray(m.images)) n += m.images.length * IMAGE_TOKENS;
       for (const c of callsOf(m)) n += textTokens(c.arguments);
+      // (A reply of thinking alone is not sent.)
+      if (window.FileAccess && (m.content || callsOf(m).length)) n += textTokens(window.FileAccess.thoughtOf(m, server && server.backend).reasoning_content);
       n += textTokens(fileLines(m).map((l) => l + FILE_READ_NOTE).join("\n"));
     }
     return n;
