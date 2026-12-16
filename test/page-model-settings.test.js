@@ -62,7 +62,7 @@ test("an empty box sends nothing, and Use the server's own values clears the mod
   assert.equal(field(h, "smp_min_p").value, "");
 });
 
-test("reasoning tokens go into a Thinking block that is folded once the answer starts, and is not sent back", T, async () => {
+test("reasoning tokens go into a Thinking block that is folded once the answer starts, and is sent back with the answer", T, async () => {
   const h = await load({});
   await h.send("why?");
   const id = h.run("streamId");
@@ -84,11 +84,47 @@ test("reasoning tokens go into a Thinking block that is folded once the answer s
   assert.equal(reply.content, "It is 4.");
   assert.equal(reply.reasoning, "Let me think. Two plus two.");
   assert.equal(h.doc.querySelectorAll(".reasoning")[0].open, false);
-  // the next request has the answer but not the thinking
+  // the next request has the answer and, in a field of its own, the thinking
   await h.send("again");
-  const sent = JSON.stringify(h.lastStart().messages);
-  assert.ok(sent.includes("It is 4."));
-  assert.ok(!sent.includes("Two plus two"));
+  const sent = h.lastStart().messages.filter((x) => x.role === "assistant");
+  assert.equal(JSON.stringify(sent), JSON.stringify([{ role: "assistant", content: "It is 4.", reasoning_content: "Let me think. Two plus two." }]));
+});
+
+const thoughtChat = (more) => ({
+  disk: { conversations: JSON.stringify([{ id: 1, title: "t", createdAt: 1, messages: [
+    { role: "user", content: "why?" }, { role: "assistant", content: "It is 4.", reasoning: "Two plus two." }, ...(more || []),
+  ] }]) },
+});
+const requestOf = (h) => JSON.parse(h.run("JSON.stringify(buildApiMessages(currentConv(), currentConv().messages.length, false))"));
+async function openFirst(opts) {
+  const h = await load(opts);
+  h.doc.querySelectorAll(".conv-item")[0].click();
+  await h.settle();
+  return h;
+}
+
+test("Ollama is not sent the thinking", T, async () => {
+  const h = await openFirst(Object.assign(thoughtChat(), { server: { baseUrl: "http://127.0.0.1:11434", backend: "ollama", models: ["m1"] } }));
+  assert.ok(!JSON.stringify(requestOf(h)).includes("Two plus two."));
+});
+
+test("two replies in a row are joined with the thinking of both", T, async () => {
+  const h = await openFirst(thoughtChat([{ role: "assistant", content: "Surely.", reasoning: "Checked again." }]));
+  const replies = requestOf(h).filter((x) => x.role === "assistant");
+  assert.deepEqual(replies, [{ role: "assistant", content: "It is 4.\n\nSurely.", reasoning_content: "Two plus two.\n\nChecked again." }]);
+});
+
+test("the context meter counts the thinking that a request carries", T, async () => {
+  const tokens = async (reasoning) => {
+    const opts = { disk: { conversations: JSON.stringify([{ id: 1, title: "t", createdAt: 1, messages: [
+      { role: "user", content: "why?" }, { role: "assistant", content: "It is 4.", reasoning }] }]) } };
+    const h = await openFirst(opts);
+    const [, n, k] = /~([\d.]+)(k?)/.exec(h.doc.getElementById("ctxMeter").textContent);
+    return Number(n) * (k ? 1000 : 1);
+  };
+  const without = await tokens("");
+  const withIt = await tokens("thinking about it ".repeat(50));
+  assert.ok(withIt > without + 100, withIt + " against " + without);
 });
 
 test("a reply that only thought (cut off) is kept; one with nothing at all is still dropped", T, async () => {
